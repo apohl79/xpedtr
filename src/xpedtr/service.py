@@ -3240,6 +3240,51 @@ class Service:
                 for row in rows
             ]
 
+    def _queue_inbox_reply(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, details: dict[str, Any],
+        answer: Any, woken_member: str | None, actor: str,
+    ) -> str | None:
+        factory_id = row["factory_id"]
+        task_id = details.get("task_id")
+        if details.get("message_id"):
+            source = connection.execute(
+                "SELECT from_member_id, task_id FROM messages WHERE factory_id = ? AND id = ?",
+                (factory_id, details["message_id"]),
+            ).fetchone()
+            if source:
+                task_id = source["task_id"] or task_id
+        else:
+            source = connection.execute(
+                """SELECT member_id FROM events WHERE factory_id = ? AND type = 'user.ask.created'
+                   AND json_extract(data_json, '$.inbox_id') = ? LIMIT 1""",
+                (factory_id, row["id"]),
+            ).fetchone()
+        sender = source[0] if source else None
+        recipient = connection.execute(
+            """SELECT m.id, m.handle FROM members m JOIN roles r ON r.id = m.role_id
+               LEFT JOIN harnesses h ON h.id = m.harness_id
+               WHERE m.factory_id = :factory AND m.status != 'failed'
+                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached')
+                 AND (m.status != 'stopped' OR (m.id IN (:sender, :owner) AND m.session_ref != ''
+                      AND h.installed = 1 AND h.healthy = 1 AND json_extract(h.supports_json, '$.native_resume_verified') = 1
+                      AND NOT EXISTS (SELECT 1 FROM members live WHERE live.factory_id = m.factory_id
+                          AND live.session_ref = m.session_ref AND live.harness_id = m.harness_id
+                          AND live.status NOT IN ('failed', 'stopped'))))
+                 AND (m.id IN (:sender, :owner) OR (:task IS NULL AND r.name = 'supervisor'))
+               ORDER BY CASE WHEN m.id = :sender THEN 0 WHEN m.id = :owner THEN 1 ELSE 2 END,
+                        m.created_at DESC, m.id LIMIT 1""",
+            {"factory": factory_id, "sender": sender, "owner": woken_member, "task": task_id},
+        ).fetchone()
+        if not recipient:
+            return None
+        if recipient["id"] != woken_member:
+            self.message_send(
+                {"to": recipient["id"], "task_id": task_id,
+                 "body": f"User reply to {row['id']} ({row['summary']}):\n{answer}"},
+                factory_id=factory_id, actor=actor,
+            )
+        return recipient["handle"]
+
     def _resolve_inbox(
         self,
         data: dict[str, Any],
@@ -3281,6 +3326,7 @@ class Service:
                 (status, _dump(answer), utc_now(), item_id),
             )
             task_id = details.get("task_id")
+            woken_member = None
             if task_id:
                 task = connection.execute("SELECT * FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])).fetchone()
                 if task and task["state"] == "waiting_user":
@@ -3291,15 +3337,19 @@ class Service:
                         """,
                         (utc_now(), task_id),
                     )
+                    woken_member = task["assignee_id"]
                     self._event(
                         connection, factory["id"], actor, "task.unblocked",
                         task_id=task_id, member_id=task["assignee_id"],
                         data={"inbox_id": item_id, "answer": answer} if status == "answered" else {"inbox_id": item_id},
                     )
+            receipt = {}
+            if row["kind"] == "user.ask" and status == "answered":
+                receipt["queued_for"] = self._queue_inbox_reply(connection, row, details, answer, woken_member, actor)
             self._event(connection, factory["id"], actor, f"inbox.{status}", task_id=task_id, data={"inbox_id": item_id})
             return {
                 **dict(connection.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()),
-                "answer": answer,
+                "answer": answer, **receipt,
             }
 
     def inbox_answer(

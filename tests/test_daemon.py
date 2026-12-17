@@ -436,7 +436,16 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     wait_for(lambda: next(item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == message["id"])["delivered_at"])
     plain_prompt = next(json.loads(line) for line in prompt_log.read_text().splitlines() if message["id"] in json.loads(line))
     assert plain_prompt == f"Message {message['id']}:\ndeliver once running\nAcknowledge this message with message.ack."
+    announcement = command(env, "message", "send", "--to", "user", "--body", "Import complete")
+    question = next(item for item in command(env, "inbox", "list") if item["details"].get("message_id") == announcement["id"])
+    reply = command(env, "inbox", "answer", question["id"], "--answer", "thanks for the import")
+    assert reply["queued_for"] == member["handle"]
+    wait_for(lambda: "thanks for the import" in prompt_log.read_text())
     unrelated = command(env, "task", "create", "--title", "Unrelated")
+    private = command(env, "message", "send", "--to", "user", "--body", "Task-only note", "--task", unrelated["id"])
+    private_ask = next(item for item in command(env, "inbox", "list") if item["details"].get("message_id") == private["id"])
+    private_reply = command(env, "inbox", "answer", private_ask["id"], "--answer", "unrelated-private-answer")
+    assert private_reply["queued_for"] is None
     command(env, "task", "block", unrelated["id"], "--on", "user", "--reason", "Unrelated question")
     unrelated_ask = next(item for item in command(env, "inbox", "list") if item["details"].get("task_id") == unrelated["id"])
     command(env, "inbox", "answer", unrelated_ask["id"], "--answer", "unrelated-private-answer")

@@ -57,14 +57,14 @@ function button(label, action, attrs = "") { return `<button type="button" class
 function select(label, key, values) {
   return `<label>${esc(label)}<select data-filter="${key}"><option value="">All</option>${values.map(value => `<option value="${esc(value)}" ${state.filters[key] === value ? "selected" : ""}>${esc(value)}</option>`).join("")}</select></label>`;
 }
-function openDialog(title, fields, submit, label = "Save") {
+function openDialog(title, fields, submit, label = "Save", onSaved) {
   $("#dialog-content").innerHTML = `<h2>${esc(title)}</h2><p id="dialog-error" role="alert"></p>${fields}`;
   $("#dialog-submit").textContent = label;
   const dialog = $("#dialog");
   $("#dialog-form").onsubmit = async event => {
     if (event.submitter?.value === "cancel") return;
     event.preventDefault();
-    try { await submit(new FormData(event.currentTarget)); dialog.close(); await refresh(); }
+    try { const result = await submit(new FormData(event.currentTarget)); dialog.close(); await refresh(); onSaved?.(result); }
     catch (error) { $("#dialog-error").textContent = error instanceof Error ? error.message : String(error); }
   };
   dialog.showModal();
@@ -101,8 +101,8 @@ async function showFolders(name, path) {
 }
 const textField = (label, name, value = "") => `<label>${esc(label)}<textarea name="${esc(name)}">${esc(value)}</textarea></label>`;
 
-async function refresh() {
-  notice("");
+async function refresh(keepInfo = false) {
+  if (!keepInfo || $("#notice").dataset.kind !== "info") notice("");
   const selected = state.factory?.id || (!state.initialized ? (await api("status", {}, null)).selected_factory?.id : null);
   state.factories = await api("factory.list", {}, null);
   state.factory = state.factories.find(factory => factory.id === selected) || state.factories.find(factory => factory.status !== "archived") || state.factories[0] || null;
@@ -137,7 +137,7 @@ async function poll() {
     );
     if (streamDirty || JSON.stringify([factories, tasks, inbox, members, repos, events]) !== old) {
       streamDirty = false;
-      await refresh();
+      await refresh(true);
     }
   } catch (error) { notice(error); }
   finally { state.refreshing = false; }
@@ -362,7 +362,7 @@ async function action(name, element) {
       if (decision) return api(choice === "Approve" ? "inbox.approve" : "inbox.reject", { id, answer });
       if (item.kind === "permission" && choice === "Allow once" && notes) return api("inbox.approve", { id, answer });
       return api("inbox.answer", notes ? { id, answer } : { id, choice });
-    }, "Send reply");
+    }, "Send reply", result => info(result.queued_for ? `Reply queued for @${result.queued_for}.` : ("queued_for" in result ? "Reply saved. No active recipient was available." : "Reply saved.")));
   } else if (name === "stop-member") {
     if (confirm("Stop this member?")) { await api("member.stop", { id }); await refresh(); }
   } else if (name === "open-member") {
