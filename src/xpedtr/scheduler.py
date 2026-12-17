@@ -143,11 +143,11 @@ class Scheduler:
 
     async def _loop(self) -> None:
         while True:
-            dispatch_ready(self.service)
             for member_id, worker in tuple(self.workers.items()):
                 if worker.done():
                     self.workers.pop(member_id)
                     await asyncio.gather(worker, return_exceptions=True)
+            dispatch_ready(self.service, self.workers)
             with self.db.connect() as connection:
                 members = connection.execute(
                     """

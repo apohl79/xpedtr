@@ -72,3 +72,46 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
     wakes = [e for e in cli('events') if e['type'] == 'scheduler.ready_work']
     assert [(e['task_id'], e['member_id']) for e in wakes] == [(tid, lead['id'])]
     assert sum('scheduler.ready_work' in p and tid in p for p in prompts()) == 1
+
+
+def test_failed_native_resume_replaces_lead_once(daemon, tmp_path):
+    env, start = daemon
+    start()
+    db = Database(Path(env['XPEDTR_HOME']) / 'factory.db')
+    fixture = tmp_path / 'reject_load.py'
+    fixture.write_text(FIXTURE.read_text().replace('    elif method in ("session/new", "session/load"):', '''    elif method == "session/load":
+        send({"id": message["id"], "error": {"code": -32000, "message": "session unavailable"}})
+    elif method == "session/new":''').replace('session = "mock-session"', 'session = str(os.getpid())'))
+    with db.transaction() as con:
+        con.execute("""INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+            supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+            VALUES ('fixture','acp',?,?,'[]','{"native_resume_verified":true}','{}',0,1,1,'now','now')""",
+                    (sys.executable, json.dumps([str(fixture)])))
+    source = make_repository(tmp_path / 'source')
+    command(env, 'factory', 'create', 'replacement', '--no-supervisor', '--repo', str(source),
+            '--worktree-root', str(tmp_path / 'trees'))
+
+    def dispatch(title):
+        task = command(env, 'task', 'create', '--title', title, '--acceptance', 'Verify the task')['id']
+        command(env, 'task', 'transition', task, '--to', 'ready')
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            with db.connect() as con:
+                done = con.execute("""SELECT wake.member_id FROM events wake JOIN events done
+                    ON json_extract(done.data_json,'$.event_id')=wake.id AND done.member_id=wake.member_id
+                    WHERE wake.type='scheduler.ready_work' AND wake.task_id=? AND done.type='scheduler.prompt_completed'""",
+                                   (task,)).fetchone()
+            if done:
+                return task, done[0]
+            time.sleep(.05)
+        raise AssertionError('No completed ready-work wake')
+
+    first, original = dispatch('First batch')
+    command(env, 'task', 'claim', first, '--member', original)
+    command(env, 'member', 'stop', original, '--yes')
+    _, replacement = dispatch('Second batch')
+    members = {m['id']: m for m in command(env, 'member', 'list')}
+    assert len(members) == 2 and replacement != original
+    assert members[original]['status'] == 'failed'
+    assert members[replacement]['session_ref'] != members[original]['session_ref']
+    assert [e['member_id'] for e in command(env, 'events') if e['type'] == 'scheduler.lead_resuming'] == [original]

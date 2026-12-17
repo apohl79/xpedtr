@@ -161,3 +161,34 @@ def test_unschedulable_lead_does_not_strand_ready_task(factory, availability):
     dispatch_ready(Service(Database(service.db.path)))
     assert events(service, 'scheduler.ready_work')[-1] == replacement
     assert len(service.member_list({}, factory_id=fid)) == 2
+
+
+@pytest.mark.parametrize('change', ['retired', 'updated', 'targeted'])
+def test_saved_lead_obeys_current_launch_policy_and_targeted_wakes(factory, change):
+    from xpedtr.scheduler import Scheduler
+
+    service, fid = factory
+    old = service.member_spawn({'role': 'team-lead'}, factory_id=fid)['id']
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET session_ref='old-session' WHERE id=?", (old,))
+    service.member_stop({'id': old}, factory_id=fid)
+    if change == 'targeted':
+        replacement = service.member_spawn({'role': 'team-lead'}, factory_id=fid)['id']
+        service.message_send({'to': old, 'body': 'Follow up on your work'}, factory_id=fid)
+        Scheduler(service.db, mcp_command='xpedtr')._wake_stopped(old)
+        assert service.member_show({'id': old}, factory_id=fid)['status'] == 'starting'
+    elif change == 'retired':
+        service.role_retire({'name': 'team-lead'}, factory_id=fid)
+    else:
+        service.role_update({'name': 'team-lead', 'patch': {'permissions': []}}, factory_id=fid)
+    ready(service, fid, 'New work')
+    dispatch_ready(service)
+    wakes = events(service, 'scheduler.ready_work')
+    if change == 'targeted':
+        assert [wake['member_id'] for wake in wakes] == [replacement]
+    else:
+        assert service.member_show({'id': old}, factory_id=fid)['status'] == 'stopped'
+        if change == 'retired':
+            assert not wakes and events(service, 'scheduler.dispatch_deferred')
+        else:
+            assert len(wakes) == 1 and wakes[0]['member_id'] != old

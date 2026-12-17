@@ -170,6 +170,43 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
                 assert public_text() == [("agent", "OK"), ("user", "Native direct question"), ("agent", "OK")]
                 verify_thread_member(native)
         command(env, "member", "stop", member["id"], "--yes")
+
+        command(env, "role", "configure", "team-lead", "--harness", "xk", "--model", "xk-model")
+
+        def dispatch(title):
+            task = command(env, "task", "create", "--title", title, "--acceptance", "Dispatch confirmed")["id"]
+            command(env, "task", "transition", task, "--to", "ready")
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                with database.connect() as con:
+                    wake = con.execute(
+                        """SELECT w.member_id FROM events w JOIN events done ON done.member_id=w.member_id
+                           AND json_extract(done.data_json, '$.event_id')=w.id
+                           WHERE w.task_id=? AND w.type='scheduler.ready_work'
+                           AND done.type='scheduler.prompt_completed'""", (task,),
+                    ).fetchone()
+                if wake:
+                    return task, command(env, "member", "show", wake["member_id"])
+                time.sleep(.2)
+            pytest.fail(f"No completed lead dispatch for {task}: {command(env, 'events')}")
+
+        first, lead = dispatch("Coordinate first native-session task")
+        command(env, "task", "claim", first, "--member", lead["id"])
+        command(env, "member", "stop", lead["id"], "--yes")
+        second, resumed = dispatch("Coordinate second native-session task")
+        assert resumed["id"] == lead["id"]
+        assert resumed["native_session_ref"] == lead["native_session_ref"]
+        with native_client() as native:
+            thread = rpc(native, 5, "thread/read", {"threadId": resumed["native_session_ref"], "includeTurns": True})["thread"]
+            turns = [json.dumps(turn["items"]) for turn in thread["turns"] if turn["status"] == "completed"]
+            assert any(first in turn for turn in turns)
+            assert any(second in turn for turn in turns)
+            response = rpc(native, 6, "mcpServer/tool/call", {
+                "threadId": thread["id"], "server": "xpedtr", "tool": "factory.context", "arguments": {},
+            })
+            assert not response.get("isError"), response
+            assert json.loads(response["content"][0]["text"])["member_id"] == lead["id"]
+        command(env, "member", "stop", lead["id"], "--yes")
     finally:
         server.terminate()
         model.shutdown()

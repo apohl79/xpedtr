@@ -2596,6 +2596,7 @@ class Service:
         actor: str = "user",
         member_id: str | None = None,
         automatic: bool = False,
+        resume_member: str | None = None,
         **_: Any,
     ) -> dict[str, Any]:
         role_name = data.get("role")
@@ -2714,6 +2715,16 @@ class Service:
                 raise ServiceError(
                     f"model {model_id} belongs to harness {model['harness_id']}, not {harness_id}"
                 )
+            if automatic and resume_member and role_name == "team-lead":
+                resumed = connection.execute(
+                    """UPDATE members SET status='starting', updated_at=? WHERE id=? AND factory_id=?
+                       AND role_id=? AND harness_id=? AND model_id IS ? AND status IN ('failed','stopped')
+                       AND session_ref <> '' RETURNING id""",
+                    (utc_now(), resume_member, factory["id"], role["id"], harness_id, model_id),
+                ).fetchone()
+                if resumed:
+                    self._event(connection, factory["id"], actor, "scheduler.lead_resuming", member_id=resume_member)
+                    return {"id": resume_member}
             handle = data.get("handle")
             if not handle:
                 taken = {row["handle"] for row in connection.execute(

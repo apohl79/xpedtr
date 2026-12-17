@@ -1,6 +1,7 @@
 """Wake team leads for unowned, actionable work without claiming it for them."""
 
 import sqlite3
+from collections.abc import Collection
 
 from .service import Service, ServiceError
 
@@ -20,7 +21,7 @@ def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | Non
     runnable = """SELECT m.id FROM members m JOIN roles r ON r.id=m.role_id
                   WHERE m.factory_id=? AND r.name='team-lead' AND m.status IN ('starting','idle','busy')
                     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.attached')
-                  ORDER BY m.rowid"""
+                  ORDER BY m.rowid DESC"""
     lead = connection.execute(f"{runnable} LIMIT 1", (factory_id,)).fetchone()
     lead_id = lead['id'] if lead else None
     tasks = connection.execute(
@@ -31,7 +32,11 @@ def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | Non
                   SELECT 1 FROM events wake JOIN members recipient ON recipient.id=wake.member_id
                   WHERE wake.factory_id=f.id AND wake.task_id=t.id AND wake.type='scheduler.ready_work'
                     AND (wake.member_id IN (SELECT id FROM runnable)
-                         OR (? IS NULL AND recipient.status IN ('failed','stopped')))
+                         OR (? IS NULL AND recipient.status IN ('failed','stopped')
+                             AND NOT (recipient.status='failed' AND recipient.session_ref IS NOT NULL
+                                 AND json_extract(wake.data_json,'$.resume') IS 1
+                                 AND NOT EXISTS (SELECT 1 FROM events started WHERE started.member_id=recipient.id
+                                     AND started.type='member.started' AND started.id>wake.id))))
                     AND NOT EXISTS (
                         SELECT 1 FROM events change WHERE change.factory_id=f.id AND change.id>wake.id
                           AND ((change.task_id=t.id AND change.type IN ('task.transitioned','task.unblocked','scheduler.ready_work'))
@@ -44,7 +49,18 @@ def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | Non
     return lead_id, tasks
 
 
-def dispatch_ready(service: Service) -> None:
+def _previous_lead(connection: sqlite3.Connection, factory_id: str) -> sqlite3.Row | None:
+    return connection.execute(
+        """SELECT m.id, m.status, m.session_ref, (SELECT e.type FROM events e WHERE e.member_id=m.id AND e.type IN
+                      ('scheduler.lead_resuming','member.started') ORDER BY e.id DESC LIMIT 1) AS last_resume
+           FROM members m JOIN roles r ON r.id=m.role_id
+           WHERE m.factory_id=? AND r.name='team-lead'
+             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.attached')
+           ORDER BY m.rowid DESC LIMIT 1""", (factory_id,),
+    ).fetchone()
+
+
+def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
     with service.db.connect() as connection:
         factories = connection.execute(
             f"""SELECT DISTINCT f.id FROM factories f JOIN tasks t ON t.factory_id=f.id
@@ -59,11 +75,19 @@ def dispatch_ready(service: Service) -> None:
             lead, tasks = _pending(connection, factory_id)
             if not tasks:
                 continue
+            resuming = False
             if lead is None:
+                previous_lead = _previous_lead(connection, factory_id)
+                if previous_lead and previous_lead['status'] in ('stopped', 'failed') and previous_lead['id'] in running:
+                    continue  # Let the old scheduler worker release its client before reusing the member.
                 try:
+                    candidate = (previous_lead['id'] if previous_lead and previous_lead['session_ref']
+                                 and previous_lead['last_resume'] != 'scheduler.lead_resuming' else None)
                     lead = service.member_spawn(
                         {'role': 'team-lead'}, factory_id=factory_id, actor='scheduler', automatic=True,
+                        resume_member=candidate,
                     )['id']
+                    resuming = lead == candidate
                 except ServiceError as error:
                     previous = connection.execute(
                         """SELECT type, json_extract(data_json,'$.reason') AS reason FROM events
@@ -76,4 +100,4 @@ def dispatch_ready(service: Service) -> None:
                     continue
             for task in tasks:
                 service._event(connection, factory_id, 'scheduler', 'scheduler.ready_work',
-                               member_id=lead, task_id=task['id'])
+                               member_id=lead, task_id=task['id'], data={'resume': True} if resuming else None)
