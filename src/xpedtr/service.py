@@ -3299,6 +3299,13 @@ class Service:
                 (factory_id, row["id"]),
             ).fetchone()
         sender = source[0] if source else None
+        factory_ask = not details.get("message_id") and source is not None and sender is None
+        owner = woken_member
+        if factory_ask and task_id and owner is None:
+            task = connection.execute(
+                "SELECT assignee_id FROM tasks WHERE factory_id = ? AND id = ?", (factory_id, task_id),
+            ).fetchone()
+            owner = task[0] if task else None
         recipient = connection.execute(
             """SELECT m.id, m.handle FROM members m JOIN roles r ON r.id = m.role_id
                LEFT JOIN harnesses h ON h.id = m.harness_id
@@ -3309,10 +3316,10 @@ class Service:
                       AND NOT EXISTS (SELECT 1 FROM members live WHERE live.factory_id = m.factory_id
                           AND live.session_ref = m.session_ref AND live.harness_id = m.harness_id
                           AND live.status NOT IN ('failed', 'stopped'))))
-                 AND (m.id IN (:sender, :owner) OR (:task IS NULL AND r.name = 'supervisor'))
+                 AND (m.id IN (:sender, :owner) OR (:allow_supervisor AND r.name = 'supervisor'))
                ORDER BY CASE WHEN m.id = :sender THEN 0 WHEN m.id = :owner THEN 1 ELSE 2 END,
                         m.created_at DESC, m.id LIMIT 1""",
-            {"factory": factory_id, "sender": sender, "owner": woken_member, "task": task_id},
+            {"factory": factory_id, "sender": sender, "owner": owner, "allow_supervisor": not task_id or factory_ask},
         ).fetchone()
         if not recipient:
             return None

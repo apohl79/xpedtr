@@ -449,6 +449,14 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     command(env, "task", "block", unrelated["id"], "--on", "user", "--reason", "Unrelated question")
     unrelated_ask = next(item for item in command(env, "inbox", "list") if item["details"].get("task_id") == unrelated["id"])
     command(env, "inbox", "answer", unrelated_ask["id"], "--answer", "unrelated-private-answer")
+    orphan = command(env, "task", "create", "--title", "Unassigned question")
+    command(env, "task", "block", orphan["id"], "--on", "user", "--reason", "Need input")
+    ask = command(env, "user", "ask", "--summary", "Which recording?", "--why", "Need input", "--task", orphan["id"])
+    reply = command(env, "inbox", "answer", ask["id"], "--answer", "Use the saved recording")
+    assert reply["queued_for"] == member["handle"]
+    wait_for(lambda: "Use the saved recording" in prompt_log.read_text())
+    prompts = [json.loads(line) for line in prompt_log.read_text().splitlines() if "Use the saved recording" in line]
+    assert len(prompts) == 1 and ask["id"] in prompts[0] and orphan["id"] in prompts[0]
     task = command(env, "task", "create", "--title", "Wake task", "--acceptance", "Finish")
     linked = command(env, "message", "send", "--to", member["id"], "--body", "linked instruction", "--task", task["id"])
     wait_for(lambda: next(item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == linked["id"])["delivered_at"])
@@ -456,6 +464,10 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     assert linked_prompt == f"Message {linked['id']}:\nTask: {task['id']}\nlinked instruction\nAcknowledge this message with message.ack."
     command(env, "task", "transition", task["id"], "--to", "ready")
     command(env, "task", "claim", task["id"], "--member", member["id"])
+    owned = command(env, "user", "ask", "--summary", "Which source?", "--why", "Confirm", "--task", task["id"])
+    reply = command(env, "inbox", "answer", owned["id"], "--answer", "Use the assigned source")
+    assert reply["queued_for"] == member["handle"]
+    wait_for(lambda: "Use the assigned source" in prompt_log.read_text())
     command(env, "task", "block", task["id"], "--on", "user", "--reason", "Which approach?")
     ask = next(item for item in command(env, "inbox", "list") if item["details"].get("task_id") == task["id"])
     command(env, "inbox", "answer", ask["id"], "--answer", "use the small approach")
