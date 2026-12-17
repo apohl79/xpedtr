@@ -23,12 +23,12 @@ WITH origins AS (
     LEFT JOIN messages m ON m.factory_id = i.factory_id AND m.id = json_extract(i.details_json,'$.message_id')
     LEFT JOIN origins ON origins.ask = i.id
     WHERE i.factory_id = :factory
-), exchanges(id,kind,ts,src,dst,body,task_id,inbox_id,status) AS (
+), exchanges(id,kind,ts,src,dst,body,task_id,inbox_id,status,reply_to) AS (
     SELECT 'm:' || m.id,'message',m.created_at,
            COALESCE(m.from_member_id,CASE WHEN m.to_user THEN 'factory' ELSE 'you' END),
            COALESCE(m.to_member_id,CASE WHEN m.to_user THEN 'you' ELSE 'factory' END),
            m.body,m.task_id,NULL,
-           CASE WHEN m.acknowledged_at IS NOT NULL THEN 'acknowledged' WHEN m.delivered_at IS NOT NULL THEN 'delivered' ELSE 'queued' END
+           CASE WHEN m.acknowledged_at IS NOT NULL THEN 'acknowledged' WHEN m.delivered_at IS NOT NULL THEN 'delivered' ELSE 'queued' END,NULL
     FROM messages m WHERE m.factory_id = :factory AND m.id NOT IN (
         SELECT json_extract(details_json,'$.message_id') FROM items WHERE json_extract(details_json,'$.message_id') IS NOT NULL
         UNION ALL
@@ -39,10 +39,10 @@ WITH origins AS (
     SELECT 'q:' || id,'question',created_at,sender,'you',
            summary || CASE WHEN message_body IS NOT NULL AND message_body != summary THEN char(10)||char(10)||message_body ELSE '' END
                || CASE WHEN why != '' AND why != summary AND why != COALESCE(message_body,'') THEN char(10)||char(10)||why ELSE '' END,
-           task_id,id,status FROM items
+           task_id,id,status,NULL FROM items
     UNION ALL
     SELECT 'r:' || id,'answer',resolved_at,'you',sender,
-           COALESCE(json_extract(answer_json,'$'),status),task_id,id,status
+           COALESCE(json_extract(answer_json,'$'),status),task_id,id,status,summary
     FROM items i WHERE resolved_at IS NOT NULL AND EXISTS (
         SELECT 1 FROM events e WHERE e.factory_id=:factory
         AND e.type IN ('inbox.answered','inbox.approved','inbox.rejected')
@@ -152,7 +152,7 @@ def conversations(
         query = """WITH entries AS (
             SELECT printf('t:%020d',id) AS id,'transcript' AS kind,created_at AS ts,
                    CASE speaker WHEN 'user' THEN 'input' ELSE member_id END AS src,text AS body,
-                   NULL AS task_id,NULL AS inbox_id,NULL AS status,:thread AS thread
+                   NULL AS task_id,NULL AS inbox_id,NULL AS status,NULL AS reply_to,:thread AS thread
             FROM acp_messages WHERE factory_id=:factory AND member_id=:mid AND session_id=:sid
         )"""
     else:
@@ -174,7 +174,7 @@ def conversations(
         for row in connection.execute(
             query
             + f"""
-        SELECT id,kind,ts,src,body,task_id,inbox_id,status FROM entries WHERE thread=:thread {window}
+        SELECT id,kind,ts,src,body,task_id,inbox_id,status,reply_to FROM entries WHERE thread=:thread {window}
         ORDER BY ts DESC,id DESC LIMIT {_PAGE + 1}""",
             params,
         )

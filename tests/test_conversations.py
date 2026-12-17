@@ -44,6 +44,7 @@ def test_factory_conversation_history_is_scoped_and_actionable(tmp_path):
         {"summary": "Proceed?", "why": "Ready", "options": ["Yes", "Defer"]},
         member_id="mem_chief",
     )
+    run("user.ask", {"summary": "Another question?", "why": "Unrelated"}, member_id="mem_chief")
     run("inbox.answer", {"id": ask["id"], "choice": "Defer"})
     msg = run(
         "message.send",
@@ -55,8 +56,8 @@ def test_factory_conversation_history_is_scoped_and_actionable(tmp_path):
     assert len(desc) == 3
     assert sum(bool(t.get("can_compose")) for t in desc) == 1
     history = run("conversation.list", {"thread_id": "pair:mem_chief:you"})["entries"]
-    assert len(history) == 4
-    assert [r["body"] for r in history if r["kind"] == "answer"] == ["Defer"]
+    assert len(history) == 5
+    assert [(r["reply_to"], r["body"]) for r in history if r["kind"] == "answer"] == [("Proceed?", "Defer")]
     notice = next(r for r in history if "A full announcement" in r["body"])
     assert notice["status"] == "open" and notice["inbox_id"] != msg["id"]
     assert (

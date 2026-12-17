@@ -227,10 +227,11 @@ async function selectConversation(id) {
 }
 function conversationEntry(entry) {
   const kind = { question: "Question", answer: "Reply" }[entry.kind];
+  const context = entry.kind === "answer" ? `<blockquote><small>In reply to</small>${esc(entry.reply_to || entry.inbox_id)}</blockquote>` : "";
   const open = entry.inbox_id && state.inbox.some(item => item.id === entry.inbox_id);
   const date = new Date(entry.ts);
   const stamp = Number.isFinite(date.valueOf()) ? date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : entry.ts;
-  return `<li class="conversation-entry"><header><strong>${esc(entry.speaker)}</strong>${kind ? `<small class="conversation-kind">${kind}</small>` : ""}<time datetime="${esc(entry.ts)}" title="${esc(entry.ts)}">${esc(stamp)}</time></header><p>${esc(entry.body)}</p>${open && entry.kind !== "answer" ? button("Reply…", "reply", `data-id="${esc(entry.inbox_id)}"`) : ""}</li>`;
+  return `<li class="conversation-entry"><header><strong>${esc(entry.speaker)}</strong>${kind ? `<small class="conversation-kind">${kind}</small>` : ""}<time datetime="${esc(entry.ts)}" title="${esc(entry.ts)}">${esc(stamp)}</time></header>${context}<p>${esc(entry.body)}</p>${open && entry.kind !== "answer" ? button("Reply…", "reply", `data-id="${esc(entry.inbox_id)}"`) : ""}</li>`;
 }
 async function renderConversations() {
   const factory = state.factory;
