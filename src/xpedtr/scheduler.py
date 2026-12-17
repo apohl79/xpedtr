@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import tempfile
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from math import isfinite
@@ -458,6 +459,36 @@ class Scheduler:
                 if event["type"] == "task.unblocked" and "answer" in data:
                     prompt += "\nUser answer: " + json.dumps(data["answer"], ensure_ascii=False)
                 return ("event", str(event["id"]), prompt)
+            if member["role_name"] == "team-lead" and time.monotonic() >= member.get("next_handoff_check", 0):
+                member["next_handoff_check"] = time.monotonic() + 30
+                stalled = connection.execute(
+                    """SELECT claim.id, t.id AS task, t.title, owner.id AS owner FROM tasks t
+                       JOIN members owner ON owner.id=t.assignee_id AND owner.factory_id=t.factory_id
+                       JOIN events claim ON claim.id=(SELECT MAX(c.id) FROM events c WHERE c.factory_id=t.factory_id
+                           AND c.task_id=t.id AND c.type='task.claimed')
+                       WHERE t.factory_id=? AND t.state='in_progress' AND owner.status='idle'
+                         AND claim.member_id=owner.id AND claim.actor=? AND owner.id<>claim.actor
+                         AND EXISTS (SELECT 1 FROM events wake JOIN events done ON done.factory_id=wake.factory_id
+                             AND done.member_id=wake.member_id AND done.type='scheduler.prompt_completed'
+                             AND json_extract(done.data_json,'$.event_id')=wake.id
+                             WHERE wake.factory_id=t.factory_id AND wake.task_id=t.id AND wake.member_id=owner.id
+                               AND wake.id>=claim.id AND wake.type IN ('task.claimed','member.spawn_requested'))
+                         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.factory_id=t.factory_id
+                             AND m.task_id=t.id AND m.from_member_id=owner.id AND m.to_member_id=claim.actor
+                             AND m.created_at>=claim.ts)
+                         AND NOT EXISTS (SELECT 1 FROM events checked WHERE checked.factory_id=t.factory_id
+                             AND checked.type='scheduler.handoff_checked'
+                             AND json_extract(checked.data_json,'$.claim_id')=claim.id)
+                       ORDER BY claim.id LIMIT 1""", (member["factory_id"], member["id"]),
+                ).fetchone()
+                if stalled:
+                    return ("handoff", str(stalled["id"]),
+                            f"Xpedtr event: missing assignment handoff. Task {stalled['task']}: {stalled['title']}. "
+                            f"Owner {stalled['owner']} finished an assignment turn and is idle, but this card is "
+                            "still in progress without a task-linked message to you. Check current board evidence. "
+                            "If the outcome is unclear, reach out to that owner with a task-linked message.send "
+                            "for the artifact, checks or concrete blocker. Coordinate independent review if ready. "
+                            "Do not repeat implementation or treat an idle turn as success.")
             if member["role_name"] == "supervisor" and any(
                 scope in ("task.triage", "task.*") for scope in json.loads(member["permissions_json"])
             ):
@@ -530,6 +561,8 @@ class Scheduler:
                 )
                 if result.rowcount:
                     self._event(connection, member, "message.delivered", {"message_id": item_id})
+            elif kind == "handoff":
+                self._event(connection, member, "scheduler.handoff_checked", {"claim_id": int(item_id)})
             elif kind == "intake":
                 self._event(connection, member, "scheduler.intake_reviewed", {"through_event_id": int(item_id)})
             else:

@@ -39,8 +39,8 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
     def prompts():
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def wait(predicate):
-        deadline = time.monotonic() + 15
+    def wait(predicate, timeout=15):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if value := predicate():
                 return value
@@ -61,7 +61,7 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
     previous_token = credential.read_bytes()
     process.terminate()
     process.communicate(timeout=10)
-    _, runtime = start()
+    process, runtime = start()
     wait(lambda: credential.read_bytes() != previous_token)
     for stage in ['plan', 'implement']:
         assert member_call(lead['id'], 'task.transition', id=tid, to=stage)['stage'] == stage
@@ -72,6 +72,15 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
     wakes = [e for e in cli('events') if e['type'] == 'scheduler.ready_work']
     assert [(e['task_id'], e['member_id']) for e in wakes] == [(tid, lead['id'])]
     assert sum('scheduler.ready_work' in p and tid in p for p in prompts()) == 1
+    wait(lambda: any('missing assignment handoff' in p and tid in p and worker['id'] in p for p in prompts()), timeout=45)
+    wait(lambda: any(e['type'] == 'scheduler.handoff_checked' for e in cli('events')))
+    process.terminate()
+    process.communicate(timeout=10)
+    start()
+    wait(lambda: cli('member', 'show', lead['id'])['status'] == 'idle')
+    assert sum('missing assignment handoff' in p for p in prompts()) == 1
+    assert cli('task', 'show', tid)['stage'] == 'implement'
+
 
 
 def test_failed_native_resume_replaces_lead_once(daemon, tmp_path):
