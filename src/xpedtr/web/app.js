@@ -125,7 +125,7 @@ async function refresh(keepInfo = false) {
 }
 
 async function poll() {
-  if (state.refreshing || $("#dialog").open || (!["conversation-picker", "conversation-body"].includes(document.activeElement.id) && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName))) return;
+  if (state.refreshing || document.querySelector("dialog[open]") || (!["conversation-picker", "conversation-body"].includes(document.activeElement.id) && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName))) return;
   state.refreshing = true;
   try {
     const old = JSON.stringify([state.factories, state.tasks, state.inbox, state.members, state.repos, state.events]);
@@ -178,10 +178,37 @@ function board() {
   const filters = `<label>Repository<select data-filter="repo"><option value="">All</option>${repoOptions}</select></label>${select("Label", "label", labels)}<label>Member<select data-filter="member"><option value="">All</option>${memberOptions}</select></label>${select("Stage", "stage", stages)}`;
   const columns = ["New", "Ready", "WIP", "Blocked / waiting", "Done"].map(column => {
     const tasks = filtered.filter(task => taskColumn(task) === column);
-    return `<section class="column" data-col="${esc(column)}"><div class="column-head" data-icon="${columnIcons[column]}">${esc(column)} <span>${tasks.length}</span></div>${tasks.map(task => `<article class="card"><h3>${esc(task.title)}</h3><div class="mono muted">${esc(task.id)}</div><div class="chips"><span class="chip stage">${esc(task.stage)}</span>${task.repo_ids.map(id => `<span class="chip">${esc(repos[id] || id)}</span>`).join("")}${task.assignee_id ? `<span class="chip">@${esc(members[task.assignee_id] || task.assignee_id)}</span>` : ""}${task.reopen_count ? `<span class="chip">Reopened ${task.reopen_count}</span>` : ""}</div>${task.blocked_reason ? `<p class="note bad">${esc(task.blocked_reason)}</p>` : ""}</article>`).join("")}</section>`;
+    return `<section class="column" data-col="${esc(column)}"><div class="column-head" data-icon="${columnIcons[column]}">${esc(column)} <span>${tasks.length}</span></div>${tasks.map(task => `<article class="card task-tile"><h3><button type="button" class="task-open" aria-haspopup="dialog" data-action="task-detail" data-id="${esc(task.id)}">${esc(task.title)}</button></h3><div class="mono muted">${esc(task.id)}</div><div class="chips"><span class="chip stage">${esc(task.stage)}</span>${task.repo_ids.map(id => `<span class="chip">${esc(repos[id] || id)}</span>`).join("")}${task.assignee_id ? `<span class="chip">@${esc(members[task.assignee_id] || task.assignee_id)}</span>` : ""}${task.reopen_count ? `<span class="chip">Reopened ${task.reopen_count}</span>` : ""}</div>${task.blocked_reason ? `<p class="note bad"><span>${esc(task.blocked_reason)}</span></p>` : ""}</article>`).join("")}</section>`;
   }).join("");
   return `<div class="row board-heading"><h2>Task board <small>${filtered.length === state.tasks.length ? state.tasks.length : `${filtered.length} of ${state.tasks.length}`} ${state.tasks.length === 1 ? "task" : "tasks"}</small></h2><button data-action="new-task">＋ New task</button></div><div class="toolbar">${filters}</div><div class="board">${columns}</div>`;
 }
+async function openTask(id) {
+  const dialog = $("#task-detail");
+  const content = $("#task-detail-body");
+  const request = ++openTaskRequest;
+  content.textContent = "Loading task…";
+  dialog.showModal();
+  try {
+    const task = await api("task.show", { id });
+    if (!dialog.open || request !== openTaskRequest) return;
+    const section = (title, html) => html ? `<section><h3>${esc(title)}</h3>${html}</section>` : "";
+    const items = values => values.length ? `<ul>${values.map(v => `<li>${esc(v)}</li>`).join("")}</ul>` : "";
+    const owner = state.members.find(m => m.id === task.assignee_id)?.handle || task.assignee_id;
+    const repos = task.repo_ids.map(id => state.repos.find(r => r.id === id)?.path || id);
+    content.innerHTML = `<div class="mono muted">${esc(task.id)}</div><h2>${esc(task.title)}</h2>
+      <div class="chips">${[task.stage, task.state.replaceAll("_", " "), owner ? "@" + owner : "Unassigned", ...(task.reopen_count ? [`Reopened ${task.reopen_count}`] : []), ...task.labels].map(v => `<span class="chip">${esc(v)}</span>`).join("")}</div>`
+      + section("Blocked on " + task.blocked_on, task.blocked_reason && `<p class="note bad">${esc(task.blocked_reason)}</p>`)
+      + section("Description", task.body && `<p>${esc(task.body)}</p>`)
+      + section("Acceptance criteria", items(task.acceptance_criteria))
+      + section("Repositories", items(repos)) + section("Parent task", task.parent_id && esc(task.parent_id))
+      + section("Depends on", items(task.depends_on))
+      + section("Findings", items(task.findings.map(f => `${f.severity} · ${f.id}\n${f.body}`)))
+      + section("Evidence", items(task.evidence.map(e => [e.id, e.summary, e.ref].filter(Boolean).join("\n"))));
+  } catch (error) {
+    if (request === openTaskRequest) content.textContent = error.message;
+  }
+}
+let openTaskRequest = 0;
 const viewMarks = {
   conversations: "M3 4h16v11H8l-5 4z M11 18h6l4 3V9",
   inbox: "M3 13l3-8h12l3 8v6H3z M3 13h5l2 3h4l2-3h5",
@@ -421,6 +448,8 @@ async function action(name, element) {
       state.factory = null;
       state.filters = {}; state.tab = "Board"; state.initialized = false;
     }, "Delete permanently");
+  } else if (name === "task-detail") {
+    await openTask(id);
   } else if (name === "new-task") {
     openDialog("New task", field("Title", "title", "", "text", true) + textField("Description", "body") + textField("Acceptance criteria (one per line)", "acceptance"), form => api("task.create", { title: form.get("title"), body: form.get("body"), acceptance_criteria: form.get("acceptance").split("\n").map(line => line.trim()).filter(Boolean) }), "Create");
   } else if (name === "pause") {
