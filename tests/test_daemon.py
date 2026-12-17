@@ -468,12 +468,15 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     reply = command(env, "inbox", "answer", owned["id"], "--answer", "Use the assigned source")
     assert reply["queued_for"] == member["handle"]
     wait_for(lambda: "Use the assigned source" in prompt_log.read_text())
+    assert command(env, "task", "show", task["id"])["state"] == "new"
+    command(env, "task", "transition", task["id"], "--to", "ready")
+    command(env, "task", "claim", task["id"], "--member", member["id"])
     command(env, "task", "block", task["id"], "--on", "user", "--reason", "Which approach?")
     ask = next(item for item in command(env, "inbox", "list") if item["details"].get("task_id") == task["id"])
     note = command(env, "message", "send", "--to", "user", "--body", "Separate note", "--task", task["id"])
     private = next(item for item in command(env, "inbox", "list") if item["details"].get("message_id") == note["id"])
     assert command(env, "inbox", "answer", private["id"], "--answer", "unrelated-private-answer")["queued_for"] is None
-    command(env, "inbox", "answer", ask["id"], "--answer", "Defer the small approach")
+    command(env, "inbox", "answer", ask["id"], "--answer", "Defer the small approach", "--defer-task")
 
     def wake_prompt():
         prompts = [json.loads(line) for line in prompt_log.read_text().splitlines()]
@@ -481,9 +484,9 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
 
     prompt = wait_for(wake_prompt)
     assert f"Task: {task['id']}" in prompt
-    assert "an answer is not approval" in prompt and "team lead" in prompt
+    assert "parked in Backlog" in prompt and "Do not execute it or reopen" in prompt
     pending = command(env, "task", "show", task["id"])
-    assert pending["state"] == "waiting_user" and pending["assignee_id"] == member["id"]
+    assert pending["state"] == "backlog" and pending["assignee_id"] is None
     assert "unrelated-private-answer" not in "\n".join(json.loads(line) for line in prompt_log.read_text().splitlines())
     process.terminate()
     process.communicate(timeout=6)

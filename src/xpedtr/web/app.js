@@ -155,8 +155,9 @@ function renderShell() {
   $("#tabs").innerHTML = state.tab === "Installation" || !state.factory || state.factory.status === "archived" ? "" : tabs.map(tab => `<button class="${state.tab === tab ? "active" : ""}" aria-current="${state.tab === tab ? "page" : "false"}" data-tab="${esc(tab)}">${esc(tab)}${tab === "Inbox" && state.inbox.length ? `<span class="badge">${state.inbox.length}</span>` : ""}</button>`).join("");
 }
 
-const columnIcons = { "New": "✦", "Ready": "◎", "WIP": "◐", "Blocked / waiting": "⏸", "Done": "✔" };
+const columnIcons = { "Backlog": "≡", "New": "✦", "Ready": "◎", "WIP": "◐", "Blocked / waiting": "⏸", "Done": "✔" };
 function taskColumn(task) {
+  if (task.state === "backlog") return "Backlog";
   if (["blocked", "waiting_user"].includes(task.state)) return "Blocked / waiting";
   if (task.state === "done") return "Done";
   if (task.state === "new") return "New";
@@ -176,7 +177,7 @@ function board() {
   const repoOptions = state.repos.map(repo => `<option value="${esc(repo.id)}" ${state.filters.repo === repo.id ? "selected" : ""}>${esc(repos[repo.id])}</option>`).join("");
   const memberOptions = state.members.map(member => `<option value="${esc(member.id)}" ${state.filters.member === member.id ? "selected" : ""}>${esc(member.handle)}</option>`).join("");
   const filters = `<label>Repository<select data-filter="repo"><option value="">All</option>${repoOptions}</select></label>${select("Label", "label", labels)}<label>Member<select data-filter="member"><option value="">All</option>${memberOptions}</select></label>${select("Stage", "stage", stages)}`;
-  const columns = ["New", "Ready", "WIP", "Blocked / waiting", "Done"].map(column => {
+  const columns = Object.keys(columnIcons).map(column => {
     const tasks = filtered.filter(task => taskColumn(task) === column);
     return `<section class="column" data-col="${esc(column)}"><div class="column-head" data-icon="${columnIcons[column]}">${esc(column)} <span>${tasks.length}</span></div>${tasks.map(task => `<article class="card task-tile"><h3><button type="button" class="task-open" aria-haspopup="dialog" data-action="task-detail" data-id="${esc(task.id)}">${esc(task.title)}</button></h3><div class="mono muted">${esc(task.id)}</div><div class="chips"><span class="chip stage">${esc(task.stage)}</span>${task.repo_ids.map(id => `<span class="chip">${esc(repos[id] || id)}</span>`).join("")}${task.assignee_id ? `<span class="chip">@${esc(members[task.assignee_id] || task.assignee_id)}</span>` : ""}${task.reopen_count ? `<span class="chip">Reopened ${task.reopen_count}</span>` : ""}</div>${task.blocked_reason ? `<p class="note bad"><span>${esc(task.blocked_reason)}</span></p>` : ""}</article>`).join("")}</section>`;
   }).join("");
@@ -197,6 +198,7 @@ async function openTask(id) {
     const repos = task.repo_ids.map(id => state.repos.find(r => r.id === id)?.path || id);
     content.innerHTML = `<div class="mono muted">${esc(task.id)}</div><h2>${esc(task.title)}</h2>
       <div class="chips">${[task.stage, task.state.replaceAll("_", " "), owner ? "@" + owner : "Unassigned", ...(task.reopen_count ? [`Reopened ${task.reopen_count}`] : []), ...task.labels].map(v => `<span class="chip">${esc(v)}</span>`).join("")}</div>`
+      + (["done", "rejected"].includes(task.state) ? "" : `<div class="task-disposition">${button(task.state === "backlog" ? "Return to intake…" : "Defer to backlog…", task.state === "backlog" ? "task-resume" : "task-defer", `data-id="${esc(id)}"`)}</div>`)
       + section("Blocked on " + task.blocked_on, task.blocked_reason && `<p class="note bad">${esc(task.blocked_reason)}</p>`)
       + section("Description", task.body && `<p>${esc(task.body)}</p>`)
       + section("Acceptance criteria", items(task.acceptance_criteria))
@@ -253,7 +255,7 @@ async function selectConversation(id) {
   await renderConversations();
 }
 function conversationEntry(entry, previous) {
-  const kind = { question: "Question", answer: "Reply", transcript: "Session transcript" }[entry.kind];
+  const kind = { question: entry.status === "withdrawn" ? "Question withdrawn" : "Question", answer: "Reply", transcript: "Session transcript" }[entry.kind];
   const context = entry.kind === "answer" ? `<blockquote><small>In reply to</small>${esc(entry.reply_to || entry.inbox_id)}</blockquote>` : "";
   const open = entry.inbox_id && state.inbox.some(item => item.id === entry.inbox_id);
   const date = new Date(entry.ts);
@@ -450,6 +452,14 @@ async function action(name, element) {
     }, "Delete permanently");
   } else if (name === "task-detail") {
     await openTask(id);
+  } else if (name === "task-defer" || name === "task-resume") {
+    const defer = name === "task-defer";
+    const label = defer ? "Defer to backlog" : "Return to intake";
+    const task = state.tasks.find(task => task.id === id);
+    openDialog(label, `<p><strong>${esc(task?.title || id)}</strong></p>` + textField("Note (optional)", "note"), async form => {
+      await api("task.transition", { id, to: defer ? "backlog" : "new", note: form.get("note").trim() || (defer ? "Deferred by user." : "Returned to intake by user.") });
+      $("#task-detail").close();
+    }, label);
   } else if (name === "new-task") {
     openDialog("New task", field("Title", "title", "", "text", true) + textField("Description", "body") + textField("Acceptance criteria (one per line)", "acceptance"), form => api("task.create", { title: form.get("title"), body: form.get("body"), acceptance_criteria: form.get("acceptance").split("\n").map(line => line.trim()).filter(Boolean) }), "Create");
   } else if (name === "pause") {
@@ -461,13 +471,26 @@ async function action(name, element) {
     const decision = item.kind === "approval" || (item.kind === "permission" && !list(item.options).length);
     const options = decision ? ["Approve", "Reject"] : list(item.options);
     const none = "None of those";
-    const choices = options.length ? [...options.filter(option => option !== none), none] : [];
-    const fields = choices.length ? `<fieldset class="checks reply-choices"><legend>Choose one</legend>${choices.map(option => `<label class="check"><input type="radio" name="choice" value="${esc(option)}" required>${esc(option)}</label>`).join("")}</fieldset>${textField("Notes (optional)", "notes")}` : `<label>Answer<textarea name="answer" required></textarea></label>`;
+    const linked = item.kind === "user.ask" && !!item.details?.task_id;
+    const deferLabel = "Defer task to backlog";
+    const choices = options.filter(option => option !== none);
+    if (options.length) choices.push(none);
+    const deferOption = linked ? `<label class="check"><input type="radio" name="choice" value="backlog" required><span>${deferLabel}<small class="reply-effect">Board action · moves the entire task</small></span></label>` : "";
+    const fields = choices.length ? `<fieldset class="checks reply-choices"><legend>Choose one</legend>${choices.map((option, i) => `<label class="check"><input type="radio" name="choice" value="${i}" required>${esc(option)}</label>`).join("")}${deferOption}</fieldset>${textField("Notes (optional)", "notes")}` : `<label>Answer<textarea name="answer"${linked ? "" : " required"}></textarea></label>${linked ? `<label class="check"><input type="checkbox" name="defer_task">${deferLabel}</label>` : ""}`;
     openDialog("Reply", `<p><strong>${esc(item.summary)}</strong></p>${item.why && item.why !== item.summary ? `<p>${esc(item.why)}</p>` : ""}${fields}`, form => {
-      if (!choices.length) return api("inbox.answer", { id, answer: form.get("answer") });
-      const choice = form.get("choice");
+      if (!choices.length) {
+        const answer = form.get("answer").trim();
+        if (linked && form.has("defer_task")) return api("inbox.answer", { id, answer: answer ? `${deferLabel}\n\nNotes: ${answer}` : deferLabel, defer_task: true });
+        if (!answer) throw new Error("Enter an answer.");
+        return api("inbox.answer", { id, answer });
+      }
+      const selected = form.get("choice");
+      const defer = linked && selected === "backlog";
+      const choice = defer ? deferLabel : choices[selected];
+      if (!choice) throw new Error("Choose a reply.");
       const notes = form.get("notes").trim();
       const answer = notes ? `${choice}\n\nNotes: ${notes}` : choice;
+      if (defer) return api("inbox.answer", { id, answer, defer_task: true });
       if (decision) return api(choice === "Approve" ? "inbox.approve" : "inbox.reject", { id, answer });
       if (item.kind === "permission" && choice === "Allow once" && notes) return api("inbox.approve", { id, answer });
       return api("inbox.answer", notes ? { id, answer } : { id, choice });

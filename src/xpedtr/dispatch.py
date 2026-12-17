@@ -1,4 +1,4 @@
-"""Wake team leads for unowned, actionable work without claiming it for them."""
+"""Wake team leads for actionable work and periodic blocker reviews."""
 
 import sqlite3
 from collections.abc import Collection
@@ -20,20 +20,29 @@ UNOWNED_WORK = """t.state IN ('ready','in_progress') AND t.stage NOT IN ('new','
 
 def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | None, list[sqlite3.Row]]:
     runnable = """SELECT m.id FROM members m JOIN roles r ON r.id=m.role_id
-                  WHERE m.factory_id=? AND r.name='team-lead' AND m.status IN ('starting','idle','busy')
+                  WHERE m.factory_id=:factory AND r.name='team-lead' AND m.status IN ('starting','idle','busy')
                     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.attached')
                   ORDER BY m.rowid DESC"""
-    lead = connection.execute(f"{runnable} LIMIT 1", (factory_id,)).fetchone()
+    lead = connection.execute(f"{runnable} LIMIT 1", {"factory": factory_id}).fetchone()
     lead_id = lead['id'] if lead else None
     tasks = connection.execute(
-        f"""WITH runnable AS ({runnable})
-            SELECT t.id, t.stage FROM tasks t JOIN factories f ON t.factory_id=f.id
-            WHERE f.id=? AND f.status='active' AND {UNOWNED_WORK}
-              AND NOT EXISTS (
+        f"""WITH runnable AS ({runnable}), candidates AS (
+                SELECT t.id, t.stage, t.created_at, 'scheduler.ready_work' AS kind FROM tasks t
+                WHERE t.factory_id=:factory AND {UNOWNED_WORK}
+                UNION ALL
+                SELECT NULL, NULL, NULL, 'scheduler.blocker_review' WHERE EXISTS (
+                    SELECT 1 FROM tasks b WHERE b.factory_id=:factory AND b.state IN ('blocked','waiting_user')
+                      AND (:lead IS NOT NULL OR b.state='blocked' OR NOT EXISTS (
+                          SELECT 1 FROM inbox_items q WHERE q.factory_id=b.factory_id AND q.status='open'
+                          AND q.kind='user.ask' AND json_extract(q.details_json,'$.task_id')=b.id)))
+                  AND NOT EXISTS (SELECT 1 FROM events WHERE factory_id=:factory AND type='scheduler.blockers_reviewed'
+                      AND julianday(ts)>julianday('now','-15 minutes'))
+            ) SELECT t.* FROM candidates t JOIN factories f ON f.id=:factory AND f.status='active'
+            WHERE NOT EXISTS (
                   SELECT 1 FROM events wake JOIN members recipient ON recipient.id=wake.member_id
-                  WHERE wake.factory_id=f.id AND wake.task_id=t.id AND wake.type='scheduler.ready_work'
+                  WHERE wake.factory_id=f.id AND wake.task_id IS t.id AND wake.type=t.kind
                     AND (wake.member_id IN (SELECT id FROM runnable)
-                         OR (? IS NULL AND recipient.status IN ('failed','stopped')
+                         OR (:lead IS NULL AND recipient.status IN ('failed','stopped')
                              AND NOT (recipient.status='failed' AND recipient.session_ref IS NOT NULL
                                  AND json_extract(wake.data_json,'$.resume') IS 1
                                  AND NOT EXISTS (SELECT 1 FROM events started WHERE started.member_id=recipient.id
@@ -41,11 +50,12 @@ def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | Non
                     AND NOT EXISTS (
                         SELECT 1 FROM events change WHERE change.factory_id=f.id AND change.id>wake.id
                           AND ((change.task_id=t.id AND change.type IN ('task.transitioned','task.unblocked','scheduler.ready_work'))
-                            OR (? IS NULL AND change.type IN ('role.configured','model.selected')
+                            OR (t.kind='scheduler.blocker_review' AND change.type IN ('scheduler.blocker_review','scheduler.blockers_reviewed'))
+                            OR (:lead IS NULL AND change.type IN ('role.configured','model.selected')
                                 AND json_extract(change.data_json,'$.role')='team-lead'))
                     )
               ) ORDER BY t.created_at, t.id""",
-        (factory_id, factory_id, lead_id, lead_id),
+        {"factory": factory_id, "lead": lead_id},
     ).fetchall()
     return lead_id, tasks
 
@@ -65,7 +75,7 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
     with service.db.connect() as connection:
         factories = connection.execute(
             f"""SELECT DISTINCT f.id FROM factories f JOIN tasks t ON t.factory_id=f.id
-                WHERE f.status='active' AND {UNOWNED_WORK}"""
+                WHERE f.status='active' AND (({UNOWNED_WORK}) OR t.state IN ('blocked','waiting_user'))"""
         ).fetchall()
     for factory in factories:
         factory_id = factory['id']
@@ -92,7 +102,7 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
                 except ServiceError as error:
                     previous = connection.execute(
                         """SELECT type, json_extract(data_json,'$.reason') AS reason FROM events
-                           WHERE factory_id=? AND type IN ('scheduler.dispatch_deferred','scheduler.ready_work')
+                           WHERE factory_id=? AND type IN ('scheduler.dispatch_deferred','scheduler.ready_work','scheduler.blocker_review')
                            ORDER BY id DESC LIMIT 1""", (factory_id,),
                     ).fetchone()
                     if not previous or previous['type'] != 'scheduler.dispatch_deferred' or previous['reason'] != str(error):
@@ -100,5 +110,5 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
                                        task_id=tasks[0]['id'], data={'reason': str(error), 'role': 'team-lead'})
                     continue
             for task in tasks:
-                service._event(connection, factory_id, 'scheduler', 'scheduler.ready_work',
-                               member_id=lead, task_id=task['id'], data={'stage': task['stage'], **({'resume': True} if resuming else {})})
+                service._event(connection, factory_id, 'scheduler', task['kind'], member_id=lead, task_id=task['id'],
+                               data={**({'stage': task['stage']} if task['stage'] else {}), **({'resume': True} if resuming else {})})

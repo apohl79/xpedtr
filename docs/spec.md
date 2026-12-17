@@ -85,12 +85,20 @@ One host daemon uses one SQLite database at `~/.xpedtr/factory.db`. Every row ex
 
 ## 4. Pipeline (default)
 
-```
-new → ready → plan → implement → review → verify → integrate → done
-                 ↘ blocked / waiting-user (any stage) ↗        ↘ rejected
+```mermaid
+flowchart LR
+    New --> Ready --> Plan --> Implement --> Review --> Verify --> Integrate --> Done
+    Review -- findings --> Implement
+    Verify -- findings --> Implement
+    Active[Unfinished work] -- concrete wait --> Blocked
+    Active -- defer --> Backlog
+    Blocked -- defer --> Backlog
+    Backlog -- reconsider --> New
 ```
 
-Board columns are grouped as **New**, **Ready**, **WIP** (`plan`, `implement`, `review`, `verify`, `integrate`), **Blocked/Waiting**, and **Done**. Repository, label, member, and stage are filters on the factory board. They are never separate boards.
+Board columns are grouped as **Backlog**, **New**, **Ready**, **WIP** (`plan`, `implement`, `review`, `verify`, `integrate`), **Blocked/Waiting**, and **Done**. Repository, label, member, and stage are filters on the factory board. They are never separate boards.
+
+**Backlog** is a deliberate decision to do work later. It has no active owner and is not dispatched. Use `task.transition(to="backlog", note=...)` to park a card; release it to `new` for fresh intake, not straight back to delivery. The same card retains its evidence, findings, and dependencies. A linked Inbox reply can explicitly defer the task (`inbox answer ID --answer "Later" --defer-task`). Notes alone are not authorization. **Blocked** means there is a concrete outstanding condition, such as a dependency, a missing resource, or an open human question. The lead reviews outstanding blockers together every 15 minutes while the factory is active. A valid open user question can wait for its answer without starting an agent solely to inspect it. Parked cards do not trigger this review. A deferring reply withdraws any other open questions on that card without answering them.
 
 ### Gates (enforced by Xpedtr)
 
@@ -104,9 +112,9 @@ Board columns are grouped as **New**, **Ready**, **WIP** (`plan`, `implement`, `
 
 Naming: the **supervisor** is the role the user talks to (in its own harness session). The **team lead** is scheduled by Xpedtr to run delivery. The **scheduler** is the daemon component that starts members and delivers queued prompts.
 
-The supervisor gets a batched intake prompt for new, unassigned work, including existing backlog at upgrade. An Inbox answer is a decision to triage, not an instruction to start. For unowned ready work with finished dependencies and no open question, the scheduler notifies an existing team lead or requests one under the normal factory and host limits. For later batches, dispatch resumes the last managed lead in its original native thread and worktree when available. If recovery fails, dispatch starts a replacement under the same limits rather than retrying the broken session indefinitely. It does not automatically start a metered lead. The lead plans the work and assigns an existing worker or requests one with `member.spawn(role, task)`. An agent-requested spawn with a task assigns the task atomically and requires assignment permission.
+The supervisor gets a batched intake prompt for new, unassigned work, including existing untriaged intake at upgrade. An Inbox answer is a decision to triage, not an instruction to start. For unowned ready work with finished dependencies and no open question, the scheduler notifies an existing team lead or requests one under the normal factory and host limits. For later batches, dispatch resumes the last managed lead in its original native thread and worktree when available. If recovery fails, dispatch starts a replacement under the same limits rather than retrying the broken session indefinitely. It does not automatically start a metered lead. The lead plans the work and assigns an existing worker or requests one with `member.spawn(role, task)`. An agent-requested spawn with a task assigns the task atomically and requires assignment permission.
 
-Unowned work at any active delivery stage wakes the lead, not just `ready` work. The wake names the current stage and its gates so the lead can assign a reviewer, verifier, integrator, or custom-stage owner without restarting implementation. The scheduler checks existing cards after restart and suppresses superseded wakes. New intake and returns to `new` go to the supervisor; blocked, waiting, rejected, and done cards are not delivery work.
+Unowned work at any active delivery stage wakes the lead, not just `ready` work. The wake names the current stage and its gates so the lead can assign a reviewer, verifier, integrator, or custom-stage owner without restarting implementation. The scheduler checks existing cards after restart and suppresses superseded wakes. New intake and returns to `new` go to the supervisor; backlog, blocked, waiting, rejected, and done cards are not delivery work.
 
 While the assigning lead is idle, the factory checks its assignments at most once every 30 seconds. It notifies the lead when an owner fails, or when a task-linked message to the owner has gone unanswered on that task for 15 minutes and the owner is not busy or starting. More reminders do not reset the deadline or produce new alerts; an owner reply ends that episode. The factory does not reassign the card or interrupt the worker. A finished assignment turn with no handoff on a WIP card also prompts the lead to check in.
 

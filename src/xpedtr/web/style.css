@@ -65,7 +65,8 @@ label { display:grid; gap:5px; color:var(--muted); font-size:12px; font-weight:6
 input,select,textarea { background:var(--surface); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px 11px; min-width:0; }
 input:hover,select:hover,textarea:hover { border-color:var(--control); }
 textarea { resize:vertical; min-height:110px; }
-.board { display:grid; grid-template-columns:repeat(5,minmax(182px,1fr)); gap:10px; padding-bottom:14px; overflow-x:auto; }
+.board { display:grid; grid-template-columns:repeat(6,minmax(182px,1fr)); gap:10px; padding-bottom:14px; overflow-x:auto; }
+.column[data-col="Backlog"] { --col:var(--muted); }
 .column { background:var(--raised); border:1px solid var(--line); border-radius:var(--radius); padding:10px; min-height:280px; }
 .column[data-col="New"] { --col:var(--new); } .column[data-col="Ready"] { --col:var(--ready); } .column[data-col="WIP"] { --col:var(--wip); }
 .column[data-col="Blocked / waiting"] { --col:var(--blocked); } .column[data-col="Done"] { --col:var(--done); }
@@ -137,6 +138,8 @@ dialog form,#dialog-content { display:grid; gap:14px; }
 label.check { display:flex; align-items:center; gap:8px; color:var(--text, inherit); font-weight:500; font-size:13px; }
 .reply-choices .check { padding:9px 12px; border:1px solid var(--line); border-radius:6px; cursor:pointer; overflow-wrap:anywhere; }
 .reply-choices .check:has(:checked) { border-color:var(--accent); background:var(--raised); }
+.reply-effect { display:block; font-weight:normal; color:var(--muted); }
+.task-disposition { margin-top:1rem; }
 label.check input { width:auto; margin:0; }
 .stage-row { display:grid; gap:6px; padding:10px 0; border-bottom:1px solid var(--line, #26334d); }
 

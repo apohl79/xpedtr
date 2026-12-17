@@ -461,9 +461,10 @@ def create_parser() -> argparse.ArgumentParser:
     inbox = _family(commands, "inbox")
     inbox_list = _add_operation(inbox, "list", "inbox.list", ("all",))
     inbox_list.add_argument("--all", action="store_true")
-    answer = _add_operation(inbox, "answer", "inbox.answer", ("id", "answer"))
+    answer = _add_operation(inbox, "answer", "inbox.answer", ("id", "answer", "defer_task"))
     answer.add_argument("id")
     answer.add_argument("--answer", type=_json_or_string, required=True)
+    answer.add_argument("--defer-task", action="store_true", default=None, help="Move the linked task to Backlog with this reply")
     for action in ("approve", "reject"):
         inbox_action = _add_operation(inbox, action, f"inbox.{action}", ("id",))
         inbox_action.add_argument("id")

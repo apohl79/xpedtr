@@ -190,7 +190,8 @@ def test_intake_triage_and_existing_worker_assignment(service):
         with pytest.raises(ServiceError, match='answer'):
             resolve({'id': ask['id']}, factory_id=fid)
     service.inbox_answer({'id': ask['id'], 'answer': 'Proceed'}, factory_id=fid)
-    assert service.execute_member(supervisor, 'task.unblock', {'id': tid})['state'] == 'ready'
+    assert service.execute_member(supervisor, 'task.show', {'id': tid})['state'] == 'new'
+    assert service.execute_member(supervisor, 'task.transition', {'id': tid, 'to': 'ready'})['state'] == 'ready'
     with pytest.raises(ServiceError, match='permission denied'):
         service.execute_member(supervisor, 'task.transition', {'id': tid, 'to': 'plan'})
     for stage in ('plan', 'implement'):

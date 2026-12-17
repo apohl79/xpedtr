@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     acceptance_json TEXT NOT NULL DEFAULT '[]',
     stage TEXT NOT NULL DEFAULT 'new',
     state TEXT NOT NULL DEFAULT 'new'
-        CHECK (state IN ('new', 'ready', 'in_progress', 'blocked', 'waiting_user', 'done', 'rejected')),
+        CHECK (state IN ('new', 'ready', 'in_progress', 'blocked', 'waiting_user', 'done', 'rejected', 'backlog')),
     assignee_id TEXT,
     parent_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
     blocked_on TEXT CHECK (blocked_on IS NULL OR blocked_on IN ('user', 'task', 'member', 'external')),
@@ -276,7 +276,7 @@ CREATE TABLE IF NOT EXISTS inbox_items (
     time_needed TEXT NOT NULL DEFAULT '',
     options_json TEXT NOT NULL DEFAULT '[]',
     details_json TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'answered', 'approved', 'rejected')),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'answered', 'approved', 'rejected', 'withdrawn')),
     answer_json TEXT,
     created_at TEXT NOT NULL,
     resolved_at TEXT

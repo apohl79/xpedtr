@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def utc_now() -> str:
@@ -110,6 +111,36 @@ class Database:
                 """CREATE UNIQUE INDEX IF NOT EXISTS models_harness_provider_model
                    ON models(harness_id, COALESCE(provider, ''), provider_model)"""
             )
+            if version < 8:
+                defaults = connection.execute(
+                    "SELECT value_json FROM installation_settings WHERE key='default_stages'"
+                ).fetchone()
+                names = [
+                    stage if isinstance(stage, str) else stage["name"] if isinstance(stage, dict) else stage[0]
+                    for stage in (json.loads(defaults[0]) if defaults else [])
+                ]
+                if "backlog" in names or connection.execute(
+                    "SELECT 1 FROM pipeline_stages WHERE name='backlog' LIMIT 1"
+                ).fetchone():
+                    raise RuntimeError("schema 8 reserves backlog as a task state: use the previous Xpedtr version "
+                                       "to move cards out of the custom backlog stage and remove or rename it "
+                                       "in factory pipelines and installation defaults before upgrading")
+                for table, addition in (("tasks", "backlog"), ("inbox_items", "withdrawn")):
+                    sql = connection.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                    ).fetchone()[0]
+                    if f"'{addition}'" in sql:
+                        continue
+                    indexes = connection.execute(
+                        "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type='index' AND sql IS NOT NULL", (table,)
+                    ).fetchall()
+                    definition = sql[sql.index("("):].replace("'rejected'", f"'rejected', '{addition}'", 1)
+                    connection.execute(f"CREATE TABLE {table}_v8 {definition}")
+                    connection.execute(f"INSERT INTO {table}_v8 SELECT * FROM {table}")
+                    connection.execute(f"DROP TABLE {table}")
+                    connection.execute(f"ALTER TABLE {table}_v8 RENAME TO {table}")
+                    for index in indexes:
+                        connection.execute(index[0])
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("foreign key violations prevent database migration")
             if version < 5:

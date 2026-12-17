@@ -148,7 +148,6 @@ class Scheduler:
                 if worker.done():
                     self.workers.pop(member_id)
                     await asyncio.gather(worker, return_exceptions=True)
-            dispatch_ready(self.service, self.workers)
             with self.db.connect() as connection:
                 members = connection.execute(
                     """
@@ -171,6 +170,7 @@ class Scheduler:
             for row in stopped:
                 if row["id"] not in self.workers:
                     self._wake_stopped(row["id"])
+            dispatch_ready(self.service, self.workers)
             for row in members:
                 member_id = row["id"]
                 if member_id not in self.workers:
@@ -213,6 +213,8 @@ class Scheduler:
                           AND m.to_member_id = ? AND m.delivered_at IS NULL
                     )) OR
                     (e.type IN ('task.claimed', 'task.unblocked') AND e.member_id = ?
+                     AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=e.task_id AND t.assignee_id=e.member_id
+                                 AND t.state IN ('ready','in_progress'))
                      AND NOT EXISTS (
                          SELECT 1 FROM events done
                          WHERE done.factory_id = e.factory_id AND done.member_id = ?
@@ -422,9 +424,10 @@ class Scheduler:
         with self.db.connect() as connection:
             message = connection.execute(
                 """
-                SELECT id, body, task_id, created_at FROM messages
-                WHERE factory_id = ? AND to_member_id = ? AND delivered_at IS NULL
-                ORDER BY created_at, rowid LIMIT 1
+                SELECT m.id, m.body, m.task_id, m.created_at, t.state FROM messages m
+                LEFT JOIN tasks t ON t.id=m.task_id AND t.factory_id=m.factory_id
+                WHERE m.factory_id = ? AND m.to_member_id = ? AND m.delivered_at IS NULL
+                ORDER BY m.created_at, m.rowid LIMIT 1
                 """,
                 (member["factory_id"], member["id"]),
             ).fetchone()
@@ -433,7 +436,7 @@ class Scheduler:
             event = connection.execute(
                 f"""
                 SELECT e.id, e.type, CASE WHEN e.type='member.spawn_requested' AND ({newer_claim}
-                    OR t.state IN ('blocked','waiting_user','done','rejected')
+                    OR t.state IN ('backlog','blocked','waiting_user','done','rejected')
                     OR (t.assignee_id IS NOT NULL AND t.assignee_id!=e.member_id)
                     OR (t.assignee_id IS NULL AND EXISTS (SELECT 1 FROM events c WHERE c.task_id=e.task_id
                         AND c.type='task.claimed' AND c.member_id=e.member_id AND c.id<e.id)))
@@ -453,9 +456,14 @@ class Scheduler:
                         AND ?=(SELECT COALESCE(json_extract(c.data_json,'$.assigned_by'),c.actor) FROM events c
                             WHERE c.task_id=t.id AND c.type='task.claimed' AND c.member_id=t.assignee_id
                             ORDER BY c.id DESC LIMIT 1))
-                    OR (e.type = 'task.unblocked' AND
-                        (e.member_id = ? OR (e.member_id IS NULL
-                         AND json_extract(e.data_json, '$.inbox_id') IS NULL AND t.assignee_id = ?))))
+                    OR (e.type='scheduler.blocker_review' AND e.member_id=?
+                        AND EXISTS (SELECT 1 FROM tasks b WHERE b.factory_id=e.factory_id AND b.state IN ('blocked','waiting_user'))
+                        AND NOT EXISTS (SELECT 1 FROM events n WHERE n.factory_id=e.factory_id AND n.id>e.id
+                            AND n.type IN ('scheduler.blocker_review','scheduler.blockers_reviewed')))
+                    OR (e.type = 'task.unblocked' AND t.state IN ('ready','in_progress') AND t.assignee_id=?
+                        AND NOT {newer_claim}
+                        AND (e.member_id = t.assignee_id OR (e.member_id IS NULL
+                         AND json_extract(e.data_json, '$.inbox_id') IS NULL))))
                   AND NOT EXISTS (
                       SELECT 1 FROM events done
                       WHERE done.factory_id = e.factory_id AND done.member_id = ?
@@ -470,17 +478,24 @@ class Scheduler:
                 prompt = f"Message {message['id']}:\n"
                 if message["task_id"]:
                     prompt += f"Task: {message['task_id']}\n"
+                if message["state"] == "backlog":
+                    prompt += ("This task is parked in Backlog. This message is context, not an assignment or "
+                               "authorization to resume work. Do not execute it or reopen the task.\n")
+                    if member["role_name"] == "supervisor":
+                        prompt += "Record any scoped user decision without changing the parked status.\n"
                 if can_reply_to_chat(connection, member["factory_id"], member["id"], message["id"]):
                     prompt += ("The operator started this chat; answering is not initiating user contact. Reply once with the "
                                f"Xpedtr MCP tool message.send(to=\"user\", in_reply_to=\"{message['id']}\", body=...). "
                                "Do not open an Inbox question for this reply.\n")
-                if member["role_name"] == "supervisor" and connection.execute(
+                if member["role_name"] == "supervisor" and message["state"] != "backlog" and connection.execute(
                     """SELECT 1 FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask'
                        AND json_extract(details_json, '$.reply_message_id') = ? LIMIT 1""",
                     (member["factory_id"], message["id"]),
                 ).fetchone():
                     prompt += ("Triage this reply; an answer is not approval. Record the user's decision if one was made. "
-                               "Keep deferred or unauthorized work blocked. Review the backlog for authorized work with "
+                               "Park the whole task only if the whole task was deferred. If only part was deferred, record "
+                               "that separately and keep the remaining scope in intake for triage. Do not start "
+                               "unauthorized work. Review intake for work with "
                                "clear acceptance criteria; unblock only resolved blockers and move eligible work to ready "
                                "for the team lead. If nothing can start, explain the remaining blocker.\n")
                 prompt += f"{message['body']}\nAcknowledge this message with message.ack."
@@ -495,6 +510,15 @@ class Scheduler:
                         (event["task_id"], member["factory_id"]),
                     ).fetchone()
                 prompt = f"Xpedtr event: {event['type']}."
+                if event["type"] == "scheduler.blocker_review":
+                    return ("blocker_review", str(event["id"]), prompt +
+                            " Review all currently blocked and waiting_user tasks together using task.list and task.get. "
+                            "Keep a block only for a concrete outstanding condition. Check dependency status, member "
+                            "handoffs and recorded decisions. Unblock resolved waits; coordinate the next authorized action. "
+                            "Move deferred work to backlog with task.transition(id, to='backlog', note=reason). Do not "
+                            "start deferred work, bypass gates, or assume approval. For a real human decision, ask the "
+                            "supervisor to open one linked question. Do not duplicate existing questions or repeat pings "
+                            "when nothing has changed.")
                 if event["type"] == "member.spawn_requested":
                     prompt += f"\nRole: {member['role_name']}"
                     if not _native_instructions(member):
@@ -588,11 +612,11 @@ class Scheduler:
                         "SELECT name FROM pipeline_stages WHERE factory_id=? AND position=1", (member["factory_id"],)
                     ).fetchone()[0]
                     return ("intake", str(intake), "Triage the intake backlog using Xpedtr MCP. Review the unassigned "
-                            "new-stage tasks, recorded decisions, dependencies and the user's scope. A backlog entry or "
+                            "new-stage tasks, not parked backlog cards. Check decisions, dependencies and the user's scope. An entry or "
                             "an answered question is not authorization. Move authorized work with clear acceptance criteria "
                             f"to the configured next stage ({successor}) using task.transition, unless it is done; "
-                            "do not close intake as completed. Keep deferred work "
-                            "blocked with its actual reason. If nothing can start, report the concrete blocker to the user.")
+                            "do not close intake as completed. Move deferred work to backlog with task.transition and a reason. "
+                            "Keep only concrete outstanding waits blocked; escalate decisions that actually need user input.")
             return None
 
     def _set_status(self, member_id: str, status: str, allowed: tuple[str, ...]) -> bool:
@@ -648,6 +672,8 @@ class Scheduler:
                 )
                 if result.rowcount:
                     self._event(connection, member, "message.delivered", {"message_id": item_id})
+            elif kind == "blocker_review":
+                self._event(connection, member, "scheduler.blockers_reviewed", {"event_id": int(item_id)})
             elif kind == "assignment":
                 claim, trigger = map(int, item_id.split(":"))
                 self._event(connection, member, "scheduler.assignment_checked", {"claim_id": claim, "trigger_id": trigger})
