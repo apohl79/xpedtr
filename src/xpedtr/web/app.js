@@ -203,7 +203,18 @@ function pipelineStrip(names) {
   return `<ol class="pipeline-strip">${names.map((name, i) => `<li><small>${String(i + 1).padStart(2, "0")}</small>${esc(name)}</li>`).join("")}</ol>`;
 }
 function inbox() {
-  return `${heading("inbox", "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", state.inbox.length)}<div class="queue">${state.inbox.length ? state.inbox.map(item => `<article class="card"><div class="row"><h3>${esc(item.summary)}</h3><span class="chip">${esc(item.kind)}</span></div><p>${esc(item.why)}</p>${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}<div class="actions">${list(item.options).map((option, index) => button(option, "answer", `data-id="${esc(item.id)}" data-index="${index}"`)).join("")}${item.kind !== "user.ask" ? button("Approve", "approve", `data-id="${esc(item.id)}"`) + button("Reject", "reject", `data-id="${esc(item.id)}"`) : ""}${button("Reply…", "reply", `data-id="${esc(item.id)}"`)}</div></article>`).join("") : `<p class="empty">Your inbox is clear.</p>`}</div>`;
+  const kinds = { "user.ask": "Question", approval: "Approval request", permission: "Permission request" };
+  const rows = state.inbox.map(item => {
+    const why = (item.why || "").trim();
+    return `<article class="card inbox-item">
+      <div class="inbox-message"><small>${esc(kinds[item.kind] || item.kind)}</small><h3>${esc(item.summary)}</h3>
+        ${why && why !== item.summary.trim() ? `<p>${esc(why)}</p>` : ""}
+        ${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}
+      </div>
+      <div class="actions">${list(item.options).map((option, index) => button(option, "answer", `data-id="${esc(item.id)}" data-index="${index}"`)).join("")}${item.kind !== "user.ask" ? button("Approve", "approve", `data-id="${esc(item.id)}"`) + button("Reject", "reject", `data-id="${esc(item.id)}"`) : ""}${button("Reply…", "reply", `data-id="${esc(item.id)}"`)}</div>
+    </article>`;
+  });
+  return `${heading("inbox", "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", state.inbox.length)}<div class="queue">${rows.join("") || `<p class="empty">Your inbox is clear.</p>`}</div>`;
 }
 function team() {
   const inactive = member => ["failed", "stopped"].includes(member.status);

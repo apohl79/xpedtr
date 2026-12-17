@@ -191,6 +191,14 @@ details.instructions > div { white-space:pre-wrap; margin-top:10px; padding:12px
 .queue,.setting-list { border-block:1px solid var(--line); }
 .queue .card,.timeline .card { background:transparent; margin:0; border:0; box-shadow:none; border-radius:0; padding:16px 0; }
 .queue .card + .card,.setting-row + .setting-row { border-top:1px solid var(--line); }
+.inbox-message { max-width:76ch; overflow-wrap:anywhere; }
+.inbox-message small { display:block; font-size:12px; font-weight:600; color:var(--accent); margin-bottom:4px; }
+.inbox-message h3 { margin:0; line-height:1.5; font-weight:600; }
+.inbox-message p { margin:6px 0 0; white-space:pre-line; }
+@media (min-width:701px) {
+  .inbox-item:has(.actions > :only-child) { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:20px; }
+  .inbox-item .actions:has(> :only-child) { margin-top:0; }
+}
 .setting-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto; gap:16px; align-items:center; padding:14px 0; overflow-wrap:anywhere; }
 .setting-row span,dt { color:var(--muted); }
 .facts { margin:10px 0; }
