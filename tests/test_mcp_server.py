@@ -137,8 +137,12 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         await call("role.update", {"name": "new-role", "patch": {"instructions": "review", "permissions": []}, "scope": "factory"})
                         assert (await call("role.get", {"name": "new-role"}))["instructions"] == "review"
                         await call("retro.facts", {"since": "2020-01-01T00:00:00+00:00"})
-                        spawned = await call("member.spawn", {"role": "new-role", "task": task_id, "model": "test-model", "harness": "test-harness", "handle": "worker"})
-                        assert spawned["current_task_id"] == task_id
+                        await call("member.spawn", {"role": "new-role", "task": task_id}, error=True)
+                        worker_task = await call("task.create", {"title": "worker task", "acceptance_criteria": ["done"]})
+                        await call("task.transition", {"id": worker_task["id"], "to": "ready"})
+                        spawned = await call("member.spawn", {"role": "new-role", "task": worker_task["id"], "model": "test-model", "harness": "test-harness", "handle": "worker"})
+                        assert spawned["current_task_id"] == worker_task["id"]
+                        assert (await call("task.get", {"id": worker_task["id"]}))["assignee_id"] == spawned["id"]
                         assert spawned["model_id"] == "test-model"
                         assert spawned["handle"] == "worker"
                         assert "member_token" not in spawned

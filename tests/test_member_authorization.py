@@ -172,3 +172,44 @@ def test_member_spawn_never_returns_child_token(service):
         )
     spawned = service.execute_member(supervisor, "member.spawn", {"role": "supervisor"})
     assert "member_token" not in spawned
+
+
+def test_intake_triage_and_existing_worker_assignment(service):
+    fid = service.execute('factory.create', {'name': 'triage'})['id']
+    supervisor = member(service, fid, 'supervisor', 'sup')
+    lead = member(service, fid, 'team-lead', 'lead')
+    worker = member(service, fid, 'implementer', 'worker')
+    tid = service.execute_member(supervisor, 'task.create', {'title': 'intake'})['id']
+    service.execute_member(supervisor, 'task.update', {'id': tid, 'patch': {'acceptance_criteria': ['observable']}})
+    service.execute_member(supervisor, 'task.transition', {'id': tid, 'to': 'ready'})
+    ask = service.execute_member(supervisor, 'user.ask', {'summary': 'Proceed?', 'why': 'Scope', 'task_id': tid})
+    assert service.execute_member(lead, 'task.show', {'id': tid})['state'] == 'waiting_user'
+    with pytest.raises(ServiceError, match='open user question'):
+        service.execute_member(supervisor, 'task.unblock', {'id': tid})
+    for resolve in (service.inbox_approve, service.inbox_reject):
+        with pytest.raises(ServiceError, match='answer'):
+            resolve({'id': ask['id']}, factory_id=fid)
+    service.inbox_answer({'id': ask['id'], 'answer': 'Proceed'}, factory_id=fid)
+    assert service.execute_member(supervisor, 'task.unblock', {'id': tid})['state'] == 'ready'
+    with pytest.raises(ServiceError, match='permission denied'):
+        service.execute_member(supervisor, 'task.transition', {'id': tid, 'to': 'plan'})
+    for stage in ('plan', 'implement'):
+        service.execute_member(lead, 'task.transition', {'id': tid, 'to': stage})
+    for token in (supervisor, worker):
+        with pytest.raises(ServiceError, match='permission denied'):
+            service.execute_member(token, 'task.claim', {'id': tid, 'assignee': worker})
+    assert service.execute_member(lead, 'task.claim', {'id': tid, 'assignee': worker})['assignee_id'] == worker
+    with pytest.raises(ServiceError, match='permission denied'):
+        service.execute_member(supervisor, 'task.block', {'id': tid, 'on': 'external', 'reason': 'outside intake'})
+
+
+def test_attached_member_cannot_receive_scheduled_assignment(service):
+    fid = service.execute('factory.create', {'name': 'attached'})['id']
+    lead = member(service, fid, 'team-lead', 'lead')
+    peer = member(service, fid, 'implementer', 'attached')
+    with service.db.transaction() as con:
+        service._event(con, fid, 'user', 'member.attached', member_id=peer)
+    task = service.execute_member(lead, 'task.create', {'title': 'patch', 'acceptance_criteria': ['observable']})
+    service.execute_member(lead, 'task.transition', {'id': task['id'], 'to': 'ready'})
+    with pytest.raises(ServiceError, match='scheduled member'):
+        service.execute_member(lead, 'task.claim', {'id': task['id'], 'assignee': peer})

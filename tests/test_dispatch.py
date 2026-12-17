@@ -1,0 +1,163 @@
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from xpedtr.db import Database
+from xpedtr.dispatch import dispatch_ready
+from xpedtr.service import Service, ServiceError
+
+
+@pytest.fixture
+def factory(tmp_path):
+    service = Service(Database(tmp_path / 'factory.db'))
+    service.setup()
+    with service.db.transaction() as con:
+        con.execute("""INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+            supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+            VALUES ('fixture','acp','fixture','[]','[]','{"native_resume_verified":true}','{}',0,1,1,'now','now')""")
+    fid = service.factory_create({'name': 'alpha', 'bootstrap_supervisor': False})['id']
+    return service, fid
+
+
+def ready(service, fid, title, depends_on=()):
+    task = service.task_create({'title': title, 'depends_on': list(depends_on),
+                                'acceptance_criteria': ['observable']}, factory_id=fid)
+    service.task_transition({'id': task['id'], 'to': 'ready'}, factory_id=fid)
+    return task['id']
+
+
+def events(service, kind):
+    with service.db.connect() as con:
+        return [dict(row) for row in con.execute('SELECT * FROM events WHERE type=? ORDER BY id', (kind,))]
+
+
+def test_concurrent_ticks_dispatch_once_and_do_not_claim(factory):
+    service, fid = factory
+    first, second = [ready(service, fid, name) for name in ('one', 'two')]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(dispatch_ready, [service, service]))
+    dispatch_ready(Service(Database(service.db.path)))
+    lead, = service.member_list({}, factory_id=fid)
+    assert lead['role_name'] == 'team-lead' and not lead['spawned_by']
+    assert [(e['actor'], e['member_id']) for e in events(service, 'member.spawn_requested')] == [('scheduler', lead['id'])]
+    wakes = events(service, 'scheduler.ready_work')
+    assert sorted(e['task_id'] for e in wakes) == sorted([first, second])
+    assert all(e['actor'] == 'scheduler' and e['member_id'] == lead['id'] for e in wakes)
+    assert all(not t['assignee_id'] for t in service.task_list({}, factory_id=fid))
+
+
+def test_no_dispatch_for_ineligible_work_or_inactive_factory(factory):
+    service, fid = factory
+    dependency = service.task_create({'title': 'dependency'}, factory_id=fid)['id']
+    ready(service, fid, 'dependent', [dependency])
+    waiting = ready(service, fid, 'blocked')
+    service.task_block({'id': waiting, 'on': 'external', 'reason': 'waiting'}, factory_id=fid)
+    asked = ready(service, fid, 'open question')
+    service.user_ask({'task_id': asked, 'summary': 'Needed?', 'why': 'Need scope'}, factory_id=fid)
+    worker = service.member_spawn({'role': 'implementer'}, factory_id=fid)['id']
+    claimed = ready(service, fid, 'claimed')
+    service.task_claim({'id': claimed, 'member_id': worker}, factory_id=fid)
+    dispatch_ready(service)
+    assert not events(service, 'scheduler.ready_work')
+    unowned = ready(service, fid, 'unowned')
+    service.factory_pause({}, factory_id=fid)
+    dispatch_ready(service)
+    assert not events(service, 'scheduler.ready_work')
+    service.factory_resume({}, factory_id=fid)
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)['id']
+    dispatch_ready(service)
+    assert [(w['task_id'], w['member_id']) for w in events(service, 'scheduler.ready_work')] == [(unowned, lead)]
+
+
+def test_capacity_deferral_recovers_without_duplicate_failures(factory):
+    service, fid = factory
+    service.factory_update({'patch': {'concurrency_cap': 1}}, factory_id=fid)
+    existing = service.member_spawn({'role': 'implementer'}, factory_id=fid)['id']
+    ready(service, fid, 'waiting for capacity')
+    dispatch_ready(service)
+    dispatch_ready(service)
+    assert len(events(service, 'scheduler.dispatch_deferred')) == 1
+    assert not events(service, 'scheduler.ready_work')
+    service.member_stop({'id': existing}, factory_id=fid)
+    dispatch_ready(service)
+    assert len(events(service, 'scheduler.ready_work')) == 1
+
+
+def test_failed_launch_not_repeated_until_role_reconfigured(factory):
+    service, fid = factory
+    ready(service, fid, 'one')
+    dispatch_ready(service)
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE factory_id=?", (fid,))
+    dispatch_ready(Service(Database(service.db.path)))
+    assert len(service.member_list({}, factory_id=fid)) == 1
+    service.role_configure({'name': 'team-lead', 'harness': 'fixture'}, factory_id=fid)
+    dispatch_ready(service)
+    assert len(service.member_list({}, factory_id=fid)) == 2
+
+
+def test_member_spawn_with_task_enforces_assignment_attribution_and_atomicity(factory):
+    service, fid = factory
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    task = ready(service, fid, 'worker task')
+    request = {'role': 'implementer', 'task': task}
+    worker = service.execute_member(lead['member_token'], 'member.spawn', request)
+    assert worker['current_task_id'] == task
+    assert service.task_show({'id': task}, factory_id=fid)['assignee_id'] == worker['id']
+    assert [(e['actor'], e['member_id']) for e in events(service, 'task.claimed')] == [(lead['id'], worker['id'])]
+    with pytest.raises(ServiceError, match='already assigned'):
+        service.execute_member(lead['member_token'], 'member.spawn', request)
+    assert len(service.member_list({}, factory_id=fid)) == 2
+    service.role_create({'name': 'requester', 'instructions': 'Request members',
+                         'permissions': ['member.spawn']}, factory_id=fid)
+    limited = service.member_spawn({'role': 'requester'}, factory_id=fid)
+    with pytest.raises(ServiceError, match='permission denied: task.assign'):
+        service.execute_member(limited['member_token'], 'member.spawn', request)
+
+
+def test_automatic_dispatch_does_not_launch_metered_models(factory):
+    service, fid = factory
+    with service.db.transaction() as con:
+        con.execute("""INSERT INTO models(id,harness_id,provider_model,cost_class)
+                       VALUES ('paid','fixture','paid','metered')""")
+    service.policy_set({'key': 'budget_usd', 'value': 20}, factory_id=fid)
+    service.role_configure({'name': 'team-lead', 'harness': 'fixture', 'model': 'paid'}, factory_id=fid)
+    ready(service, fid, 'bounded')
+    dispatch_ready(service)
+    assert not service.member_list({}, factory_id=fid)
+    assert 'metered' in events(service, 'scheduler.dispatch_deferred')[0]['data_json']
+    service.role_configure({'name': 'team-lead', 'model': 'default'}, factory_id=fid)
+    dispatch_ready(service)
+    assert len(service.member_list({}, factory_id=fid)) == 1
+
+
+@pytest.mark.parametrize('availability', ['blocked', 'attached'])
+def test_unschedulable_lead_does_not_strand_ready_task(factory, availability):
+    service, fid = factory
+    task = ready(service, fid, 'bounded')
+    if availability == 'blocked':
+        dispatch_ready(service)
+        unavailable = events(service, 'scheduler.ready_work')[0]['member_id']
+        with service.db.transaction() as con:
+            con.execute("UPDATE members SET status='blocked' WHERE id=?", (unavailable,))
+    else:
+        with service.db.transaction() as con:
+            con.execute("""UPDATE harnesses SET supports_json=json_set(supports_json,'$.native_resume',1),
+                           native_resume_template='fixture resume {session}' WHERE id='fixture'""")
+        unavailable = service.factory_attach({'role': 'team-lead', 'harness': 'fixture',
+                                              'session_id': 'external'}, factory_id=fid)['id']
+    service.factory_update({'patch': {'concurrency_cap': 1}}, factory_id=fid)
+    dispatch_ready(service)
+    dispatch_ready(service)
+    deferred, = events(service, 'scheduler.dispatch_deferred')
+    assert 'concurrency cap' in deferred['data_json']
+    service.factory_update({'patch': {'concurrency_cap': 2}}, factory_id=fid)
+    dispatch_ready(service)
+    replacement = events(service, 'scheduler.ready_work')[-1]
+    assert replacement['task_id'] == task and replacement['member_id'] != unavailable
+    if availability == 'blocked':
+        with service.db.transaction() as con:
+            con.execute("UPDATE members SET status='idle' WHERE id=?", (unavailable,))
+    dispatch_ready(Service(Database(service.db.path)))
+    assert events(service, 'scheduler.ready_work')[-1] == replacement
+    assert len(service.member_list({}, factory_id=fid)) == 2

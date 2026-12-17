@@ -104,6 +104,8 @@ Board columns are grouped as **New**, **Ready**, **WIP** (`plan`, `implement`, `
 
 Naming: the **supervisor** is the role the user talks to (in its own harness session). The **team lead** is scheduled by Xpedtr to run delivery. The **scheduler** is the daemon component that starts members and delivers queued prompts.
 
+The supervisor gets a batched intake prompt for new, unassigned work, including existing backlog at upgrade. An Inbox answer is a decision to triage, not an instruction to start. For unowned ready work with finished dependencies and no open question, the scheduler notifies an existing team lead or requests one under the normal factory and host limits. It does not automatically start a metered lead. The lead plans the work and assigns an existing worker or requests one with `member.spawn(role, task)`. An agent-requested spawn with a task assigns the task atomically and requires assignment permission.
+
 These roles reuse the default texts from the Bandloom/Xkodr discussion. Their wording focuses on responsibility and protocol, not personality.
 
 | Role | Owns stages | Key permissions | Default model class |
@@ -197,7 +199,7 @@ Calls are authenticated by a member token. Xpedtr derives the caller's factory a
 
 - `factory.context()`: factory, repositories, policy summary, caller role text, and active decisions
 - `task.list(filter)`, `task.get(id)`, `task.create(...)`, `task.update(id, fields)`
-- `task.claim(id)`, `task.transition(id, to, note)`, `task.block(id, on, reason)`, `task.unblock(id)`
+- `task.claim(id, assignee?)` (assigning another member requires `task.assign`), `task.transition(id, to, note)`, `task.block(id, on, reason)`, `task.unblock(id)`
 - `finding.add(task, severity, body)` and `evidence.add(task, kind, ref, summary)`
 - `member.spawn(role, model?, harness?, task?, handle?)`, `member.stop(id)`, `member.list()`
 - `message.send(to, body, task?, in_reply_to?)` and `message.ack(id)`. An agent with `message.send` may answer an operator direct message addressed to it once, using `to="user"` and the original message ID in `in_reply_to`. This does not grant `user.ask` or create an Inbox item.

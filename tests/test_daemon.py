@@ -393,7 +393,7 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     env["MOCK_ACP_LOG"] = str(log)
     env["MOCK_ACP_PROMPT_LOG"] = str(prompt_log)
     process, _ = start()
-    factory = command(env, "factory", "create", "scheduler-test", "--budget-usd", "1")
+    factory = command(env, "factory", "create", "scheduler-test", "--budget-usd", "1", "--concurrency-cap", "1")
     command(env, "repo", "add", str(source))
     service = Service(Database(Path(env["XPEDTR_HOME"]) / "factory.db"))
     source_fixture = Path(__file__).parent / "fixtures" / "mock_xkodr_acp.py"
@@ -470,14 +470,20 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     wait_for(lambda: "Use the assigned source" in prompt_log.read_text())
     command(env, "task", "block", task["id"], "--on", "user", "--reason", "Which approach?")
     ask = next(item for item in command(env, "inbox", "list") if item["details"].get("task_id") == task["id"])
-    command(env, "inbox", "answer", ask["id"], "--answer", "use the small approach")
+    note = command(env, "message", "send", "--to", "user", "--body", "Separate note", "--task", task["id"])
+    private = next(item for item in command(env, "inbox", "list") if item["details"].get("message_id") == note["id"])
+    assert command(env, "inbox", "answer", private["id"], "--answer", "unrelated-private-answer")["queued_for"] is None
+    command(env, "inbox", "answer", ask["id"], "--answer", "Defer the small approach")
 
     def wake_prompt():
         prompts = [json.loads(line) for line in prompt_log.read_text().splitlines()]
-        return next((prompt for prompt in prompts if "use the small approach" in prompt), None)
+        return next((prompt for prompt in prompts if "Defer the small approach" in prompt), None)
 
     prompt = wait_for(wake_prompt)
-    assert f"Task {task['id']}" in prompt
+    assert f"Task: {task['id']}" in prompt
+    assert "an answer is not approval" in prompt and "team lead" in prompt
+    pending = command(env, "task", "show", task["id"])
+    assert pending["state"] == "waiting_user" and pending["assignee_id"] == member["id"]
     assert "unrelated-private-answer" not in "\n".join(json.loads(line) for line in prompt_log.read_text().splitlines())
     process.terminate()
     process.communicate(timeout=6)

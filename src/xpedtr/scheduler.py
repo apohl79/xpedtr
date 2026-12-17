@@ -15,7 +15,8 @@ from typing import Any
 from .acp import ACPClient, ACPError
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
-from .service import can_reply_to_chat
+from .dispatch import READY_WORK, dispatch_ready
+from .service import Service, can_reply_to_chat
 from .transcript import Transcript
 from .policy import evaluate_model
 from .worktrees import Workspace, WorktreeError, provision_worktrees
@@ -102,6 +103,7 @@ class Scheduler:
         db: Database,
         *,
         mcp_command: str,
+        service: Service | None = None,
         mcp_args: Sequence[str] = ("mcp-stdio",),
         permission: PermissionHandler = _deny_permission,
         mcp_http_url: str | None = None,
@@ -110,6 +112,7 @@ class Scheduler:
         startup_timeout: float = 30,
     ) -> None:
         self.db = db
+        self.service = service or Service(db)
         self.mcp_command = mcp_command
         self.mcp_args = list(mcp_args)
         self.permission = permission
@@ -140,6 +143,7 @@ class Scheduler:
 
     async def _loop(self) -> None:
         while True:
+            dispatch_ready(self.service)
             for member_id, worker in tuple(self.workers.items()):
                 if worker.done():
                     self.workers.pop(member_id)
@@ -278,7 +282,7 @@ class Scheduler:
                 """
                 SELECT m.*, f.status AS factory_status, f.worktree_root, f.policy_json,
                        h.kind AS harness_kind, h.native_resume_template, h.command, h.args_json, h.env_allowlist_json, h.supports_json, h.installed, h.healthy,
-                       r.permission_mode AS role_mode, r.name AS role_name, r.version AS role_version, r.instructions,
+                       r.permission_mode AS role_mode, r.name AS role_name, r.version AS role_version, r.instructions, r.permissions_json,
                        model.cost_class, model.provider_model, model.provider, model.harness_id AS model_harness_id,
                        (SELECT e.effort FROM factory_role_effort e WHERE e.factory_id = m.factory_id AND e.role_name = r.name) AS effort
                 FROM members m JOIN factories f ON f.id = m.factory_id
@@ -387,11 +391,15 @@ class Scheduler:
                 (member["factory_id"], member["id"]),
             ).fetchone()
             event = connection.execute(
-                """
+                f"""
                 SELECT e.id, e.type, e.task_id, e.ts, e.data_json FROM events e
                 LEFT JOIN tasks t ON t.id = e.task_id AND t.factory_id = e.factory_id
                 WHERE e.factory_id = ?
-                  AND ((e.type IN ('member.spawn_requested', 'task.claimed') AND e.member_id = ?)
+                  AND ((e.type IN ('member.spawn_requested', 'task.claimed') AND e.member_id = ?
+                        AND json_extract(e.data_json, '$.spawn_assignment') IS NOT 1)
+                    OR (e.type = 'scheduler.ready_work' AND e.member_id = ? AND {READY_WORK}
+                        AND NOT EXISTS (SELECT 1 FROM events change WHERE change.task_id = t.id
+                            AND change.id > e.id AND change.type IN ('task.transitioned','task.blocked','task.unblocked','scheduler.ready_work')))
                     OR (e.type = 'task.unblocked' AND
                         (e.member_id = ? OR (e.member_id IS NULL
                          AND json_extract(e.data_json, '$.inbox_id') IS NULL AND t.assignee_id = ?))))
@@ -403,7 +411,7 @@ class Scheduler:
                   )
                 ORDER BY e.id LIMIT 1
                 """,
-                (member["factory_id"], member["id"], member["id"], member["id"], member["id"]),
+                (member["factory_id"], member["id"], member["id"], member["id"], member["id"], member["id"]),
             ).fetchone()
             if message and (event is None or message["created_at"] < event["ts"]):
                 prompt = f"Message {message['id']}:\n"
@@ -413,6 +421,15 @@ class Scheduler:
                     prompt += ("The operator started this chat; answering is not initiating user contact. Reply once with the "
                                f"Xpedtr MCP tool message.send(to=\"user\", in_reply_to=\"{message['id']}\", body=...). "
                                "Do not open an Inbox question for this reply.\n")
+                if member["role_name"] == "supervisor" and connection.execute(
+                    """SELECT 1 FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask'
+                       AND json_extract(details_json, '$.reply_message_id') = ? LIMIT 1""",
+                    (member["factory_id"], message["id"]),
+                ).fetchone():
+                    prompt += ("Triage this reply; an answer is not approval. Record the user's decision if one was made. "
+                               "Keep deferred or unauthorized work blocked. Review the backlog for authorized work with "
+                               "clear acceptance criteria; unblock only resolved blockers and move eligible work to ready "
+                               "for the team lead. If nothing can start, explain the remaining blocker.\n")
                 prompt += f"{message['body']}\nAcknowledge this message with message.ack."
                 return ("message", message["id"], prompt)
             if event:
@@ -427,6 +444,12 @@ class Scheduler:
                     prompt += f"\nRole: {member['role_name']}"
                     if not _native_instructions(member):
                         prompt += f"\n{member['instructions']}"
+                if event["type"] == "scheduler.ready_work":
+                    prompt += ("\nCoordinate this ready task. Check its current scope, dependencies and decisions. "
+                               "Move it through planning into the appropriate stage. Assign an existing worker with "
+                               "task.claim(id, assignee=<member id>), or request a bounded worker with member.spawn(role, task). "
+                               "Do not claim implementation for yourself. If work cannot start, record the blocker "
+                               "and notify the supervisor with message.send.")
                 if len(member["repositories"]) > 1:
                     prompt += "\nRepository worktrees (repository id to path): " + json.dumps(member["repositories"])
                 if task:
@@ -435,6 +458,23 @@ class Scheduler:
                 if event["type"] == "task.unblocked" and "answer" in data:
                     prompt += "\nUser answer: " + json.dumps(data["answer"], ensure_ascii=False)
                 return ("event", str(event["id"]), prompt)
+            if member["role_name"] == "supervisor" and any(
+                scope in ("task.triage", "task.*") for scope in json.loads(member["permissions_json"])
+            ):
+                intake = connection.execute(
+                    """SELECT MAX(e.id) FROM events e JOIN tasks t ON t.id = e.task_id
+                       WHERE e.factory_id = ? AND e.type = 'task.created'
+                         AND t.stage = 'new' AND t.state IN ('new','in_progress') AND t.assignee_id IS NULL
+                         AND e.id > COALESCE((SELECT MAX(json_extract(data_json,'$.through_event_id'))
+                             FROM events WHERE factory_id = e.factory_id AND type = 'scheduler.intake_reviewed'), 0)""",
+                    (member["factory_id"],),
+                ).fetchone()[0]
+                if intake:
+                    return ("intake", str(intake), "Triage the intake backlog using Xpedtr MCP. Review the unassigned "
+                            "new-stage tasks, recorded decisions, dependencies and the user's scope. A backlog entry or "
+                            "an answered question is not authorization. Move authorized work with clear acceptance criteria "
+                            "to ready using task.transition; the factory will dispatch a team lead. Keep deferred work "
+                            "blocked with its actual reason. If nothing can start, report the concrete blocker to the user.")
             return None
 
     def _set_status(self, member_id: str, status: str, allowed: tuple[str, ...]) -> bool:
@@ -490,6 +530,8 @@ class Scheduler:
                 )
                 if result.rowcount:
                     self._event(connection, member, "message.delivered", {"message_id": item_id})
+            elif kind == "intake":
+                self._event(connection, member, "scheduler.intake_reviewed", {"through_event_id": int(item_id)})
             else:
                 self._event(connection, member, "scheduler.prompt_completed", {"event_id": int(item_id)})
 

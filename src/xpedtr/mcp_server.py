@@ -21,7 +21,7 @@ _TOOLS = {
     "task.get": ("task.show", {"id": _STRING}, ["id"]),
     "task.create": ("task.create", {"title": _STRING, "body": _STRING, "repo_ids": _LIST, "labels": _LIST, "acceptance_criteria": _LIST, "parent_id": _STRING, "depends_on": _LIST}, ["title"]),
     "task.update": ("task.update", {"id": _STRING, "patch": _OBJECT}, ["id", "patch"]),
-    "task.claim": ("task.claim", {"id": _STRING}, ["id"]),
+    "task.claim": ("task.claim", {"id": _STRING, "assignee": {"type": "string", "description": "Assign to this factory member id (requires task.assign); omit to claim for yourself"}}, ["id"]),
     "task.transition": ("task.transition", {"id": _STRING, "to": _STRING, "note": _STRING}, ["id", "to"]),
     "task.block": ("task.block", {"id": _STRING, "on": _STRING, "reason": _STRING, "options": _LIST}, ["id", "on", "reason"]),
     "task.unblock": ("task.unblock", {"id": _STRING}, ["id"]),

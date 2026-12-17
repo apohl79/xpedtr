@@ -41,7 +41,7 @@ DEFAULT_ROLES = (
     {
         "name": "supervisor",
         "instructions": with_shared(SUPERVISOR),
-        "permissions": ["user.ask", "decision.*", "role.*", "factory.policy.propose", "task.create", "message.send"],
+        "permissions": ["user.ask", "decision.*", "role.*", "factory.policy.propose", "task.create", "task.triage", "message.send"],
         "stages": ["intake"],
     },
     {
@@ -82,7 +82,7 @@ MEMBER_INPUTS = {
     "task.show": {"id"},
     "task.create": {"title", "body", "repo_ids", "labels", "acceptance_criteria", "parent_id", "depends_on"},
     "task.update": {"id", "patch"},
-    "task.claim": {"id"},
+    "task.claim": {"id", "assignee"},
     "task.transition": {"id", "to", "note"},
     "task.block": {"id", "on", "reason", "options"},
     "task.unblock": {"id"},
@@ -375,6 +375,29 @@ class Service:
 
             reads = {"factory.context", "task.list", "task.show", "member.list", "role.show", "retro.facts"}
             allowed = operation in reads or permitted(operation)
+            if operation == "task.claim" and "assignee" in payload:
+                allowed = permitted("task.assign")
+                assignee = payload["assignee"]
+                if not isinstance(assignee, str) or not assignee:
+                    raise ServiceError("assignee must be a member id")
+                if allowed and not connection.execute(
+                    """SELECT 1 FROM members m WHERE factory_id = ? AND id = ? AND status IN ('starting','idle','busy')
+                       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.attached')""",
+                    (factory["id"], assignee),
+                ).fetchone():
+                    raise ServiceError("assignment requires a live scheduled member of this factory")
+                payload = {"id": payload.get("id"), "member_id": assignee}
+            if permitted("task.triage") and operation in {"task.transition", "task.update", "task.block", "task.unblock"}:
+                intake = connection.execute(
+                    """SELECT stage, state FROM tasks WHERE id = ? AND factory_id = ? AND assignee_id IS NULL
+                       AND stage IN ('new','ready') AND state NOT IN ('done','rejected')""",
+                    (payload.get("id"), factory["id"]),
+                ).fetchone()
+                if intake:
+                    allowed = allowed or operation in {"task.block", "task.unblock"} or (
+                        intake["stage"] == "new" and (operation == "task.update" or
+                            (operation == "task.transition" and payload.get("to") == "ready"))
+                    )
             if operation == "message.ack":
                 allowed = True
             if operation == "task.update" and not allowed and permitted("task.update.own"):
@@ -426,6 +449,8 @@ class Service:
                 allowed = allowed and permitted("user.ask")
             if not allowed:
                 raise ServiceError(f"permission denied: {operation}")
+            if operation == "member.spawn" and payload.get("task") and not permitted("task.assign"):
+                raise ServiceError("permission denied: task.assign")
             if operation == "factory.context":
                 return {
                     "factory": self._factory_view(connection, factory),
@@ -2203,6 +2228,7 @@ class Service:
         factory_id: str | None = None,
         member_id: str | None = None,
         actor: str = "user",
+        spawn_assignment: bool = False,
         **_: Any,
     ) -> dict[str, Any]:
         task_id = data.get("id")
@@ -2223,6 +2249,8 @@ class Service:
             ).fetchone()
             if task is None:
                 raise ServiceError(f"task not found: {task_id}")
+            if self._open_task_question(connection, factory["id"], task_id):
+                raise ServiceError("task has an open user question")
             if task["state"] not in {"ready", "in_progress"}:
                 raise ServiceError("task must be ready or in progress before it can be claimed")
             if task["assignee_id"] and task["assignee_id"] != target_member:
@@ -2271,6 +2299,7 @@ class Service:
                 "task.claimed",
                 task_id=task_id,
                 member_id=target_member,
+                data={"spawn_assignment": True} if spawn_assignment else None,
             )
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
@@ -2360,6 +2389,8 @@ class Service:
                     raise ServiceError(f"unknown pipeline stage: {target}")
                 if task["state"] in {"blocked", "waiting_user", "done", "rejected"}:
                     raise ServiceError("task must be unblocked and active before transitioning")
+                if target == "ready" and self._open_task_question(connection, factory["id"], task_id):
+                    raise ServiceError("task has an open user question")
                 stage = target
                 state = ("done" if target == "done" else "ready" if target == "ready"
                          else "new" if target == "new" else "in_progress")
@@ -2481,6 +2512,13 @@ class Service:
             )
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
+    @staticmethod
+    def _open_task_question(connection: sqlite3.Connection, factory_id: str, task_id: str) -> bool:
+        return connection.execute(
+            """SELECT 1 FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask' AND status = 'open'
+               AND json_extract(details_json, '$.task_id') = ? LIMIT 1""", (factory_id, task_id),
+        ).fetchone() is not None
+
     def task_unblock(
         self,
         data: dict[str, Any],
@@ -2501,9 +2539,11 @@ class Service:
                 raise ServiceError(f"task not found: {task_id}")
             if task["state"] not in {"blocked", "waiting_user"}:
                 raise ServiceError("task is not blocked")
+            if self._open_task_question(connection, factory["id"], task_id):
+                raise ServiceError("task has an open user question")
             connection.execute(
                 """
-                UPDATE tasks SET state = 'in_progress', blocked_on = NULL,
+                UPDATE tasks SET state = CASE WHEN stage = 'ready' THEN 'ready' ELSE 'in_progress' END, blocked_on = NULL,
                     blocked_reason = NULL, updated_at = ? WHERE id = ?
                 """,
                 (utc_now(), task_id),
@@ -2555,6 +2595,7 @@ class Service:
         factory_id: str | None = None,
         actor: str = "user",
         member_id: str | None = None,
+        automatic: bool = False,
         **_: Any,
     ) -> dict[str, Any]:
         role_name = data.get("role")
@@ -2667,6 +2708,8 @@ class Service:
                     decision = evaluate_model(_load(factory["policy_json"], {}), model_id, model["cost_class"])
                     if decision.outcome != "allow":
                         raise ServiceError(decision.reason)
+            if automatic and model and model["cost_class"] == "metered":
+                raise ServiceError("automatic dispatch does not launch metered models")
             if model and model["harness_id"] != harness_id:
                 raise ServiceError(
                     f"model {model_id} belongs to harness {model['harness_id']}, not {harness_id}"
@@ -2717,6 +2760,9 @@ class Service:
                 """,
                 (_id("run"), factory["id"], new_member_id, harness_id, model_id, f"{role_name}@{role['version']}", task_id, utc_now()),
             )
+            if member_id and task_id:
+                self.task_claim({"id": task_id, "member_id": new_member_id}, factory_id=factory["id"],
+                                actor=actor, spawn_assignment=True)
             self._event(
                 connection,
                 factory["id"],
@@ -3145,6 +3191,12 @@ class Service:
                     now,
                 ),
             )
+            if task_id:
+                connection.execute(
+                    """UPDATE tasks SET state = 'waiting_user', blocked_on = 'user', blocked_reason = ?, updated_at = ?
+                       WHERE id = ? AND factory_id = ? AND assignee_id IS NULL AND state = 'ready'""",
+                    (summary, now, task_id, factory["id"]),
+                )
             self._event(
                 connection,
                 factory["id"],
@@ -3281,7 +3333,7 @@ class Service:
 
     def _queue_inbox_reply(
         self, connection: sqlite3.Connection, row: sqlite3.Row, details: dict[str, Any],
-        answer: Any, woken_member: str | None, actor: str,
+        answer: Any, actor: str,
     ) -> str | None:
         factory_id = row["factory_id"]
         task_id = details.get("task_id")
@@ -3300,10 +3352,11 @@ class Service:
             ).fetchone()
         sender = source[0] if source else None
         factory_ask = not details.get("message_id") and source is not None and sender is None
-        owner = woken_member
-        if factory_ask and task_id and owner is None:
+        owner = None
+        if details.get("task_id"):
             task = connection.execute(
-                "SELECT assignee_id FROM tasks WHERE factory_id = ? AND id = ?", (factory_id, task_id),
+                "SELECT assignee_id FROM tasks WHERE factory_id = ? AND id = ? AND (state = 'waiting_user' OR ?)",
+                (factory_id, task_id, factory_ask),
             ).fetchone()
             owner = task[0] if task else None
         recipient = connection.execute(
@@ -3323,16 +3376,15 @@ class Service:
         ).fetchone()
         if not recipient:
             return None
-        if recipient["id"] != woken_member:
-            sent = self.message_send(
-                {"to": recipient["id"], "task_id": task_id,
-                 "body": f"User reply to {row['id']} ({row['summary']}):\n{answer}"},
-                factory_id=factory_id, actor=actor,
-            )
-            connection.execute(
-                "UPDATE inbox_items SET details_json = json_set(details_json, '$.reply_message_id', ?) WHERE id = ?",
-                (sent["id"], row["id"]),
-            )
+        sent = self.message_send(
+            {"to": recipient["id"], "task_id": task_id,
+             "body": f"User reply to {row['id']} ({row['summary']}):\n{answer}"},
+            factory_id=factory_id, actor=actor,
+        )
+        connection.execute(
+            "UPDATE inbox_items SET details_json = json_set(details_json, '$.reply_message_id', ?) WHERE id = ?",
+            (sent["id"], row["id"]),
+        )
         return recipient["handle"]
 
     def _resolve_inbox(
@@ -3355,6 +3407,8 @@ class Service:
                 raise ServiceError(f"inbox item not found: {item_id}")
             if row["status"] != "open":
                 raise ServiceError("inbox item is already resolved")
+            if row["kind"] == "user.ask" and status != "answered":
+                raise ServiceError("use inbox.answer to reply to a user question")
             details = _load(row["details_json"], {})
             if row["kind"] == "approval" and details.get("type") == "role.default_update":
                 if status == "answered":
@@ -3376,8 +3430,8 @@ class Service:
                 (status, _dump(answer), utc_now(), item_id),
             )
             task_id = details.get("task_id")
-            woken_member = None
-            if task_id:
+            user_reply = row["kind"] == "user.ask" and status == "answered"
+            if task_id and not user_reply:
                 task = connection.execute("SELECT * FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])).fetchone()
                 if task and task["state"] == "waiting_user":
                     connection.execute(
@@ -3387,15 +3441,14 @@ class Service:
                         """,
                         (utc_now(), task_id),
                     )
-                    woken_member = task["assignee_id"]
                     self._event(
                         connection, factory["id"], actor, "task.unblocked",
                         task_id=task_id, member_id=task["assignee_id"],
                         data={"inbox_id": item_id, "answer": answer} if status == "answered" else {"inbox_id": item_id},
                     )
             receipt = {}
-            if row["kind"] == "user.ask" and status == "answered":
-                receipt["queued_for"] = self._queue_inbox_reply(connection, row, details, answer, woken_member, actor)
+            if user_reply:
+                receipt["queued_for"] = self._queue_inbox_reply(connection, row, details, answer, actor)
             self._event(connection, factory["id"], actor, f"inbox.{status}", task_id=task_id, data={"inbox_id": item_id})
             return {
                 **dict(connection.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()),

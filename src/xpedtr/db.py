@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def utc_now() -> str:
@@ -119,6 +119,13 @@ class Database:
                 connection.execute("UPDATE roles SET name = 'supervisor' WHERE name = 'lead'")
                 connection.execute("UPDATE factory_models SET role_name = 'supervisor' WHERE role_name = 'lead'")
                 connection.execute("UPDATE runs SET role_version = 'supervisor@' || substr(role_version, 6) WHERE role_version LIKE 'lead@%'")
+            if version < 7:
+                # Include pinned supervisor versions, but leave customized permission sets untouched.
+                connection.execute(
+                    """UPDATE roles SET permissions_json = json_insert(permissions_json, '$[#]', 'task.triage')
+                       WHERE name = 'supervisor' AND json(permissions_json) = ?""",
+                    ('["user.ask","decision.*","role.*","factory.policy.propose","task.create","message.send"]',),
+                )
             connection.execute("DROP TRIGGER IF EXISTS events_no_delete")
             if version < SCHEMA_VERSION:
                 connection.execute(
