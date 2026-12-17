@@ -234,7 +234,20 @@ function harnessModelPickers(role, harnesses, models, prefix = "") {
 async function roles() {
   const [roles, pipeline, harnesses, models, defaultHarness] = await Promise.all([api("role.list"), api("pipeline.show"), api("harness.list", {}, null), api("model.list", {}, null), api("harness.default", {}, null)]);
   state.defaultHarness = defaultHarness.default_harness;
-  return `${heading("roles", "Pipeline", button("Edit pipeline", "edit-pipeline"))}${pipelineStrip(pipeline.map(stage => stage.name))}${heading("team", "Role library", button("New role", "new-role"), roles.length)}<div class="catalog role-library">${roles.map(role => `<article class="card"><div class="row"><h3>${esc(role.name)} <span class="muted">v${role.version}</span></h3><div class="actions">${button("History", "role-history", `data-name="${esc(role.name)}" data-scope="factory"`)}${button("Edit", "edit-role", `data-name="${esc(role.name)}"`)}</div></div><details class="instructions" data-detail="${esc(role.name)}"><summary>${esc(role.instructions.split("\n").filter(line => line.startsWith("You are")).pop() || role.instructions.split("\n")[0])}</summary><div>${esc(role.instructions)}</div></details><form class="grid2" data-role-form="${esc(role.name)}">${harnessModelPickers(role, harnesses, models)}</form></article>`).join("")}</div>`;
+  const rows = roles.map(role => {
+    const name = esc(role.name);
+    const model = models.find(item => item.id === role.selected_model);
+    const configuration = [role.selected_harness || defaultHarness.default_harness || "Auto", model?.provider_model || role.selected_model || "Harness default", role.selected_effort].filter(Boolean).join(" · ");
+    const description = role.instructions.split("\n").filter(line => line.startsWith("You are")).pop() || role.instructions.split("\n")[0];
+    return `<details class="role-entry" data-detail="role:${name}">
+      <summary><span class="role-name"><strong>${name}</strong><small>v${esc(role.version)}</small></span><span class="role-config">${esc(configuration)}</span></summary>
+      <div class="role-body"><p>${esc(description)}</p>
+        <details class="instructions" data-detail="instructions:${name}"><summary>Full instructions</summary><div>${esc(role.instructions)}</div></details>
+        <form class="role-pickers" data-role-form="${name}">${harnessModelPickers(role, harnesses, models)}</form>
+        <div class="actions">${button("History", "role-history", `data-name="${name}" data-scope="factory"`)}${button("Edit", "edit-role", `data-name="${name}"`)}</div>
+      </div></details>`;
+  });
+  return `${heading("roles", "Pipeline", button("Edit pipeline", "edit-pipeline"))}${pipelineStrip(pipeline.map(stage => stage.name))}${heading("team", "Role library", button("New role", "new-role"), roles.length)}<div class="role-library">${rows.join("")}</div>`;
 }
 async function policy() {
   const policy = await api("policy.show");
