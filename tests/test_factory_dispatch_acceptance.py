@@ -139,6 +139,11 @@ def test_unowned_stage_handoffs_through_member_mcp(dispatch, tmp_path):
     reviewer = spawn('reviewer')
     assert member_call(reviewer, 'task.get', id=task)['evidence'] == [evidence]
     finding = member_call(reviewer, 'finding.add', task=task, severity='major', body='Correct the fixture patch')
+    member_call(reviewer, 'task.block', id=task, on='member', reason='Waiting for the corrected fixture patch')
+    wait(lambda: any('Coordinate this member blocker:' in p and task in p for p in prompts()))
+    assert cli('task', 'show', task)['state'] == 'blocked'
+    member_call(lead, 'task.unblock', id=task)
+    wait(lambda: any('task.unblocked' in p and task in p and 'not a rework handoff' in p for p in prompts()))
     assert transition(reviewer, 'implement')['assignee_id'] == implementer
     wait(lambda: any(p.startswith('Xpedtr event: task.claimed.') and task in p for p in prompts()))
     assert member_call(implementer, 'task.get', id=task)['findings'] == [finding]

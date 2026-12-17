@@ -446,6 +446,13 @@ class Scheduler:
                     OR (e.type = 'scheduler.ready_work' AND e.member_id = ? AND {UNOWNED_WORK}
                         AND NOT EXISTS (SELECT 1 FROM events change WHERE change.task_id = t.id
                             AND change.id > e.id AND change.type IN ('task.transitioned','task.blocked','task.unblocked','scheduler.ready_work')))
+                    OR (e.type='task.blocked' AND ?='team-lead' AND t.state='blocked' AND t.blocked_on='member'
+                        AND json_extract(e.data_json,'$.on')='member'
+                        AND NOT EXISTS (SELECT 1 FROM events newer WHERE newer.task_id=t.id AND newer.id>e.id
+                            AND newer.type IN ('task.blocked','task.unblocked','task.transitioned'))
+                        AND ?=(SELECT COALESCE(json_extract(c.data_json,'$.assigned_by'),c.actor) FROM events c
+                            WHERE c.task_id=t.id AND c.type='task.claimed' AND c.member_id=t.assignee_id
+                            ORDER BY c.id DESC LIMIT 1))
                     OR (e.type = 'task.unblocked' AND
                         (e.member_id = ? OR (e.member_id IS NULL
                          AND json_extract(e.data_json, '$.inbox_id') IS NULL AND t.assignee_id = ?))))
@@ -457,7 +464,7 @@ class Scheduler:
                   )
                 ORDER BY e.id LIMIT 1
                 """,
-                (member["factory_id"], member["id"], member["id"], member["id"], member["id"], member["id"]),
+                (member["factory_id"], member["id"], member["id"], member["role_name"], member["id"], member["id"], member["id"], member["id"]),
             ).fetchone()
             if message and (event is None or message["created_at"] < event["ts"]):
                 prompt = f"Message {message['id']}:\n"
@@ -511,7 +518,21 @@ class Scheduler:
                 if task:
                     prompt += (f"\nTask {event['task_id']} ({task['stage']}): {task['title']}\n{task['body']}"
                                f"\nAcceptance: {task['acceptance_json']}\nRead the current findings and evidence with task.get.")
+                if task and member["role_name"] in {"reviewer", "verifier"} and event["type"] in {
+                    "member.spawn_requested", "task.claimed", "task.unblocked"
+                }:
+                    prompt += ("\nFor required corrections, record the finding and return the active task to implement "
+                               "with task.transition if that stage exists. Blocking on the implementer is not a rework "
+                               "handoff. For a genuine blocker, notify the coordinating lead with a task-linked message.")
                 data = json.loads(event["data_json"])
+                if event["type"] == "task.blocked":
+                    prompt += (f"\nCoordinate this member blocker: {data['reason']}\nInspect task.get and existing handoffs. "
+                               "If findings call for authorized rework, unblock the coordination hold with task.unblock, "
+                               "then tell the assigned reviewer or verifier via task-linked message.send to return it to "
+                               "implement with task.transition. Do not pass their gate. For a real missing prerequisite, "
+                               "keep the block and contact the responsible member. Escalate unresolved authority or user "
+                               "decisions to the supervisor for user.ask; respect recorded deferrals. A board note alone "
+                               "does not notify anyone.")
                 if event["type"] == "task.unblocked" and "answer" in data:
                     prompt += "\nUser answer: " + json.dumps(data["answer"], ensure_ascii=False)
                 return ("event", str(event["id"]), prompt)
