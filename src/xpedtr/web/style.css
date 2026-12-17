@@ -69,7 +69,7 @@ textarea { resize:vertical; min-height:110px; }
 .column[data-col="Backlog"] { --col:var(--muted); }
 .column { background:var(--raised); border:1px solid var(--line); border-radius:var(--radius); padding:10px; min-height:280px; }
 .column[data-col="New"] { --col:var(--new); } .column[data-col="Ready"] { --col:var(--ready); } .column[data-col="WIP"] { --col:var(--wip); }
-.column[data-col="Blocked / waiting"] { --col:var(--blocked); } .column[data-col="Done"] { --col:var(--done); }
+.column[data-col="Blocked"] { --col:var(--blocked); } .column[data-col="Done"] { --col:var(--done); }
 .column-head { display:flex; justify-content:flex-start; align-items:center; padding:4px 4px 10px; font-weight:750; }
 .column-head::before { content:attr(data-icon); margin-right:7px; color:var(--col); }
 .column-head span { margin-left:auto; color:var(--col); background:color-mix(in srgb,var(--col) 12%,transparent); border-radius:99px; min-width:24px; text-align:center; padding:0 8px; font-weight:800; }

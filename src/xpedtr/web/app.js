@@ -155,10 +155,10 @@ function renderShell() {
   $("#tabs").innerHTML = state.tab === "Installation" || !state.factory || state.factory.status === "archived" ? "" : tabs.map(tab => `<button class="${state.tab === tab ? "active" : ""}" aria-current="${state.tab === tab ? "page" : "false"}" data-tab="${esc(tab)}">${esc(tab)}${tab === "Inbox" && state.inbox.length ? `<span class="badge">${state.inbox.length}</span>` : ""}</button>`).join("");
 }
 
-const columnIcons = { "Backlog": "≡", "New": "✦", "Ready": "◎", "WIP": "◐", "Blocked / waiting": "⏸", "Done": "✔" };
+const columnIcons = { "Backlog": "≡", "New": "✦", "Ready": "◎", "WIP": "◐", "Blocked": "⏸", "Done": "✔" };
 function taskColumn(task) {
   if (task.state === "backlog") return "Backlog";
-  if (["blocked", "waiting_user"].includes(task.state)) return "Blocked / waiting";
+  if (["blocked", "waiting_user"].includes(task.state)) return "Blocked";
   if (task.state === "done") return "Done";
   if (task.state === "new") return "New";
   if (task.state === "ready") return "Ready";
