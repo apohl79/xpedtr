@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ipaddress
 import codecs
+import json
 import os
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import anyio
@@ -51,12 +53,42 @@ def _validate_endpoint(url: str) -> None:
         raise ValueError("MCP endpoint must be a numeric loopback HTTP URL with a port")
 
 
-async def bridge(endpoint: str, token: str) -> None:
-    _validate_endpoint(endpoint)
-    if not token or any(char.isspace() for char in token):
+def member_home(token_file: Path) -> Path:
+    if not token_file.is_absolute() or token_file.parts[-3:-1] != ("mcp-tokens", "members") or ".." in token_file.parts:
+        raise ValueError("Invalid member credential path")
+    return token_file.parents[2]
+
+
+def daemon_endpoint(home: Path) -> str:
+    runtime = json.loads((home / "daemon.json").read_text())
+    port = runtime.get("port") if isinstance(runtime, dict) else None
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid daemon runtime file")
+    return f"http://127.0.0.1:{port}/mcp/"
+
+
+def _bearer(token: str | None) -> str:
+    if not token or not token.isascii() or not token.isprintable() or " " in token:
         raise ValueError("A valid member token is required")
+    return f"Bearer {token}"
+
+
+async def bridge(endpoint: str, token: str | None, member_token_file: Path | None = None) -> None:
+    _validate_endpoint(endpoint)
+
+    async def authorize(request: httpx.Request) -> None:
+        try:
+            value = (await anyio.Path(member_token_file).read_text(encoding="ascii")).strip()
+            url = await anyio.to_thread.run_sync(daemon_endpoint, member_home(member_token_file))
+        except (OSError, ValueError):
+            raise ValueError("Member credential unavailable") from None
+        request.url = httpx.URL(url)
+        request.headers["Host"] = urlsplit(url).netloc
+        request.headers["Authorization"] = _bearer(value)
+
     async with httpx.AsyncClient(
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": _bearer(token)} if member_token_file is None else {},
+        event_hooks={"request": [authorize]} if member_token_file is not None else {},
         timeout=httpx.Timeout(30, read=None),
         trust_env=False,
     ) as client:
@@ -76,9 +108,9 @@ async def bridge(endpoint: str, token: str) -> None:
                     tasks.start_soon(forward, remote[0], local[1])
 
 
-def run(endpoint: str, token: str) -> int:
+def run(endpoint: str, token: str | None, member_token_file: Path | None = None) -> int:
     try:
-        anyio.run(bridge, endpoint, token)
+        anyio.run(bridge, endpoint, token, member_token_file)
     except Exception:
         print("MCP stdio bridge failed", file=sys.stderr)
         return 1

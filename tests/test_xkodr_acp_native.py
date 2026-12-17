@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -124,34 +125,50 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
                     (factory["id"], member["id"], sid),
                 )]
 
-        with unix_connect(str(sock), uri="ws://localhost/rpc", compression=None) as native:
-            def rpc(i, method, params):
-                native.send(json.dumps({"id": i, "method": method, "params": params}))
-                while True:
-                    response = json.loads(native.recv(timeout=20))
-                    if response.get("id") == i:
-                        assert "error" not in response, response
-                        return response["result"]
-            rpc(1, "initialize", {"clientInfo":{"name":"xpedtr-test","version":"1"}, "capabilities":{"experimentalApi":True}})
-            native.send(json.dumps({"method":"initialized"}))
-            rpc(2, "thread/resume", {"threadId":sid})
-            native_turn = rpc(3, "turn/start", {"threadId":sid, "input":[{"type":"text","text":"Native direct question","text_elements":[]}]})["turn"]["id"]
+        def rpc(native, i, method, params):
+            native.send(json.dumps({"id": i, "method": method, "params": params}))
+            while True:
+                response = json.loads(native.recv(timeout=20))
+                if response.get("id") == i:
+                    assert "error" not in response, response.get("error")
+                    return response["result"]
+
+        @contextmanager
+        def native_client():
+            with unix_connect(str(sock), uri="ws://localhost/rpc", compression=None) as native:
+                rpc(native, 1, "initialize", {"clientInfo":{"name":"xpedtr-test","version":"1"}, "capabilities":{"experimentalApi":True}})
+                native.send(json.dumps({"method":"initialized"}))
+                yield native
+
+        def verify_thread_member(native):
+            response = rpc(native, 4, "mcpServer/tool/call", {
+                "threadId": sid, "server": "xpedtr", "tool": "factory.context", "arguments": {},
+            })
+            assert not response.get("isError"), response["content"][0]["text"]
+            context = json.loads(response["content"][0]["text"])
+            assert (context["factory"]["id"], context["member_id"]) == (factory["id"], member["id"])
+
+        with native_client() as native:
+            verify_thread_member(native)
+            rpc(native, 2, "thread/resume", {"threadId":sid})
+            native_turn = rpc(native, 3, "turn/start", {"threadId":sid, "input":[{"type":"text","text":"Native direct question","text_elements":[]}]})["turn"]["id"]
             while True:
                 event = json.loads(native.recv(timeout=20))
                 if event.get("method") == "turn/completed" and event["params"]["turn"]["id"] == native_turn:
                     assert event["params"]["turn"]["status"] == "completed"
                     break
-        assert ("user", "Native direct question") not in public_text()
-        for _ in range(2):
-            process.terminate()
-            process.communicate(timeout=10)
-            process, _ = start()
-            deadline = time.monotonic() + 25
-            while time.monotonic() < deadline:
-                if command(env, "member", "show", member["id"])["status"] == "idle" and ("user", "Native direct question") in public_text():
-                    break
-                time.sleep(.1)
-            assert public_text() == [("agent", "OK"), ("user", "Native direct question"), ("agent", "OK")]
+            assert ("user", "Native direct question") not in public_text()
+            for _ in range(2):
+                process.terminate()
+                process.communicate(timeout=10)
+                process, _ = start()
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline:
+                    if command(env, "member", "show", member["id"])["status"] == "idle" and ("user", "Native direct question") in public_text():
+                        break
+                    time.sleep(.1)
+                assert public_text() == [("agent", "OK"), ("user", "Native direct question"), ("agent", "OK")]
+                verify_thread_member(native)
         command(env, "member", "stop", member["id"], "--yes")
     finally:
         server.terminate()

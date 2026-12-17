@@ -5,8 +5,10 @@ import sys
 import threading
 from pathlib import Path
 
+import pytest
+
 from xpedtr.db import Database
-from xpedtr.service import Service
+from xpedtr.service import Service, ServiceError
 from xpedtr.scheduler import Scheduler
 import xpedtr.scheduler as scheduler_module
 
@@ -31,6 +33,82 @@ def make_repository(path):
     git("add", "file.txt")
     git("-c", "commit.gpgsign=false", "commit", "-m", "initial")
     return path
+
+
+def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session(tmp_path):
+    repo = make_repository(tmp_path / "source")
+    log = tmp_path / "session-configs"
+    fixture = tmp_path / "fixture.py"
+    fixture.write_text(FIXTURE.read_text().replace(
+        'params = message["params"]',
+        'params = message["params"]\n'
+        '        session = params.get("sessionId") or os.path.basename(os.getcwd()) + str(os.getpid())\n'
+        f'        with open({str(log)!r}, "a") as out:\n'
+        '            print(json.dumps([session, params["mcpServers"][0]["args"]]), file=out)',
+    ))
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        with service.db.transaction() as con:
+            con.execute(
+                """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                    VALUES ('fixture', 'acp', ?, ?, '[]', '{"native_resume_verified":true}', '{}', 0, 1, 1, 'now', 'now')""",
+                (sys.executable, json.dumps([str(fixture)])),
+            )
+        factory = service.factory_create({"name": "alpha", "worktree_root": str(tmp_path / "trees"), "repos": [str(repo)]})
+        fid, supervisor = factory["id"], factory["bootstrap"]["member_id"]
+        workers = [service.member_spawn({"role": "implementer"}, factory_id=fid)["id"] for _ in range(2)]
+
+        def paths():
+            return {sid: Path(args[-1]) for sid, args in map(json.loads, log.read_text().splitlines())
+                    if args[-2] == "--member-token-file"}
+
+        def session(member_id):
+            return service.member_show({"id": member_id}, factory_id=fid)["session_ref"]
+
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+        await scheduler.start()
+        try:
+            await eventually(lambda: all(session(mid) for mid in [supervisor, *workers]))
+            original = paths()
+            assert len(set(original.values())) == 3
+            for mid in [supervisor, *workers]:
+                path = original[session(mid)]
+                assert path.stat().st_mode & 0o777 == 0o600
+                assert service.execute_member(path.read_text(), "factory.context")["member_id"] == mid
+            path = original[session(supervisor)]
+            service.execute_member(path.read_text(), "message.send", {"to": "user", "body": "Proceed?"})
+            ask = service.inbox_list({}, factory_id=fid)[0]["id"]
+            with path.open() as old_file:
+                replaced = service.factory_supervisor_restart({}, factory_id=fid)["bootstrap"]["member_id"]
+                await eventually(lambda: service.member_show({"id": replaced}, factory_id=fid)["status"] == "idle")
+                assert replaced != supervisor and session(replaced) == session(supervisor)
+                assert paths()[session(replaced)] == path
+                assert service.execute_member(path.read_text(), "factory.context")["member_id"] == replaced
+                with pytest.raises(ServiceError, match="revoked"):
+                    service.execute_member(old_file.read(), "factory.context")
+            service.message_send({"to": supervisor, "body": "late message"}, factory_id=fid)
+            scheduler._wake_stopped(supervisor)
+            assert service.member_show({"id": supervisor}, factory_id=fid)["status"] == "stopped"
+            service.member_stop({"id": replaced}, factory_id=fid)
+            receipt = service.inbox_answer({"id": ask, "answer": "Proceed"}, factory_id=fid)
+            assert receipt["queued_for"] == service.member_show({"id": supervisor}, factory_id=fid)["handle"]
+            reply = json.loads(receipt["details_json"])["reply_message_id"]
+            await eventually(lambda: next(item["delivered_at"] for item in service.message_list({}, factory_id=fid)
+                                           if item["id"] == reply))
+            assert service.execute_member(path.read_text(), "factory.context")["member_id"] == supervisor
+            service.member_stop({"id": supervisor}, factory_id=fid)
+            fresh = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+            await eventually(lambda: session(fresh))
+            assert paths()[session(fresh)] != path
+            with pytest.raises(ServiceError, match="revoked"):
+                service.execute_member(path.read_text(), "factory.context")
+        finally:
+            await scheduler.close()
+
+    asyncio.run(scenario())
 
 
 def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):

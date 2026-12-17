@@ -126,8 +126,10 @@ def create_parser() -> argparse.ArgumentParser:
                        help="default: the remembered port, else 50505, else a free port that is then remembered")
     serve.set_defaults(_runner="serve")
     bridge = commands.add_parser("mcp-stdio", help="bridge a member MCP session to the daemon")
-    bridge.add_argument("--token")
-    bridge.add_argument("--token-file")
+    credential = bridge.add_mutually_exclusive_group(required=True)
+    credential.add_argument("--token")
+    credential.add_argument("--token-file", type=Path, help="read a fixed token at startup")
+    credential.add_argument("--member-token-file", type=Path, help="read a member-specific token for each request")
     bridge.set_defaults(_runner="mcp_stdio")
 
     setup = commands.add_parser("setup", help="initialize the installation defaults")
@@ -696,11 +698,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.factory = common["factory"]
         args.yes = common["yes"]
         if getattr(args, "_runner", None) == "mcp_stdio":
-            runtime = json.loads((import_module("xpedtr.daemon").home_path() / "daemon.json").read_text())
-            port = runtime["port"]
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise ValueError("invalid daemon runtime file")
-            return import_module("xpedtr.mcp_stdio").run(f"http://127.0.0.1:{port}/mcp/", args.token or Path(args.token_file).read_text().strip())
+            mcp_stdio = import_module("xpedtr.mcp_stdio")
+            home = (mcp_stdio.member_home(args.member_token_file) if args.member_token_file is not None
+                    else import_module("xpedtr.daemon").home_path())
+            token = args.token_file.read_text().strip() if args.token_file is not None else args.token
+            return mcp_stdio.run(mcp_stdio.daemon_endpoint(home), token, args.member_token_file)
         result = _execute(args)
         if getattr(args, "_operation", None) == "__ui_token" and not args.no_open:
             import webbrowser

@@ -4,9 +4,9 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 import secrets
+import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from math import isfinite
@@ -181,6 +181,14 @@ class Scheduler:
                 JOIN harnesses h ON h.id = m.harness_id
                 WHERE m.id = ? AND m.status = 'stopped' AND f.status = 'active'
                   AND m.session_ref IS NOT NULL AND m.session_ref <> ''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM members live JOIN roles r ON r.id = live.role_id
+                      WHERE r.name = 'supervisor' AND live.factory_id = m.factory_id
+                        AND live.harness_id = m.harness_id AND live.session_ref = m.session_ref
+                        AND live.status NOT IN ('failed', 'stopped')
+                        AND m.role_id IN (SELECT id FROM roles WHERE name = 'supervisor')
+                        AND NOT EXISTS (SELECT 1 FROM events WHERE member_id = live.id AND type = 'member.attached')
+                  )
                   AND h.installed = 1 AND h.healthy = 1
                   AND json_extract(h.supports_json, '$.native_resume_verified') = 1
                 """, (member_id,)
@@ -332,18 +340,31 @@ class Scheduler:
                 "UPDATE members SET status = 'starting', token_hash = ?, updated_at = ? WHERE id = ?",
                 (hashlib.sha256(token.encode()).hexdigest(), now, member_id),
             )
+            binding = member_id
+            if member["role_name"] == "supervisor" and member["session_ref"]:
+                # Restart supervisor creates a new member row for the same native thread.
+                binding = connection.execute(
+                    """SELECT m.id FROM members m JOIN roles r ON r.id = m.role_id
+                       WHERE m.factory_id = ? AND m.harness_id = ? AND m.session_ref = ?
+                         AND r.name = 'supervisor'
+                         AND NOT EXISTS (SELECT 1 FROM events WHERE member_id = m.id AND type = 'member.attached')
+                       ORDER BY m.rowid LIMIT 1""",
+                    (member["factory_id"], member["harness_id"], member["session_ref"]),
+                ).fetchone()["id"]
+            member["token_file"] = self._token_file(binding, token)
             return member, token
 
-    def _token_file(self, member: dict[str, Any], token: str) -> str:
-        # The harness stores the MCP server definition in the session, so it must stay identical across restarts; only the file content changes.
-        from .daemon import home_path
-        directory = home_path() / "mcp-tokens"
+    def _token_file(self, binding: str, token: str) -> str:
+        directory = self.db.path.resolve().parent / "mcp-tokens" / "members"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        name = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{member['factory_id']}-{member['role_name']}")
-        path = directory / name
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(token)
+        path = directory / binding
+        fd, temporary = tempfile.mkstemp(dir=directory)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(token)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         return str(path)
 
     def _event(self, connection: Any, member: dict[str, Any], event_type: str, data: dict[str, Any]) -> None:
@@ -568,7 +589,7 @@ class Scheduler:
             session = await asyncio.wait_for(
                 client.open_session(
                     mcp_stdio_command=self.mcp_command,
-                    mcp_stdio_args=[*self.mcp_args, "--token-file", self._token_file(member, token)],
+                    mcp_stdio_args=[*self.mcp_args, "--member-token-file", member["token_file"]],
                     mcp_http_url=None,
                     session_id=member["session_ref"],
                     model=member["provider_model"],
