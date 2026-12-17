@@ -17,9 +17,9 @@ def test_missing_app_falls_back(monkeypatch):
     assert desktop_open.open_in_desktop_app("cli-claude", "abc", "claude") is None
 
 
-def test_xkodr_only_activates_the_desktop_app(monkeypatch):
+def test_xkodr_opens_the_encoded_native_session(monkeypatch):
     calls = []
     monkeypatch.setattr(desktop_open, "_app", lambda *names: names[0])
     monkeypatch.setattr(desktop_open, "_open", lambda args: calls.append(args) or True)
-    assert desktop_open.open_in_desktop_app("acp", "t", "xkodr") == "Xkodr"
-    assert calls == [["-a", "Xkodr"]]
+    assert desktop_open.open_in_desktop_app("acp", "thread/with space", "xkodr") == "Xkodr"
+    assert calls == [["xkodr://session/thread%2Fwith%20space"]]

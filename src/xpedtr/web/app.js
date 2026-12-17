@@ -465,7 +465,7 @@ async function action(name, element) {
     else notice(`${id}: ${result.error || "not verified"}`);
   } else if (name === "launch-member") {
     const result = await api("member.launch", { id });
-    if (result.mode === "desktop") { if (!result.note) info(`Opened in ${result.app}.`); }
+    if (result.mode === "desktop") { if (!result.note) info(`Sent session link to ${result.app}.`); }
     else await openTerminal(result);
   } else if (name === "terminal-member") {
     await openTerminal(await api("member.open", { id }));

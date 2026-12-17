@@ -424,7 +424,7 @@ Decided (user): product/repository name `Xpedtr` (pronounced “expediter”); r
 
 - **Claude:** deep link `claude://resume?session=<id>` into Claude.app.
 - **Codex:** deep link `codex://threads/<id>` into Codex.app or ChatGPT.app.
-- **Xkodr:** the desktop app (`org.e47.xedoc.desktop`) registers no URL scheme and accepts no thread argument, so it can only be brought to the front (`open -a Xkodr`); the UI then tells the user which session id to select. The embedded terminal (`xkodr resume --remote unix://.../app-server-control.sock <id>`) opens the exact session. A real deep link needs support in the Xkodr app.
+- **Xkodr:** deep link `xkodr://session/<id>` using the persisted native thread ID. Activating Xkodr alone does not select a session.
 - **Fallback:** an embedded terminal (xterm.js, vendored under `web/vendor/`) over a loopback websocket `/api/terminal/<factory>/<member>`. The command is derived by the daemon from the member's verified `native_resume_template`, never from the client; the socket needs the UI session cookie and a same-origin `Origin`. The command runs in the member's worktree, or for an attached session in the `--cwd` recorded at attach (Claude can only resume from the directory the session was started in).
 
 ### UI address and session
