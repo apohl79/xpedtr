@@ -197,7 +197,7 @@ details.instructions > div { white-space:pre-wrap; margin-top:10px; padding:12px
 .inbox-message small { display:block; font-size:12px; font-weight:600; color:var(--accent); margin-bottom:4px; }
 .inbox-message h3 { margin:0; font-size:16px; line-height:1.45; font-weight:650; }
 .inbox-message p { margin:6px 0 0; white-space:pre-line; color:color-mix(in srgb,var(--muted) 80%,var(--text)); }
-.inbox-message p.muted { margin-top:10px; font-size:12px; color:light-dark(#69717e,#929ba9); }
+.inbox-message p.muted { margin-top:10px; font-size:12px; color:light-dark(#6c7480,#808591); }
 @media (min-width:701px) {
   .inbox-item:has(.actions > :only-child) { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:20px; }
   .inbox-item .actions:has(> :only-child) { margin-top:0; }
