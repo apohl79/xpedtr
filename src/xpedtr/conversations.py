@@ -10,7 +10,10 @@ from typing import Any
 _PAGE = 60
 # An Inbox entry created from a message is the same exchange, not a second message.
 _FACTORY_ENTRIES = """
-WITH origins AS (
+WITH people AS (
+    SELECT m.id, m.harness_id, CASE WHEN r.name='supervisor' THEN 'supervisor' ELSE m.id END AS person
+    FROM members m JOIN roles r ON r.id=m.role_id WHERE m.factory_id=:factory
+), origins AS (
     SELECT json_extract(data_json, '$.inbox_id') AS ask, COALESCE(member_id, actor) AS sender
     FROM events WHERE factory_id = :factory
     AND type IN ('user.ask.created','role.default_update_proposed','permission.requested')
@@ -33,7 +36,9 @@ WITH origins AS (
         SELECT json_extract(details_json,'$.message_id') FROM items WHERE json_extract(details_json,'$.message_id') IS NOT NULL
         UNION ALL
         SELECT msg.id FROM items i JOIN messages msg ON msg.factory_id=:factory
-            AND msg.id=json_extract(i.details_json,'$.reply_message_id') AND msg.to_member_id=i.sender
+            AND msg.id=json_extract(i.details_json,'$.reply_message_id')
+            JOIN people target ON target.id=msg.to_member_id
+            JOIN people origin ON origin.id=i.sender AND origin.person=target.person
     )
     UNION ALL
     SELECT 'q:' || id,'question',created_at,sender,'you',
@@ -48,10 +53,39 @@ WITH origins AS (
         AND e.type IN ('inbox.answered','inbox.approved','inbox.rejected')
         AND e.actor='user' AND json_extract(e.data_json,'$.inbox_id')=i.id
     )
+), participants AS (
+    SELECT x.*,coalesce(s.person,x.src) AS sender,coalesce(d.person,x.dst) AS recipient
+    FROM exchanges x LEFT JOIN people s ON s.id=x.src LEFT JOIN people d ON d.id=x.dst
+), replay AS (
+    SELECT a.id,p.person,a.speaker,
+           first_value(a.id) OVER history AS first_id,first_value(a.created_at) OVER history AS first_ts,
+           row_number() OVER (PARTITION BY p.person,p.harness_id,a.session_id,a.speaker,a.message_key ORDER BY a.id DESC) AS newest
+    FROM acp_messages a JOIN people p ON p.id=a.member_id WHERE a.factory_id=:factory
+    WINDOW history AS (PARTITION BY p.person,p.harness_id,a.session_id,a.speaker,a.message_key ORDER BY a.id)
 ), entries AS (
-    SELECT *, 'pair:' || min(src,dst) || ':' || max(src,dst) AS thread FROM exchanges
+    SELECT id,kind,ts,sender AS src,body,task_id,inbox_id,status,reply_to,
+           min(sender,recipient) AS a,max(sender,recipient) AS b FROM participants
+    UNION ALL
+    SELECT printf('t:%020d',r.first_id),'transcript',r.first_ts,
+           CASE r.speaker WHEN 'user' THEN 'input' ELSE r.person END,m.text,NULL,NULL,NULL,NULL,r.person,'you'
+    FROM replay r JOIN acp_messages m ON m.id=r.id WHERE r.newest=1
 )
 """
+
+
+def direct_recipients(connection: sqlite3.Connection, factory: str) -> dict[str, str]:
+    targets = {}
+    for r in connection.execute(
+        """SELECT m.id,r.name FROM members m JOIN roles r ON r.id=m.role_id
+           JOIN factories f ON f.id=m.factory_id LEFT JOIN factory_bootstrap b ON b.factory_id=m.factory_id
+           WHERE f.id=? AND f.status='active' AND m.status IN ('starting','idle','busy','blocked')
+             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.attached')
+           ORDER BY (b.member_id=m.id) DESC,m.created_at DESC,m.id""",
+        (factory,),
+    ):
+        person = "supervisor" if r["name"] == "supervisor" else r["id"]
+        targets.setdefault(f"pair:{person}:you", r["id"])
+    return targets
 
 
 def conversations(
@@ -59,14 +93,10 @@ def conversations(
 ) -> dict[str, Any]:
     thread = data.get("thread_id")
     members = {
-        row["id"]: row
-        for row in connection.execute(
-            """SELECT m.id,m.handle,m.session_ref,m.native_session_ref,m.status,r.name AS role,
-                  b.member_id = m.id AS managed,
-                  EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.attached') AS attached
-           FROM members m JOIN roles r ON r.id=m.role_id
-           LEFT JOIN factory_bootstrap b ON b.factory_id=m.factory_id WHERE m.factory_id=?
-           ORDER BY managed DESC,m.created_at DESC,m.id""",
+        r["id"]: r
+        for r in connection.execute(
+            """SELECT m.id,m.handle,r.name AS role,m.native_session_ref FROM members m JOIN roles r ON r.id=m.role_id
+           WHERE m.factory_id=? ORDER BY m.created_at DESC,m.id""",
             (factory,),
         )
     }
@@ -74,89 +104,63 @@ def conversations(
     def label(key: str) -> str:
         if key in members:
             return f"@{members[key]['handle']} ({members[key]['role']})"
-        return {"you": "You", "factory": "Factory"}.get(key, "Former member")
+        return {
+            "you": "You",
+            "factory": "Factory",
+            "supervisor": "Supervisor",
+            "input": "Session input",
+        }.get(key, "Former member")
 
-    params = {"factory": factory, "thread": thread}
+    params = {"factory": factory}
     if thread is None:
-        supervisor = next(
-            (
-                r["id"]
-                for r in members.values()
-                if r["role"] == "supervisor"
-                and not r["attached"]
-                and r["status"] in ("starting", "idle", "busy", "blocked")
-            ),
-            None,
-        )
-        target = f"pair:{supervisor}:you" if supervisor else None
-        rows = [
-            dict(r)
+        targets = direct_recipients(connection, factory)
+        summaries = {
+            (r["a"], r["b"]): (r["count"], r["latest"])
             for r in connection.execute(
                 _FACTORY_ENTRIES
-                + """
-            SELECT thread AS id,min(src,dst) AS a,max(src,dst) AS b,count(*) AS count,max(ts) AS latest
-            FROM entries GROUP BY thread""",
+                + "SELECT a,b,count(*) AS count,max(ts) AS latest FROM entries GROUP BY a,b",
                 params,
             )
-        ]
-        if target and not any(r["id"] == target for r in rows):
-            rows.append(
-                {"id": target, "a": supervisor, "b": "you", "count": 0, "latest": ""}
-            )
-        for row in rows:
-            a, b = row.pop("a"), row.pop("b")
-            row.update(
-                kind="factory",
-                title=f"{label(a)} ↔ {label(b)}",
-                can_compose=row["id"] == target,
-                member_id=supervisor if row["id"] == target else None,
-            )
-        transcripts = {
-            (r["member_id"], r["session_id"]): (r["count"], r["latest"])
-            for r in connection.execute(
-                "SELECT member_id,session_id,count(*) AS count,max(created_at) AS latest FROM acp_messages WHERE factory_id=? GROUP BY member_id,session_id",
-                (factory,),
-            )
         }
+        native = {}
         for m in members.values():
-            if m["native_session_ref"]:
-                transcripts.setdefault(
-                    (m["id"], m["session_ref"] or m["native_session_ref"]), (0, "")
-                )
-        for (mid, sid), (count, latest) in transcripts.items():
+            person = "supervisor" if m["role"] == "supervisor" else m["id"]
+            key = f"pair:{person}:you"
+            if key in targets or m["native_session_ref"]:
+                summaries.setdefault((person, "you"), (0, ""))
+            if m["native_session_ref"] and (
+                key not in targets or m["id"] == targets[key]
+            ):
+                native.setdefault(key, m["id"])
+        rows = []
+        for (a, b), (count, latest) in summaries.items():
+            key = f"pair:{a}:{b}"
             rows.append(
-                {
-                    "id": f"harness:{mid}:{sid}",
-                    "kind": "harness",
-                    "title": label(mid),
-                    "member_id": mid,
-                    "session_id": sid,
-                    "count": count,
-                    "latest": latest,
-                    "can_compose": False,
-                }
+                dict(
+                    id=key,
+                    kind="direct" if b == "you" else "peer",
+                    title=label(a) if b == "you" else f"{label(a)} ↔ {label(b)}",
+                    member_id=targets.get(key),
+                    can_compose=key in targets,
+                    native_member_id=native.get(key),
+                    count=count,
+                    latest=latest,
+                )
             )
         return {
             "threads": sorted(
                 rows,
-                key=lambda r: (r["id"] == target, r["latest"], r["id"]),
+                key=lambda r: (r["id"] == "pair:supervisor:you", r["latest"], r["id"]),
                 reverse=True,
             )
         }
 
     if not isinstance(thread, str):
         raise ValueError("invalid conversation")
-    if thread.startswith("harness:") and len(parts := thread.split(":", 2)) == 3:
-        _, mid, sid = parts
-        params.update(mid=mid, sid=sid)
-        query = """WITH entries AS (
-            SELECT printf('t:%020d',id) AS id,'transcript' AS kind,created_at AS ts,
-                   CASE speaker WHEN 'user' THEN 'input' ELSE member_id END AS src,text AS body,
-                   NULL AS task_id,NULL AS inbox_id,NULL AS status,NULL AS reply_to,:thread AS thread
-            FROM acp_messages WHERE factory_id=:factory AND member_id=:mid AND session_id=:sid
-        )"""
-    else:
-        query = _FACTORY_ENTRIES
+    parts = thread.split(":")
+    if len(parts) != 3 or parts[0] != "pair":
+        raise ValueError("invalid conversation")
+    params.update(a=parts[1], b=parts[2])
     before = data.get("before")
     window = ""
     if before is not None:
@@ -172,9 +176,9 @@ def conversations(
     rows = [
         dict(row)
         for row in connection.execute(
-            query
+            _FACTORY_ENTRIES
             + f"""
-        SELECT id,kind,ts,src,body,task_id,inbox_id,status,reply_to FROM entries WHERE thread=:thread {window}
+        SELECT id,kind,ts,src,body,task_id,inbox_id,status,reply_to FROM entries WHERE a=:a AND b=:b {window}
         ORDER BY ts DESC,id DESC LIMIT {_PAGE + 1}""",
             params,
         )
@@ -184,7 +188,8 @@ def conversations(
     for row in rows:
         src = row.pop("src")
         row.update(
-            speaker="Session input" if src == "input" else label(src),
+            speaker=label(src),
+            right=src in (params["b"], "input"),
             member_id=src if src in members else None,
         )
     cursor = json.dumps([rows[-1]["ts"], rows[-1]["id"]]) if older else None

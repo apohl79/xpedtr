@@ -125,7 +125,7 @@ async function refresh(keepInfo = false) {
 }
 
 async function poll() {
-  if (state.refreshing || $("#dialog").open || (document.activeElement.id !== "conversation-picker" && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName))) return;
+  if (state.refreshing || $("#dialog").open || (!["conversation-picker", "conversation-body"].includes(document.activeElement.id) && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName))) return;
   state.refreshing = true;
   try {
     const old = JSON.stringify([state.factories, state.tasks, state.inbox, state.members, state.repos, state.events]);
@@ -219,23 +219,22 @@ function inbox() {
   });
   return `${heading("inbox", "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", state.inbox.length)}<div class="queue">${rows.join("") || `<p class="empty">Your inbox is clear.</p>`}</div>`;
 }
-const conversation = { factory: null, id: null, threads: [], pages: [], next: null, request: 0 };
+const conversation = { factory: null, id: null, threads: [], pages: [], next: null, request: 0, drafts: new Map(), sending: new Set() };
 async function selectConversation(id) {
   conversation.id = id;
   conversation.pages = [];
   await renderConversations();
 }
-function conversationEntry(entry, previous, thread) {
-  const kind = { question: "Question", answer: "Reply" }[entry.kind];
+function conversationEntry(entry, previous) {
+  const kind = { question: "Question", answer: "Reply", transcript: "Session transcript" }[entry.kind];
   const context = entry.kind === "answer" ? `<blockquote><small>In reply to</small>${esc(entry.reply_to || entry.inbox_id)}</blockquote>` : "";
   const open = entry.inbox_id && state.inbox.some(item => item.id === entry.inbox_id);
   const date = new Date(entry.ts);
   const valid = Number.isFinite(date.valueOf());
   const day = valid && (!previous || new Date(previous.ts).toDateString() !== date.toDateString()) ? `<li class="conversation-day">${esc(date.toLocaleDateString(undefined, { dateStyle: "medium" }))}</li>` : "";
+  const timeTitle = entry.kind === "transcript" ? `Captured ${entry.ts}. Native messages may arrive on session replay.` : entry.ts;
   const stamp = valid ? date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : entry.ts;
-  const right = thread.kind === "harness" ? entry.speaker === "Session input"
-    : thread.id.endsWith(`:${entry.member_id || (entry.speaker === "You" ? "you" : "factory")}`);
-  return `${day}<li class="conversation-entry${right ? " conversation-right" : ""}"><header><strong>${esc(entry.speaker)}</strong>${kind ? `<small class="conversation-kind">${kind}</small>` : ""}</header>${context}<p>${esc(entry.body)}</p><footer>${open && entry.kind !== "answer" ? button("Reply…", "reply", `data-id="${esc(entry.inbox_id)}"`) : ""}<time datetime="${esc(entry.ts)}" title="${esc(entry.ts)}">${esc(stamp)}</time></footer></li>`;
+  return `${day}<li class="conversation-entry${entry.right ? " conversation-right" : ""}"><header><strong>${esc(entry.speaker)}</strong>${kind ? `<small class="conversation-kind">${kind}</small>` : ""}</header>${context}<p>${esc(entry.body)}</p><footer>${open && entry.kind !== "answer" ? button("Reply…", "reply", `data-id="${esc(entry.inbox_id)}"`) : ""}<time datetime="${esc(entry.ts)}" title="${esc(timeTitle)}">${esc(stamp)}</time></footer></li>`;
 }
 async function renderConversations() {
   const factory = state.factory;
@@ -257,14 +256,17 @@ async function renderConversations() {
   const page = selected ? await api("conversation.list", { thread_id: selected.id, before }, factory) : { entries: [], next_before: null };
   if (!current()) return;
   Object.assign(conversation, { id: selected?.id, threads, next: page.next_before });
-  const groups = [["factory", "Factory messages"], ["harness", "Harness sessions"]].map(([key, title]) => [title, threads.filter(thread => thread.kind === key)]).filter(([, items]) => items.length);
+  const groups = [["direct", "Direct messages"], ["peer", "Agent chats"]].map(([key, title]) => [title, threads.filter(thread => thread.kind === key)]).filter(([, items]) => items.length);
   const picker = `<label class="conversation-picker">Conversation<select id="conversation-picker">${groups.map(([title, items]) => `<optgroup label="${title}">${items.map(t => `<option value="${esc(t.id)}" ${t.id === selected.id ? "selected" : ""}>${esc(t.title)} (${esc(t.count)})</option>`).join("")}</optgroup>`).join("")}</select></label>`;
   const sidebar = `<aside class="conversation-directory" aria-label="Conversation directory">${groups.map(([title, items]) => `<h3>${title}</h3>${items.map(t => `<button type="button" data-action="conversation-thread" data-id="${esc(t.id)}" aria-current="${t.id === selected.id}"><span>${esc(t.title)}</span><small>${esc(t.count)}</small></button>`).join("")}`).join("")}</aside>`;
-  const harness = selected?.kind === "harness";
-  const native = harness && state.members.find(m => m.id === selected.member_id && m.native_session_ref && (m.session_ref === selected.session_id || m.native_session_ref === selected.session_id));
-  const actions = selected?.can_compose ? button("Message supervisor", "conversation-compose", `data-id="${esc(selected.id)}"`) : native ? button("Open session", "launch-member", `data-id="${esc(native.id)}"`) : "";
+  const peer = selected?.kind === "peer";
+  const actions = selected?.native_member_id ? button("Open session", "launch-member", `data-id="${esc(selected.native_member_id)}"`) : "";
+  const draftKey = JSON.stringify([factory.id, selected?.id]);
+  const sending = conversation.sending.has(draftKey);
+  const placeholder = `Message ${selected?.title}…`;
+  const composer = selected?.kind === "direct" && selected.can_compose ? `<form class="conversation-composer" data-factory-id="${esc(factory.id)}" data-thread-id="${esc(selected.id)}" data-key="${esc(draftKey)}"><textarea id="conversation-body" aria-label="${esc(placeholder)}" placeholder="${esc(placeholder)}" rows="1" required ${sending ? "readonly" : ""}></textarea><button type="submit" ${sending ? "disabled" : ""}>${sending ? "Sending…" : "Send"}</button></form>` : "";
   const paging = page.next_before || before ? `<div class="conversation-pages">${page.next_before ? button("← Older", "conversation-older") : ""}${before ? button("Newer →", "conversation-newer") : ""}</div>` : "";
-  const panel = selected ? `${picker}<div class="conversation-layout">${sidebar}<section class="conversation-thread" aria-label="Selected conversation"><header class="conversation-header"><div><small>${harness ? "Harness session" : "Factory messages"}</small><h3>${esc(selected.title)}</h3></div>${actions}</header>${harness ? `<p class="conversation-source">Public session text, ordered by when Xpedtr received it. Messages sent directly in the harness may appear only after a session replay.</p>` : ""}${paging}<div class="conversation-scroll" tabindex="0" aria-label="Message history">${page.entries.length ? `<ol>${page.entries.map((entry, i) => conversationEntry(entry, page.entries[i - 1], selected)).join("")}</ol>` : `<p class="empty">${harness ? "No session text captured yet." : "No messages yet."}</p>`}</div></section></div>` : `<p class="empty">No conversations yet.</p>`;
+  const panel = selected ? `${picker}<div class="conversation-layout">${sidebar}<section class="conversation-thread" aria-label="Selected conversation"><header class="conversation-header"><div><small>${peer ? "Agent chat" : "Direct message"}</small><h3>${esc(selected.title)}</h3></div>${actions}</header>${paging}<div class="conversation-scroll" tabindex="0" aria-label="Message history">${page.entries.length ? `<ol>${page.entries.map((entry, i) => conversationEntry(entry, page.entries[i - 1])).join("")}</ol>` : `<p class="empty">No messages yet.</p>`}</div>${composer}</section></div>` : `<p class="empty">No conversations yet.</p>`;
   const html = heading("conversations", "Conversations") + panel;
   if (conversation.html === html && content.querySelector(".conversation-layout, .empty")) return;
   const history = content.querySelector(".conversation-scroll");
@@ -276,7 +278,12 @@ async function renderConversations() {
   content.innerHTML = html;
   content.dataset.page = pageKey;
   conversation.html = html;
-  if (focus?.id) document.getElementById(focus.id)?.focus({ preventScroll: true });
+  const input = $("#conversation-body");
+  if (input) input.value = conversation.drafts.get(draftKey) || "";
+  if (focus?.id) {
+    document.getElementById(focus.id)?.focus({ preventScroll: true });
+    if (samePage && input && focus.id === input.id) input.setSelectionRange(focus.selectionStart, focus.selectionEnd);
+  }
   else if (focus?.dataset.action) [...content.querySelectorAll("button")].find(el => el.dataset.action === focus.dataset.action && el.dataset.id === focus.dataset.id)?.focus({ preventScroll: true });
   const updated = content.querySelector(".conversation-scroll");
   if (updated) updated.scrollTop = samePage && !bottom ? scroll : updated.scrollHeight;
@@ -388,11 +395,6 @@ async function action(name, element) {
     if (name === "conversation-older" && conversation.next && conversation.next !== conversation.pages.at(-1)) conversation.pages.push(conversation.next);
     if (name === "conversation-newer") conversation.pages.pop();
     await renderConversations();
-  } else if (name === "conversation-compose") {
-    const recipient = conversation.threads.find(thread => thread.id === id && thread.can_compose);
-    if (!recipient) return;
-    const factory = state.factory;
-    openDialog("Message supervisor", `<label>Message<textarea name="body" required autofocus></textarea></label>`, form => api("message.send", { to: recipient.member_id, body: form.get("body") }, factory), "Send message", () => info("Message queued for the supervisor."));
   } else if (name === "retry-bootstrap") {
     await api("factory.bootstrap.retry");
     await refresh();
@@ -619,6 +621,45 @@ async function openTerminal(target) {
   addEventListener("resize", resize);
   dialog.addEventListener("close", () => { removeEventListener("resize", resize); socket.close(); term.dispose(); dialog.classList.remove("wide"); }, { once: true });
 }
+document.addEventListener("input", event => {
+  if (event.target.id !== "conversation-body") return;
+  const key = event.target.form.dataset.key;
+  if (event.target.value) conversation.drafts.set(key, event.target.value);
+  else conversation.drafts.delete(key);
+  event.target.setCustomValidity("");
+});
+document.addEventListener("submit", async event => {
+  const form = event.target;
+  if (!form.matches(".conversation-composer")) return;
+  event.preventDefault();
+  const { key, factoryId, threadId } = form.dataset;
+  const input = form.querySelector("textarea");
+  const body = input.value.trim();
+  if (!body) { input.setCustomValidity("Enter a message."); input.reportValidity(); return; }
+  if (conversation.sending.has(key)) return;
+  conversation.sending.add(key);
+  input.readOnly = true;
+  form.querySelector("button").disabled = true;
+  const current = () => state.factory?.id === factoryId && state.tab === "Conversations" && conversation.id === threadId;
+  try {
+    await api("conversation.send", { thread_id: threadId, body }, { id: factoryId });
+    conversation.drafts.delete(key);
+    if (current()) { conversation.pages = []; info("Message queued."); }
+  } catch (error) { if (current()) notice(error); }
+  finally {
+    conversation.sending.delete(key);
+    if (current()) {
+      const activeForm = $(".conversation-composer");
+      if (activeForm?.dataset.key === key) {
+        const field = activeForm.querySelector("textarea");
+        field.value = conversation.drafts.get(key) || "";
+        field.readOnly = false;
+        activeForm.querySelector("button").disabled = false;
+      }
+      try { await renderConversations(); } catch (error) { notice(error); }
+    }
+  }
+});
 document.addEventListener("change", async event => {
   if (event.target.id === "conversation-picker") {
     try { await selectConversation(event.target.value); } catch (error) { notice(error); }

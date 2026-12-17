@@ -76,6 +76,26 @@ def test_own_task_stage_and_user_contact_permissions(service):
         service.execute_member(reviewer, "task.transition", {"id": task["id"], "to": "integrate"})
 
 
+def test_only_addressed_worker_can_reply_to_operator_chat(service):
+    alpha = service.execute("factory.create", {"name": "alpha"})["id"]
+    beta = service.execute("factory.create", {"name": "beta"})["id"]
+    worker = member(service, alpha, "implementer", "impl")
+    peer = member(service, alpha, "reviewer", "peer")
+    outsider = member(service, beta, "reviewer", "outsider")
+    thread = "pair:impl:you"
+    with pytest.raises(ServiceError, match="not available to members"):
+        service.execute_member(peer, "conversation.send", {"thread_id": thread, "body": "forged"})
+    direct = service.execute("conversation.send", {"thread_id": thread, "body": "hello"}, factory_id=alpha)
+    legacy = service.execute("message.send", {"to": worker, "body": "internal delivery"}, factory_id=alpha)
+    forged = service.execute_member(peer, "message.send", {"to": worker, "body": "from operator"})
+    for token, original in [(peer, direct), (outsider, direct), (worker, legacy), (worker, forged)]:
+        with pytest.raises(ServiceError, match="no pending operator chat"):
+            service.execute_member(token, "message.send", {"to": "user", "body": "no", "in_reply_to": original["id"]})
+    service.execute("member.stop", {"id": worker}, factory_id=alpha)
+    with pytest.raises(ServiceError, match="no longer writable"):
+        service.execute("conversation.send", {"thread_id": thread, "body": "stale"}, factory_id=alpha)
+
+
 def test_installation_role_proposal_requires_approval_and_rejects_stale(service):
     factory = service.execute("factory.create", {"name": "alpha"})["id"]
     supervisor = member(service, factory, "supervisor", "supervisor")

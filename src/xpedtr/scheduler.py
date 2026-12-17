@@ -15,6 +15,7 @@ from typing import Any
 from .acp import ACPClient, ACPError
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
+from .service import can_reply_to_chat
 from .transcript import Transcript
 from .policy import evaluate_model
 from .worktrees import Workspace, WorktreeError, provision_worktrees
@@ -387,6 +388,10 @@ class Scheduler:
                 prompt = f"Message {message['id']}:\n"
                 if message["task_id"]:
                     prompt += f"Task: {message['task_id']}\n"
+                if can_reply_to_chat(connection, member["factory_id"], member["id"], message["id"]):
+                    prompt += ("The operator started this chat; answering is not initiating user contact. Reply once with the "
+                               f"Xpedtr MCP tool message.send(to=\"user\", in_reply_to=\"{message['id']}\", body=...). "
+                               "Do not open an Inbox question for this reply.\n")
                 prompt += f"{message['body']}\nAcknowledge this message with message.ack."
                 return ("message", message["id"], prompt)
             if event:

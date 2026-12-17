@@ -21,7 +21,7 @@ Model the factory as a **pipeline with gates, not a simulated office**. Roles ar
 ### Non-goals (v1)
 
 - Diff review UI, PR authoring UI, embedded browser, terminal, or dev-server preview. Harnesses and Git hosting already cover these.
-- A general-purpose harness chat client. In the factory Conversations tab, the operator can message the supervisor and answer Inbox questions, but cannot speak as another member.
+- A general-purpose harness chat client. In the factory Conversations tab, the operator can message active agents and answer Inbox questions, but cannot speak as another member.
 - Multiple users, accounts, cloud hosting, or remote hosts. Xpedtr binds only to localhost.
 - Two-way Jira sync. Each factory has one source of truth.
 - Storing provider credentials. Each harness keeps its own authentication.
@@ -37,7 +37,7 @@ Each lesson becomes a mechanism, not a prompt instruction.
 | A blocked agent stopped and waited forever | A blocked task has an owner and an unblock condition. When the condition clears, Xpedtr wakes the assigned member automatically. |
 | Status chatter cost tokens | No status-report tool exists. State changes are events, and the board is the status. |
 | Settled questions were asked again | `decision` records can be searched and are injected into a task's context when it is assigned. |
-| Only the supervisor should contact the user | `user.ask` is a permission. By default, only the supervisor role has it. Questions appear in the UI inbox and trigger a notification. |
+| Only the supervisor should initiate contact with the user | `user.ask` is a permission. By default, only the supervisor role has it. Questions appear in the UI inbox and trigger a notification. |
 | An accidental paid-provider call happened | Each factory has a spend and authority policy that Xpedtr enforces at launch and permission time, not in role text. The permission mode is configurable; see section 7. |
 | Self-review missed bugs | Gate rule: the reviewer or verifier of a task must be a different member from the implementer. Xpedtr enforces this. |
 
@@ -199,7 +199,7 @@ Calls are authenticated by a member token. Xpedtr derives the caller's factory a
 - `task.claim(id)`, `task.transition(id, to, note)`, `task.block(id, on, reason)`, `task.unblock(id)`
 - `finding.add(task, severity, body)` and `evidence.add(task, kind, ref, summary)`
 - `member.spawn(role, model?, harness?, task?, handle?)`, `member.stop(id)`, `member.list()`
-- `message.send(to, body, task?)` and `message.ack(id)`
+- `message.send(to, body, task?, in_reply_to?)` and `message.ack(id)`. An agent with `message.send` may answer an operator direct message addressed to it once, using `to="user"` and the original message ID in `in_reply_to`. This does not grant `user.ask` or create an Inbox item.
 - `decision.record(question, answer, scope)` and `decision.search(query)`
 - `user.ask(summary, why, time_needed, options[])`. For a user blocker, `task.block` also accepts `options[]` (CLI: repeated `--option`). Supply selectable alternatives when the decision is bounded. The UI shows these questions in the inbox. They should be short.
 - `role.get(name)` and `role.update(name, patch, scope)`. An installation-scope update proposed by an agent creates an approval item.
@@ -221,6 +221,7 @@ xpedtr setup [--permission-mode yolo|guarded|ask]
 xpedtr status [--json]
 xpedtr factory list|create|show|select|pause|resume|archive|delete
 xpedtr conversation list [--thread THREAD] [--before CURSOR]
+xpedtr conversation send THREAD --body TEXT
 xpedtr repo list|add|remove
 xpedtr role list|show|create|update|retire|defaults
 xpedtr harness detect|list|priority|test|refresh-models|default
@@ -284,7 +285,7 @@ The UI should be simple, colorful, and fast.
 - **Left sidebar:** a factory switcher where each factory has its color dot and status, a "new factory" action, and installation settings.
 - **Factory view (default):** (one view per factory instance)
   - **Board:** grouped columns from section 4. Cards show stage chip, repository chips, assignee handle, blocked reason, and reopen count. Filters cover repository, label, member, and stage.
-  - **Conversations:** Factory messages are grouped by participant pair, including supervisor–team-lead and agent–agent exchanges. Inbox requests and decisions appear with the corresponding exchange. Public ACP text is separate session history, not a factory message or a decision. A native window may not broadcast its turns to the connected ACP client; supported agents can replay them on session load. CLI-only harnesses do not supply this ACP stream. History is local to the factory and available only through the operator interface.
+  - **Conversations:** Factory messages are grouped by participant pair, including supervisor–team-lead and agent–agent exchanges. Inbox requests and decisions appear with the corresponding exchange. The Supervisor has one direct conversation across restarts. Direct timelines include public ACP text labeled as session history, not a factory message or a decision. Operators can contact any active managed agent. Agent-to-agent conversations are read-only to the operator. A native window may not broadcast its turns to the connected ACP client; supported agents can replay them on session load. CLI-only harnesses do not supply this ACP stream. History is local to the factory and available only through the operator interface.
   - **Inbox:** "Waiting for you" items, including `user.ask`, approvals, and permission prompts. Each item shows the summary, why it matters, time needed, a reply dialog with a single selection (free text only for open-ended questions), and an "Open supervisor in <harness>" link for longer discussion. The inbox has a count badge.
   - **Notifications:** browser Notification API only (the inbox also updates live over SSE). The daemon sends no OS-level notifications. Optional phone push through a pluggable notifier (for example ntfy) in M2.
   - **Team:** members, role@version, model and harness, status, current task, the last event, an "Open session" action, and stop/restart actions.

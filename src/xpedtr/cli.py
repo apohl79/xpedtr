@@ -405,6 +405,10 @@ def create_parser() -> argparse.ArgumentParser:
     history.add_argument("--thread", dest="thread_id", help="show messages in this thread")
     history.add_argument("--before", help="load the page before this cursor")
 
+    send = _add_operation(conversation, "send", "conversation.send", ("thread_id", "body"))
+    send.add_argument("thread_id", metavar="THREAD")
+    send.add_argument("--body", required=True)
+
     message = _family(commands, "message")
     message_list = _add_operation(message, "list", "message.list", ("limit",))
     message_list.add_argument("--limit", type=int, default=100)

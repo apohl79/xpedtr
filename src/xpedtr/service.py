@@ -16,7 +16,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from .conversations import conversations
+from .conversations import conversations, direct_recipients
 from .db import Database, utc_now
 from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
 from .harness_probe import probe_initialize
@@ -91,7 +91,7 @@ MEMBER_INPUTS = {
     "member.spawn": {"role", "model", "harness", "task", "handle"},
     "member.stop": {"id"},
     "member.list": set(),
-    "message.send": {"to", "body", "task_id"},
+    "message.send": {"to", "body", "task_id", "in_reply_to"},
     "message.ack": {"id"},
     "decision.record": {"question", "answer", "scope", "task_id", "links"},
     "decision.search": {"query"},
@@ -133,6 +133,18 @@ def _xkodr_resume_template(acp_executable: str) -> str:
     binary = Path(acp_executable).with_name("xkodr")
     socket_path = home / "app-server-control" / "app-server-control.sock"
     return f"{shlex.quote(str(binary))} resume --remote {shlex.quote('unix://' + str(socket_path))} {{session_id}}"
+
+
+def can_reply_to_chat(connection: sqlite3.Connection, factory: str, member: str, message: str) -> bool:
+    return connection.execute(
+        """SELECT 1 FROM messages m JOIN events e ON e.factory_id=m.factory_id
+           AND e.type='message.sent' AND e.actor='user' AND e.member_id=m.to_member_id
+           AND json_extract(e.data_json,'$.message_id')=m.id AND json_extract(e.data_json,'$.direct_chat')=1
+           WHERE m.factory_id=? AND m.id=? AND m.to_member_id=? AND m.from_member_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.factory_id=m.factory_id AND r.type='message.sent'
+               AND r.member_id=m.to_member_id AND json_extract(r.data_json,'$.in_reply_to')=m.id)""",
+        (factory, message, member),
+    ).fetchone() is not None
 
 
 class ServiceError(ValueError):
@@ -295,6 +307,7 @@ class Service:
             "member.stop": self.member_stop,
             "member.open": self.member_open,
             "conversation.list": self.conversation_list,
+            "conversation.send": self.conversation_send,
             "message.list": self.message_list,
             "message.send": self.message_send,
             "message.ack": self.message_ack,
@@ -407,7 +420,7 @@ class Service:
                             f"task.transition.{required_permission}" in permissions
                             or required_permission in permissions
                         )
-            if (operation == "message.send" and payload.get("to") == "user") or (
+            if (operation == "message.send" and payload.get("to") == "user" and not payload.get("in_reply_to")) or (
                 operation == "task.block" and payload.get("on") == "user"
             ) or (operation == "task.transition" and payload.get("to") == "waiting_user"):
                 allowed = allowed and permitted("user.ask")
@@ -2952,6 +2965,18 @@ class Service:
         with self.db.connect() as connection:
             return conversations(connection, self._factory(connection, factory_id)["id"], data)
 
+    def conversation_send(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        thread = data.get("thread_id")
+        body = data.get("body")
+        if not isinstance(thread, str) or not isinstance(body, str) or not body.strip():
+            raise ServiceError("conversation and message body are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            target = direct_recipients(connection, factory["id"]).get(thread)
+            if not target:
+                raise ServiceError("conversation is no longer writable")
+            return self.message_send({"to": target, "body": body}, factory_id=factory["id"], direct_chat=True)
+
     def message_list(
         self,
         data: dict[str, Any],
@@ -2980,6 +3005,7 @@ class Service:
         factory_id: str | None = None,
         actor: str = "user",
         member_id: str | None = None,
+        direct_chat: bool = False,
         **_: Any,
     ) -> dict[str, Any]:
         recipient = data.get("to")
@@ -2990,6 +3016,12 @@ class Service:
             factory = self._factory(connection, factory_id)
             to_member = None
             to_user = recipient == "user"
+            reply = data.get("in_reply_to")
+            if reply is not None and not (
+                isinstance(reply, str) and member_id and to_user
+                and can_reply_to_chat(connection, factory["id"], member_id, reply)
+            ):
+                raise ServiceError("no pending operator chat message to reply to")
             if not to_user:
                 to_member = connection.execute(
                     "SELECT id, status FROM members WHERE factory_id = ? AND (id = ? OR handle = ?)",
@@ -3015,7 +3047,7 @@ class Service:
                 """,
                 (msg_id, factory["id"], member_id, to_member["id"] if to_member else None, int(to_user), task_id, body, now, delivered),
             )
-            if to_user:
+            if to_user and reply is None:
                 connection.execute(
                     """
                     INSERT INTO inbox_items(id, factory_id, kind, summary, details_json, created_at)
@@ -3030,7 +3062,8 @@ class Service:
                 "message.sent",
                 task_id=task_id,
                 member_id=member_id or (to_member["id"] if to_member else None),
-                data={"message_id": msg_id, "to": recipient, "delivered": delivered is not None},
+                data={"message_id": msg_id, "to": recipient, "delivered": delivered is not None,
+                      **({"direct_chat": True} if direct_chat else {}), **({"in_reply_to": reply} if reply else {})},
             )
             return _dict(connection.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone())
 

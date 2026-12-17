@@ -153,6 +153,16 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         assert json.loads(result.content[0].text)["factory"]["id"] == beta["id"]
                         result = await session.call_tool("task.get", {"id": task_id})
                         assert result.isError and "not found" in result.content[0].text
+                        thread = "pair:member-b:you"
+                        direct = service.execute("conversation.send", {"thread_id": thread, "body": "Status?"}, factory_id=beta["id"])
+                        reply = {"to": "user", "in_reply_to": direct["id"], "body": "Ready"}
+                        result = await session.call_tool("message.send", reply)
+                        assert not result.isError and json.loads(result.content[0].text)["from_member_id"] == "member-b"
+                        history = service.execute("conversation.list", {"thread_id": thread}, factory_id=beta["id"])
+                        assert [row["body"] for row in history["entries"]] == ["Status?", "Ready"]
+                        assert service.execute("inbox.list", {}, factory_id=beta["id"]) == []
+                        result = await session.call_tool("message.send", reply)
+                        assert result.isError and "no pending operator chat" in result.content[0].text
                         result = await session.call_tool("task.create", {"title": "not permitted"})
                         assert result.isError and "permission denied" in result.content[0].text
 
