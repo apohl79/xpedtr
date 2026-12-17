@@ -1,19 +1,24 @@
 import json
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.request import Request, urlopen
+
+import pytest
 
 from test_daemon import command, daemon
 from test_scheduler import FIXTURE, make_repository
 from xpedtr.db import Database
+from xpedtr.scheduler import Scheduler
 
 
-def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
+@pytest.fixture
+def dispatch(daemon, tmp_path):
     env, start = daemon
     log = tmp_path / 'prompts.jsonl'
     env['MOCK_ACP_PROMPT_LOG'] = str(log)
-    process, runtime = start()
+    process, _ = start()
     home = Path(env['XPEDTR_HOME'])
     db = Database(home / 'factory.db')
     with db.transaction() as con:
@@ -27,6 +32,7 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
 
     def member_call(mid, name, **args):
         token = (home / 'mcp-tokens' / 'members' / mid).read_text()
+        runtime = json.loads((home / 'daemon.json').read_text())
         req = Request(f"http://127.0.0.1:{runtime['port']}/mcp/", data=json.dumps({
             'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': name, 'arguments': args},
         }).encode(), headers={'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',
@@ -47,6 +53,12 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
             time.sleep(0.05)
         raise AssertionError(f'No expected dispatch; events: {cli("events")}')
 
+    return cli, member_call, prompts, wait, db, process, start
+
+
+def test_intake_to_worker_through_member_mcp(dispatch, tmp_path):
+    cli, member_call, prompts, wait, db, process, start = dispatch
+    home = db.path.parent
     source = make_repository(tmp_path / 'source')
     factory = cli('factory', 'create', 'intake', '--repo', str(source), '--worktree-root', str(tmp_path / 'trees'))
     supervisor = factory['bootstrap']['member_id']
@@ -61,7 +73,7 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
     previous_token = credential.read_bytes()
     process.terminate()
     process.communicate(timeout=10)
-    process, runtime = start()
+    process, _ = start()
     wait(lambda: credential.read_bytes() != previous_token)
     for stage in ['plan', 'implement']:
         assert member_call(lead['id'], 'task.transition', id=tid, to=stage)['stage'] == stage
@@ -81,6 +93,83 @@ def test_intake_to_worker_through_member_mcp(daemon, tmp_path):
     assert sum('missing assignment handoff' in p for p in prompts()) == 1
     assert cli('task', 'show', tid)['stage'] == 'implement'
 
+
+
+def test_stale_assignment_notifies_lead_once_per_condition(dispatch, tmp_path):
+    cli, member_call, prompts, wait, db, process, start = dispatch
+    source = make_repository(tmp_path / 'source')
+    factory = cli('factory', 'create', 'stalled', '--no-supervisor', '--repo', str(source),
+                  '--worktree-root', str(tmp_path / 'trees'))['id']
+    task = cli('task', 'create', '--title', 'Bounded patch', '--acceptance', 'The fixture passes')['id']
+    cli('task', 'transition', task, '--to', 'ready')
+    lead = wait(lambda: next((m for m in cli('member', 'list') if m['role_name'] == 'team-lead'
+                              and m['status'] == 'idle'), None))['id']
+    for stage in ['plan', 'implement']:
+        member_call(lead, 'task.transition', id=task, to=stage)
+    worker = member_call(lead, 'member.spawn', role='implementer', task=task)['id']
+    wait(lambda: cli('member', 'show', worker)['status'] == 'idle')
+
+    def send(sender, recipient, body):
+        sent = member_call(sender, 'message.send', to=recipient, body=body, task=task)
+        wait(lambda: any(sent['id'] in p and body in p for p in prompts()))
+        wait(lambda: cli('member', 'show', recipient)['status'] == 'idle')
+        return sent['id']
+
+    def age(message, minutes):
+        stamp = (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat(timespec='milliseconds')
+        with db.transaction() as con:
+            con.execute('UPDATE messages SET created_at=? WHERE id=?', (stamp, message))
+
+    def checkpoint_count():
+        return sum(e['type'] == 'scheduler.assignment_checked' and e['member_id'] == lead for e in cli('events'))
+
+    def next_alert():
+        item = Scheduler(db, mcp_command='unused')._next({'factory_id': factory, 'role_name': 'team-lead', 'id': lead})
+        return item and item[2].startswith(('Xpedtr event: overdue owner reply', 'Xpedtr event: assignment owner failed'))
+
+    first = send(lead, worker, 'What is the status?')
+    age(first, 14)
+    assert not next_alert()
+    with db.transaction() as con:
+        con.execute("UPDATE members SET status='busy' WHERE id=?", (worker,))
+    age(first, 16)
+    assert not next_alert()
+    with db.transaction() as con:
+        con.execute("UPDATE members SET status='idle' WHERE id=?", (worker,))
+
+    overdue = 'Xpedtr event: overdue owner reply'
+    failed = 'Xpedtr event: assignment owner failed'
+    wait(lambda: any(p.startswith(overdue) and task in p and worker in p for p in prompts()), timeout=65)
+    wait(lambda: checkpoint_count() == 1)
+    reminder = send(lead, worker, 'Following up on the same question')
+    age(reminder, 16)
+    process.terminate()
+    process.communicate(timeout=10)
+    start()
+    wait(lambda: cli('member', 'show', lead)['status'] == cli('member', 'show', worker)['status'] == 'idle')
+    assert not next_alert()
+    send(worker, lead, 'Patch is ready')
+    question = send(lead, worker, 'Where is the patch?')
+    cli('factory', 'pause')
+    age(question, 16)
+    assert next_alert()  # A new question after the owner's reply is a new episode.
+    age(question, 0)
+    cli('factory', 'resume')
+    send(worker, lead, 'See the worktree')
+    age(question, 16)
+    assert not next_alert()
+    assert sum(p.startswith(overdue) for p in prompts()) == 1
+
+    with db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (worker,))
+        con.execute("""INSERT INTO events(factory_id, ts, actor, type, member_id, data_json)
+                       VALUES (?, ?, 'scheduler', 'member.failed', ?, '{}')""",
+                    (factory, datetime.now(UTC).isoformat(), worker))
+    wait(lambda: any(p.startswith(failed) and task in p and worker in p for p in prompts()), timeout=45)
+    wait(lambda: checkpoint_count() == 2)
+    assert not next_alert()
+    assert sum(p.startswith(failed) for p in prompts()) == 1
+    assert cli('task', 'show', task)['assignee_id'] == worker
 
 
 def test_failed_native_resume_replaces_lead_once(daemon, tmp_path):

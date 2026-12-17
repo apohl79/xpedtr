@@ -381,6 +381,43 @@ class Scheduler:
             (member["factory_id"], utc_now(), event_type, member["id"], json.dumps(data)),
         )
 
+    def _assignment_exception(self, connection: Any, member: dict[str, Any]) -> tuple[str, str, str] | None:
+        row = connection.execute(
+            """WITH assignments AS (
+                   SELECT t.id AS task, t.title, t.assignee_id AS owner, owner.status, claim.id AS claim,
+                          claim.actor AS lead FROM tasks t JOIN members owner ON owner.id=t.assignee_id
+                   JOIN events claim ON claim.id=(SELECT MAX(c.id) FROM events c WHERE c.factory_id=t.factory_id
+                       AND c.task_id=t.id AND c.type='task.claimed')
+                   WHERE t.factory_id=:factory AND t.state IN ('ready','in_progress')
+                     AND owner.status IN ('failed','idle','stopped','blocked') AND owner.id<>:lead
+                     AND claim.member_id=owner.id AND claim.actor=:lead
+               ), signals AS (
+                   SELECT a.*, CASE WHEN status='failed' THEN (SELECT MAX(f.id) FROM events f
+                       WHERE f.factory_id=:factory AND f.member_id=a.owner AND f.type='member.failed')
+                   ELSE (SELECT MIN(sent.id) FROM events sent JOIN messages m
+                       ON m.id=json_extract(sent.data_json,'$.message_id')
+                       WHERE sent.factory_id=:factory AND sent.type='message.sent' AND sent.task_id=a.task
+                         AND sent.id>a.claim AND m.from_member_id=a.lead AND m.to_member_id=a.owner
+                         AND NOT EXISTS (SELECT 1 FROM messages reply WHERE reply.factory_id=:factory
+                             AND reply.task_id=a.task AND reply.from_member_id=a.owner
+                             AND reply.to_member_id=a.lead AND reply.rowid>m.rowid)) END AS trigger_id
+                   FROM assignments a
+               ) SELECT s.* FROM signals s JOIN events trigger ON trigger.id=s.trigger_id
+               LEFT JOIN messages followup ON followup.id=json_extract(trigger.data_json,'$.message_id')
+               WHERE (s.status='failed' OR julianday(followup.created_at)<=julianday('now','-15 minutes'))
+                 AND NOT EXISTS (SELECT 1 FROM events checked WHERE checked.factory_id=:factory
+                     AND checked.type='scheduler.assignment_checked' AND json_extract(checked.data_json,'$.claim_id')=s.claim
+                     AND json_extract(checked.data_json,'$.trigger_id')=s.trigger_id)
+               ORDER BY s.trigger_id, s.claim LIMIT 1""", {"factory": member["factory_id"], "lead": member["id"]},
+        ).fetchone()
+        if row is None:
+            return None
+        issue = "assignment owner failed" if row["status"] == "failed" else "overdue owner reply"
+        return ("assignment", f"{row['claim']}:{row['trigger_id']}",
+                f"Xpedtr event: {issue}. Task {row['task']}: {row['title']}. Owner: {row['owner']}. "
+                "Check the board, preserve existing work, and resolve or record the blocker. "
+                "Do not repeat an unanswered ping, restart implementation, or infer completion.")
+
     def _next(self, member: dict[str, Any]) -> tuple[str, str, str] | None:
         with self.db.connect() as connection:
             message = connection.execute(
@@ -461,6 +498,8 @@ class Scheduler:
                 return ("event", str(event["id"]), prompt)
             if member["role_name"] == "team-lead" and time.monotonic() >= member.get("next_handoff_check", 0):
                 member["next_handoff_check"] = time.monotonic() + 30
+                if issue := self._assignment_exception(connection, member):
+                    return issue
                 stalled = connection.execute(
                     """SELECT claim.id, t.id AS task, t.title, owner.id AS owner FROM tasks t
                        JOIN members owner ON owner.id=t.assignee_id AND owner.factory_id=t.factory_id
@@ -473,9 +512,11 @@ class Scheduler:
                              AND json_extract(done.data_json,'$.event_id')=wake.id
                              WHERE wake.factory_id=t.factory_id AND wake.task_id=t.id AND wake.member_id=owner.id
                                AND wake.id>=claim.id AND wake.type IN ('task.claimed','member.spawn_requested'))
-                         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.factory_id=t.factory_id
-                             AND m.task_id=t.id AND m.from_member_id=owner.id AND m.to_member_id=claim.actor
-                             AND m.created_at>=claim.ts)
+                         AND NOT EXISTS (SELECT 1 FROM events sent JOIN messages m
+                             ON m.id=json_extract(sent.data_json,'$.message_id') WHERE sent.factory_id=t.factory_id
+                             AND sent.type='message.sent' AND sent.task_id=t.id AND sent.id>claim.id
+                             AND ((m.from_member_id=owner.id AND m.to_member_id=claim.actor)
+                                 OR (m.from_member_id=claim.actor AND m.to_member_id=owner.id)))
                          AND NOT EXISTS (SELECT 1 FROM events checked WHERE checked.factory_id=t.factory_id
                              AND checked.type='scheduler.handoff_checked'
                              AND json_extract(checked.data_json,'$.claim_id')=claim.id)
@@ -561,6 +602,9 @@ class Scheduler:
                 )
                 if result.rowcount:
                     self._event(connection, member, "message.delivered", {"message_id": item_id})
+            elif kind == "assignment":
+                claim, trigger = map(int, item_id.split(":"))
+                self._event(connection, member, "scheduler.assignment_checked", {"claim_id": claim, "trigger_id": trigger})
             elif kind == "handoff":
                 self._event(connection, member, "scheduler.handoff_checked", {"claim_id": int(item_id)})
             elif kind == "intake":
