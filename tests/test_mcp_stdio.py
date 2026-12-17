@@ -35,7 +35,7 @@ def test_rejects_non_loopback_endpoint(endpoint):
         _validate_endpoint(endpoint)
 
 
-def test_subprocess_stdio_to_http_and_shutdown():
+def test_subprocess_stdio_to_http_and_shutdown(tmp_path):
     async def scenario():
         manager, endpoint = create_mcp(Service())
         listener = socket.socket()
@@ -52,10 +52,13 @@ def test_subprocess_stdio_to_http_and_shutdown():
                         raise AssertionError("HTTP server did not start")
                     await asyncio.sleep(0.01)
                 url = f"http://127.0.0.1:{port}/mcp"
+                (tmp_path / "daemon.json").write_text(json.dumps({"port": port}))
+                token_file = tmp_path / "member-token"
+                token_file.write_text("test-secret")
                 params = StdioServerParameters(
                     command=sys.executable,
-                    args=["-c", "import sys; from xpedtr.mcp_stdio import run; sys.exit(run(sys.argv[1], sys.argv[2]))", url, "test-secret"],
-                    env={**os.environ, "PYTHONPATH": os.path.abspath("src")},
+                    args=["-m", "xpedtr.cli", "mcp-stdio", "--token-file", str(token_file)],
+                    env={**os.environ, "PYTHONPATH": os.path.abspath("src"), "XPEDTR_HOME": str(tmp_path)},
                 )
                 async with asyncio.timeout(15):
                     async with stdio_client(params) as streams:
@@ -67,7 +70,7 @@ def test_subprocess_stdio_to_http_and_shutdown():
                             assert json.loads(result.content[0].text) == {
                                 "operation": "task.show", "payload": {"id": "one"}
                             }
-                    params.args[-1] = "invalid-secret"
+                    token_file.write_text("invalid-secret")
                     async with stdio_client(params) as streams:
                         async with ClientSession(*streams) as session:
                             await session.initialize()
