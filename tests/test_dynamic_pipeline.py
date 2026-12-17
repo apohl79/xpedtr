@@ -145,3 +145,55 @@ def test_removed_stages_and_custom_stage_through_cli(tmp_path):
     finally:
         daemon.terminate()
         daemon.communicate(timeout=10)
+
+
+def test_early_assignment_stage_handoff_and_rework(tmp_path):
+    service = Service(Database(tmp_path / "factory.db"))
+    factory = service.execute("factory.create", {"name": "alpha"})["id"]
+    for role, name in (("team-lead", "lead"), ("implementer", "impl"), ("reviewer", "reviewer")):
+        add_member(service, factory, role, name)
+    task = service.execute_member("lead", "task.create", {"title": "work", "acceptance_criteria": ["passes"]})["id"]
+
+    def move(to, token="lead"):
+        return service.execute_member(token, "task.transition", {"id": task, "to": to})
+
+    def assign(owner):
+        return service.execute_member("lead", "task.claim", {"id": task, "assignee": owner})
+
+    move("ready")
+    assign("impl")
+    assert move("plan")["assignee_id"] == "impl"
+    assert move("implement")["implementer_id"] == "impl"
+    assert move("review", "impl")["assignee_id"] is None
+    assert service.member_show({"id": "impl"}, factory_id=factory)["current_task_id"] is None
+    with pytest.raises(ServiceError, match="other than the implementer"):
+        assign("impl")
+    with pytest.raises(ServiceError, match="may not own stage"):
+        assign("lead")
+    with pytest.raises(ServiceError, match="permission denied"):
+        move("verify", "lead")
+    assign("reviewer")
+    service.execute_member("reviewer", "finding.add", {"task_id": task, "body": "repair", "severity": "major"})
+    assert move("implement", "reviewer")["assignee_id"] == "impl"
+    with service.db.connect() as con:
+        wake = con.execute("SELECT * FROM events WHERE task_id=? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
+        assert (wake['type'], wake['actor'], wake['member_id'], json.loads(wake['data_json'])) == (
+            'task.claimed', 'reviewer', 'impl', {'assigned_by': 'lead'})
+    assert service.execute_member('impl', 'task.show', {'id': task})['findings'][0]['body'] == 'repair'
+    assert service.member_show({'id': 'reviewer'}, factory_id=factory)['current_task_id'] is None
+
+
+def test_supervisor_triages_unblocked_intake_without_ready(tmp_path):
+    service = Service(Database(tmp_path / 'factory.db'))
+    factory = service.execute('factory.create', {'name': 'custom'})['id']
+    service.execute('pipeline.set', {'stages': ['new', 'plan', 'implement', 'done']}, factory_id=factory)
+    add_member(service, factory, 'supervisor', 'sup')
+    task = service.execute_member('sup', 'task.create', {'title': 'custom'})['id']
+    service.execute_member('sup', 'task.block', {'id': task, 'on': 'external', 'reason': 'waiting'})
+    assert service.execute_member('sup', 'task.unblock', {'id': task})['state'] == 'new'
+    with pytest.raises(ServiceError, match='acceptance'):
+        service.execute_member('sup', 'task.transition', {'id': task, 'to': 'plan'})
+    service.execute_member('sup', 'task.update', {'id': task, 'patch': {'acceptance_criteria': ['observable']}})
+    with pytest.raises(ServiceError, match='permission denied'):
+        service.execute_member('sup', 'task.transition', {'id': task, 'to': 'implement'})
+    assert service.execute_member('sup', 'task.transition', {'id': task, 'to': 'plan'})['state'] == 'in_progress'

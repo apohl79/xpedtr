@@ -16,7 +16,7 @@ from typing import Any
 from .acp import ACPClient, ACPError
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
-from .dispatch import READY_WORK, dispatch_ready
+from .dispatch import UNOWNED_WORK, dispatch_ready
 from .service import Service, can_reply_to_chat
 from .transcript import Transcript
 from .policy import evaluate_model
@@ -385,12 +385,12 @@ class Scheduler:
         row = connection.execute(
             """WITH assignments AS (
                    SELECT t.id AS task, t.title, t.assignee_id AS owner, owner.status, claim.id AS claim,
-                          claim.actor AS lead FROM tasks t JOIN members owner ON owner.id=t.assignee_id
+                          COALESCE(json_extract(claim.data_json,'$.assigned_by'),claim.actor) AS lead FROM tasks t JOIN members owner ON owner.id=t.assignee_id
                    JOIN events claim ON claim.id=(SELECT MAX(c.id) FROM events c WHERE c.factory_id=t.factory_id
                        AND c.task_id=t.id AND c.type='task.claimed')
                    WHERE t.factory_id=:factory AND t.state IN ('ready','in_progress')
                      AND owner.status IN ('failed','idle','stopped','blocked') AND owner.id<>:lead
-                     AND claim.member_id=owner.id AND claim.actor=:lead
+                     AND claim.member_id=owner.id AND COALESCE(json_extract(claim.data_json,'$.assigned_by'),claim.actor)=:lead
                ), signals AS (
                    SELECT a.*, CASE WHEN status='failed' THEN (SELECT MAX(f.id) FROM events f
                        WHERE f.factory_id=:factory AND f.member_id=a.owner AND f.type='member.failed')
@@ -428,14 +428,22 @@ class Scheduler:
                 """,
                 (member["factory_id"], member["id"]),
             ).fetchone()
+            newer_claim = """EXISTS (SELECT 1 FROM events c WHERE c.task_id=e.task_id
+                             AND c.type='task.claimed' AND c.id>e.id)"""
             event = connection.execute(
                 f"""
-                SELECT e.id, e.type, e.task_id, e.ts, e.data_json FROM events e
+                SELECT e.id, e.type, CASE WHEN e.type='member.spawn_requested' AND ({newer_claim}
+                    OR t.state IN ('blocked','waiting_user','done','rejected')
+                    OR (t.assignee_id IS NOT NULL AND t.assignee_id!=e.member_id)
+                    OR (t.assignee_id IS NULL AND EXISTS (SELECT 1 FROM events c WHERE c.task_id=e.task_id
+                        AND c.type='task.claimed' AND c.member_id=e.member_id AND c.id<e.id)))
+                    THEN NULL ELSE e.task_id END AS task_id, e.ts, e.data_json FROM events e
                 LEFT JOIN tasks t ON t.id = e.task_id AND t.factory_id = e.factory_id
                 WHERE e.factory_id = ?
                   AND ((e.type IN ('member.spawn_requested', 'task.claimed') AND e.member_id = ?
+                        AND (e.type='member.spawn_requested' OR (t.assignee_id=e.member_id AND t.state IN ('ready','in_progress') AND NOT {newer_claim}))
                         AND json_extract(e.data_json, '$.spawn_assignment') IS NOT 1)
-                    OR (e.type = 'scheduler.ready_work' AND e.member_id = ? AND {READY_WORK}
+                    OR (e.type = 'scheduler.ready_work' AND e.member_id = ? AND {UNOWNED_WORK}
                         AND NOT EXISTS (SELECT 1 FROM events change WHERE change.task_id = t.id
                             AND change.id > e.id AND change.type IN ('task.transitioned','task.blocked','task.unblocked','scheduler.ready_work')))
                     OR (e.type = 'task.unblocked' AND
@@ -474,7 +482,9 @@ class Scheduler:
                 task = None
                 if event["task_id"]:
                     task = connection.execute(
-                        "SELECT title, body, acceptance_json FROM tasks WHERE id = ? AND factory_id = ?",
+                        """SELECT t.title, t.body, t.acceptance_json, t.stage, p.gates_json FROM tasks t
+                           JOIN pipeline_stages p ON p.factory_id=t.factory_id AND p.name=t.stage
+                           WHERE t.id = ? AND t.factory_id = ?""",
                         (event["task_id"], member["factory_id"]),
                     ).fetchone()
                 prompt = f"Xpedtr event: {event['type']}."
@@ -483,15 +493,24 @@ class Scheduler:
                     if not _native_instructions(member):
                         prompt += f"\n{member['instructions']}"
                 if event["type"] == "scheduler.ready_work":
-                    prompt += ("\nCoordinate this ready task. Check its current scope, dependencies and decisions. "
-                               "Move it through planning into the appropriate stage. Assign an existing worker with "
-                               "task.claim(id, assignee=<member id>), or request a bounded worker with member.spawn(role, task). "
-                               "Do not claim implementation for yourself. If work cannot start, record the blocker "
-                               "and notify the supervisor with message.send.")
+                    stage = task["stage"]
+                    direction = {
+                        "ready": "Plan the work and advance it through the configured pipeline.",
+                        "plan": "Complete the plan and arrange the implementation handoff.",
+                        "implement": "Assign the implementation to a suitable implementer.",
+                        "review": "Assign an independent reviewer for the existing artifact and evidence.",
+                        "verify": "Assign an independent verifier for the reviewed artifact.",
+                        "integrate": "Assign an authorized integrator; do not assume merge or push permission.",
+                    }.get(stage, "Select a member with the permissions required for this configured stage.")
+                    prompt += (f"\nCoordinate the unowned {stage} stage. {direction} Stage gates: {task['gates_json']}. "
+                               "Use task.claim(id, assignee=<member id>) for an available member, or member.spawn(role, task). "
+                               "Do not repeat finished stages or pass an independent gate yourself. If assignment cannot "
+                               "proceed, record the concrete blocker and notify the supervisor with message.send.")
                 if len(member["repositories"]) > 1:
                     prompt += "\nRepository worktrees (repository id to path): " + json.dumps(member["repositories"])
                 if task:
-                    prompt += f"\nTask {event['task_id']}: {task['title']}\n{task['body']}\nAcceptance: {task['acceptance_json']}"
+                    prompt += (f"\nTask {event['task_id']} ({task['stage']}): {task['title']}\n{task['body']}"
+                               f"\nAcceptance: {task['acceptance_json']}\nRead the current findings and evidence with task.get.")
                 data = json.loads(event["data_json"])
                 if event["type"] == "task.unblocked" and "answer" in data:
                     prompt += "\nUser answer: " + json.dumps(data["answer"], ensure_ascii=False)
@@ -501,12 +520,12 @@ class Scheduler:
                 if issue := self._assignment_exception(connection, member):
                     return issue
                 stalled = connection.execute(
-                    """SELECT claim.id, t.id AS task, t.title, owner.id AS owner FROM tasks t
+                    """SELECT claim.id, t.id AS task, t.title, t.stage, owner.id AS owner FROM tasks t
                        JOIN members owner ON owner.id=t.assignee_id AND owner.factory_id=t.factory_id
                        JOIN events claim ON claim.id=(SELECT MAX(c.id) FROM events c WHERE c.factory_id=t.factory_id
                            AND c.task_id=t.id AND c.type='task.claimed')
-                       WHERE t.factory_id=? AND t.state='in_progress' AND owner.status='idle'
-                         AND claim.member_id=owner.id AND claim.actor=? AND owner.id<>claim.actor
+                       WHERE t.factory_id=:factory AND t.state IN ('ready','in_progress') AND owner.status='idle'
+                         AND claim.member_id=owner.id AND COALESCE(json_extract(claim.data_json,'$.assigned_by'),claim.actor)=:lead AND owner.id<>:lead
                          AND EXISTS (SELECT 1 FROM events wake JOIN events done ON done.factory_id=wake.factory_id
                              AND done.member_id=wake.member_id AND done.type='scheduler.prompt_completed'
                              AND json_extract(done.data_json,'$.event_id')=wake.id
@@ -515,18 +534,19 @@ class Scheduler:
                          AND NOT EXISTS (SELECT 1 FROM events sent JOIN messages m
                              ON m.id=json_extract(sent.data_json,'$.message_id') WHERE sent.factory_id=t.factory_id
                              AND sent.type='message.sent' AND sent.task_id=t.id AND sent.id>claim.id
-                             AND ((m.from_member_id=owner.id AND m.to_member_id=claim.actor)
-                                 OR (m.from_member_id=claim.actor AND m.to_member_id=owner.id)))
+                             AND ((m.from_member_id=owner.id AND m.to_member_id=:lead)
+                                 OR (m.from_member_id=:lead AND m.to_member_id=owner.id)))
                          AND NOT EXISTS (SELECT 1 FROM events checked WHERE checked.factory_id=t.factory_id
                              AND checked.type='scheduler.handoff_checked'
                              AND json_extract(checked.data_json,'$.claim_id')=claim.id)
-                       ORDER BY claim.id LIMIT 1""", (member["factory_id"], member["id"]),
+                       ORDER BY claim.id LIMIT 1""", {"factory": member["factory_id"], "lead": member["id"]},
                 ).fetchone()
                 if stalled:
                     return ("handoff", str(stalled["id"]),
                             f"Xpedtr event: missing assignment handoff. Task {stalled['task']}: {stalled['title']}. "
                             f"Owner {stalled['owner']} finished an assignment turn and is idle, but this card is "
-                            "still in progress without a task-linked message to you. Check current board evidence. "
+                            f"still at {stalled['stage']} without a task-linked handoff. If already assigned during ready "
+                            "or plan, finish coordination and advance authorized work so the owner can start. Check board evidence. "
                             "If the outcome is unclear, reach out to that owner with a task-linked message.send "
                             "for the artifact, checks or concrete blocker. Coordinate independent review if ready. "
                             "Do not repeat implementation or treat an idle turn as success.")
@@ -535,17 +555,22 @@ class Scheduler:
             ):
                 intake = connection.execute(
                     """SELECT MAX(e.id) FROM events e JOIN tasks t ON t.id = e.task_id
-                       WHERE e.factory_id = ? AND e.type = 'task.created'
+                       WHERE e.factory_id = ? AND (e.type IN ('task.created','task.unblocked') OR
+                           (e.type='task.transitioned' AND json_extract(e.data_json,'$.to')='new'))
                          AND t.stage = 'new' AND t.state IN ('new','in_progress') AND t.assignee_id IS NULL
                          AND e.id > COALESCE((SELECT MAX(json_extract(data_json,'$.through_event_id'))
                              FROM events WHERE factory_id = e.factory_id AND type = 'scheduler.intake_reviewed'), 0)""",
                     (member["factory_id"],),
                 ).fetchone()[0]
                 if intake:
+                    successor = connection.execute(
+                        "SELECT name FROM pipeline_stages WHERE factory_id=? AND position=1", (member["factory_id"],)
+                    ).fetchone()[0]
                     return ("intake", str(intake), "Triage the intake backlog using Xpedtr MCP. Review the unassigned "
                             "new-stage tasks, recorded decisions, dependencies and the user's scope. A backlog entry or "
                             "an answered question is not authorization. Move authorized work with clear acceptance criteria "
-                            "to ready using task.transition; the factory will dispatch a team lead. Keep deferred work "
+                            f"to the configured next stage ({successor}) using task.transition, unless it is done; "
+                            "do not close intake as completed. Keep deferred work "
                             "blocked with its actual reason. If nothing can start, report the concrete blocker to the user.")
             return None
 

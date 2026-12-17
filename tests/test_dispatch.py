@@ -192,3 +192,76 @@ def test_saved_lead_obeys_current_launch_policy_and_targeted_wakes(factory, chan
             assert not wakes and events(service, 'scheduler.dispatch_deferred')
         else:
             assert len(wakes) == 1 and wakes[0]['member_id'] != old
+
+
+def test_custom_gate_dispatch_and_return_to_intake(factory):
+    from xpedtr.scheduler import Scheduler
+
+    service, fid = factory
+    service.pipeline_set({'stages': ['new', 'ready', {'name': 'audit', 'gates': {'independent_member': True}},
+                                     'done']}, factory_id=fid)
+    task = ready(service, fid, 'Audit patch')
+    service.task_transition({'id': task, 'to': 'audit'}, factory_id=fid)
+    dispatch_ready(service)
+    lead = events(service, 'scheduler.ready_work')[0]['member_id']
+    reviewer = service.member_spawn({'role': 'reviewer'}, factory_id=fid)['id']
+    supervisor = service.member_spawn({'role': 'supervisor'}, factory_id=fid)['id']
+    scheduler = Scheduler(service.db, mcp_command='unused')
+    def member(mid, role):
+        return {'id': mid, 'role_name': role, 'factory_id': fid, 'repositories': [], 'harness_kind': 'acp',
+                'command': 'fixture', 'instructions': '', 'permissions_json': '["task.triage"]'}
+    coordinator = member(lead, 'team-lead')
+    intake = member(supervisor, 'supervisor')
+    for agent in (coordinator, intake):
+        kind, eid, _ = scheduler._next(agent)  # Consume initial role instructions.
+        scheduler._finish_item(agent, kind, eid)
+    _, _, prompt = scheduler._next(coordinator)
+    assert 'unowned audit stage' in prompt and 'independent_member' in prompt
+    with service.db.transaction() as con:
+        through = con.execute('SELECT MAX(id) FROM events').fetchone()[0]
+    scheduler._finish_item(intake, 'intake', str(through))
+    service.finding_add({'task_id': task, 'severity': 'major', 'body': 'Needs scope'}, factory_id=fid, member_id=reviewer)
+    service.task_transition({'id': task, 'to': 'new'}, factory_id=fid, member_id=reviewer)
+    assert scheduler._next(coordinator) is None  # The old gate wake is no longer actionable.
+    assert scheduler._next(intake)[0] == 'intake'
+
+
+@pytest.mark.parametrize('spawn_assigned', [True, False])
+def test_early_assignment_only_delivers_current_work_once(factory, spawn_assigned):
+    from xpedtr.scheduler import Scheduler
+
+    service, fid = factory
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    task = ready(service, fid, 'Early assignment')
+    if spawn_assigned:
+        worker = service.execute_member(lead['member_token'], 'member.spawn', {'role': 'implementer', 'task': task})
+    else:
+        worker = service.member_spawn({'role': 'implementer'}, factory_id=fid)
+        service.execute_member(lead['member_token'], 'task.claim', {'id': task, 'assignee': worker['id']})
+    for stage in ('plan', 'implement'):
+        service.task_transition({'id': task, 'to': stage}, factory_id=fid)
+    scheduler = Scheduler(service.db, mcp_command='unused')
+    member = {**worker, 'repositories': [], 'harness_kind': 'acp', 'command': 'fixture', 'instructions': 'role'}
+    kind, eid, prompt = scheduler._next(member)
+    assert 'Role: implementer' in prompt and task not in prompt
+    scheduler._finish_item(member, kind, eid)
+    kind, eid, prompt = scheduler._next(member)
+    assert f'Task {task} (implement)' in prompt
+    scheduler._finish_item(member, kind, eid)
+    assert scheduler._next(member) is None
+
+
+def test_delayed_spawn_after_stage_releases_assignee_only_gets_role(factory):
+    from xpedtr.scheduler import Scheduler
+
+    service, fid = factory
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    task = ready(service, fid, 'Early reviewer')
+    worker = service.execute_member(lead['member_token'], 'member.spawn', {'role': 'reviewer', 'task': task})
+    service.task_transition({'id': task, 'to': 'plan'}, factory_id=fid)
+    member = {**worker, 'repositories': [], 'harness_kind': 'acp', 'command': 'fixture', 'instructions': 'role'}
+    scheduler = Scheduler(service.db, mcp_command='unused')
+    kind, eid, prompt = scheduler._next(member)
+    assert 'Role: reviewer' in prompt and task not in prompt
+    scheduler._finish_item(member, kind, eid)
+    assert scheduler._next(member) is None

@@ -60,7 +60,7 @@ def test_cli_lifecycle_with_mock_acp(tmp_path: Path) -> None:
         run("role", "create", "analyst", "--instructions", "Analyze")
         task = run("task", "create", "--title", "Acceptance", "--acceptance", "Observed")
         assert run("task", "block", task["id"], "--on", "external", "--reason", "Waiting")["state"] == "blocked"
-        assert run("task", "unblock", task["id"])["state"] == "in_progress"
+        assert run("task", "unblock", task["id"])["state"] == "new"
         decision = run("decision", "record", "--question", "Which approach?", "--answer", "Smallest")
         run("harness", "detect")
         assert isinstance(run("harness", "list"), list)
@@ -102,7 +102,7 @@ def test_cli_lifecycle_with_mock_acp(tmp_path: Path) -> None:
         daemon.communicate(timeout=10)
         start()
         assert {repo["id"] for repo in run("repo", "list")} == set(repos)
-        assert run("task", "show", task["id"])["state"] == "in_progress"
+        assert run("task", "show", task["id"])["state"] == "new"
         assert run("decision", "show", decision["id"])["answer"] == "Smallest"
         assert run("member", "show", member["id"])["status"] == "stopped"
     finally:

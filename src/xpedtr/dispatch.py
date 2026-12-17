@@ -6,7 +6,8 @@ from collections.abc import Collection
 from .service import Service, ServiceError
 
 
-READY_WORK = """t.state = 'ready' AND t.assignee_id IS NULL AND t.blocked_on IS NULL
+UNOWNED_WORK = """t.state IN ('ready','in_progress') AND t.stage NOT IN ('new','done')
+    AND t.assignee_id IS NULL AND t.blocked_on IS NULL
     AND NOT EXISTS (
         SELECT 1 FROM inbox_items item WHERE item.factory_id=t.factory_id AND item.status='open'
           AND json_extract(item.details_json,'$.task_id')=t.id
@@ -26,8 +27,8 @@ def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | Non
     lead_id = lead['id'] if lead else None
     tasks = connection.execute(
         f"""WITH runnable AS ({runnable})
-            SELECT t.id FROM tasks t JOIN factories f ON t.factory_id=f.id
-            WHERE f.id=? AND f.status='active' AND {READY_WORK}
+            SELECT t.id, t.stage FROM tasks t JOIN factories f ON t.factory_id=f.id
+            WHERE f.id=? AND f.status='active' AND {UNOWNED_WORK}
               AND NOT EXISTS (
                   SELECT 1 FROM events wake JOIN members recipient ON recipient.id=wake.member_id
                   WHERE wake.factory_id=f.id AND wake.task_id=t.id AND wake.type='scheduler.ready_work'
@@ -64,7 +65,7 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
     with service.db.connect() as connection:
         factories = connection.execute(
             f"""SELECT DISTINCT f.id FROM factories f JOIN tasks t ON t.factory_id=f.id
-                WHERE f.status='active' AND {READY_WORK}"""
+                WHERE f.status='active' AND {UNOWNED_WORK}"""
         ).fetchall()
     for factory in factories:
         factory_id = factory['id']
@@ -100,4 +101,4 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
                     continue
             for task in tasks:
                 service._event(connection, factory_id, 'scheduler', 'scheduler.ready_work',
-                               member_id=lead, task_id=task['id'], data={'resume': True} if resuming else None)
+                               member_id=lead, task_id=task['id'], data={'stage': task['stage'], **({'resume': True} if resuming else {})})

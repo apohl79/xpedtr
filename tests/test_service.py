@@ -163,13 +163,14 @@ def test_factory_pipeline_requires_independent_review_and_verify(service: Servic
     with service.db.transaction() as connection:
         connection.executemany(
             """
-            INSERT INTO members(id, factory_id, handle, status, created_at, updated_at)
-            VALUES (?, ?, ?, 'idle', 'now', 'now')
+            INSERT INTO members(id, factory_id, handle, role_id, status, created_at, updated_at)
+            SELECT name, factory_id, name, id, 'idle', 'now', 'now' FROM roles
+            WHERE name=? AND factory_id=? AND active=1
             """,
             [
-                ("implementer", factory["id"], "implementer"),
-                ("reviewer", factory["id"], "reviewer"),
-                ("verifier", factory["id"], "verifier"),
+                ("implementer", factory["id"]),
+                ("reviewer", factory["id"]),
+                ("verifier", factory["id"]),
             ],
         )
 

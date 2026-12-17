@@ -82,8 +82,10 @@ def test_intake_to_worker_through_member_mcp(dispatch, tmp_path):
     assert cli('task', 'show', tid)['assignee_id'] == worker['id']
     assert [m['id'] for m in cli('member', 'list') if m['role_name'] == 'team-lead'] == [lead['id']]
     wakes = [e for e in cli('events') if e['type'] == 'scheduler.ready_work']
-    assert [(e['task_id'], e['member_id']) for e in wakes] == [(tid, lead['id'])]
-    assert sum('scheduler.ready_work' in p and tid in p for p in prompts()) == 1
+    assert all((e['task_id'], e['member_id']) == (tid, lead['id']) for e in wakes)
+    stages = [e['data']['stage'] for e in wakes]
+    assert stages.count('ready') == 1 and len(stages) == len(set(stages))
+    assert sum('unowned ready stage' in p and tid in p for p in prompts()) == 1
     wait(lambda: any('missing assignment handoff' in p and tid in p and worker['id'] in p for p in prompts()), timeout=45)
     wait(lambda: any(e['type'] == 'scheduler.handoff_checked' for e in cli('events')))
     process.terminate()
@@ -93,6 +95,68 @@ def test_intake_to_worker_through_member_mcp(dispatch, tmp_path):
     assert sum('missing assignment handoff' in p for p in prompts()) == 1
     assert cli('task', 'show', tid)['stage'] == 'implement'
 
+
+def test_unowned_stage_handoffs_through_member_mcp(dispatch, tmp_path):
+    cli, member_call, prompts, wait, _, process, start = dispatch
+    source = make_repository(tmp_path / 'source')
+    cli('factory', 'create', 'stage-handoffs', '--no-supervisor', '--repo', str(source),
+        '--worktree-root', str(tmp_path / 'trees'), '--concurrency-cap', '5')
+    task = cli('task', 'create', '--title', 'Review the fixture patch', '--acceptance', 'The fixture passes')['id']
+    cli('task', 'transition', task, '--to', 'ready')
+    lead = wait(lambda: next((m['id'] for m in cli('member', 'list') if m['role_name'] == 'team-lead'
+                              and m['status'] == 'idle'), None))
+
+    def transition(member, stage):
+        return member_call(member, 'task.transition', id=task, to=stage)
+
+    def spawn(role):
+        worker = member_call(lead, 'member.spawn', role=role, task=task)['id']
+        wait(lambda: any(f'Role: {role}\n' in p and task in p and 'task.get' in p for p in prompts()))
+        assert cli('task', 'show', task)['assignee_id'] == worker
+        return worker
+
+    def wakes(stage):
+        return [p for p in prompts() if p.startswith('Xpedtr event: scheduler.ready_work.')
+                and f'unowned {stage} stage' in p and task in p]
+
+    for stage in ('plan', 'implement'):
+        transition(lead, stage)
+    implementer = spawn('implementer')
+    evidence = member_call(implementer, 'evidence.add', task=task, kind='patch', ref='fixture.patch',
+                           summary='Patched fixture and ran the check')
+    cli('factory', 'pause')
+    assert transition(implementer, 'review')['assignee_id'] is None
+    blocked = cli('task', 'create', '--title', 'Waiting patch', '--acceptance', 'Reviewed')['id']
+    for stage in ('ready', 'plan'):
+        cli('task', 'transition', blocked, '--to', stage)
+    cli('task', 'block', blocked, '--on', 'external', '--reason', 'Waiting for hardware')
+    process.terminate()
+    process.communicate(timeout=10)
+    start()
+    assert not wakes('review')
+    cli('factory', 'resume')
+    wait(lambda: wakes('review'))
+    reviewer = spawn('reviewer')
+    assert member_call(reviewer, 'task.get', id=task)['evidence'] == [evidence]
+    finding = member_call(reviewer, 'finding.add', task=task, severity='major', body='Correct the fixture patch')
+    assert transition(reviewer, 'implement')['assignee_id'] == implementer
+    wait(lambda: any(p.startswith('Xpedtr event: task.claimed.') and task in p for p in prompts()))
+    assert member_call(implementer, 'task.get', id=task)['findings'] == [finding]
+    transition(implementer, 'review')
+    wait(lambda: len(wakes('review')) == 2)
+    member_call(lead, 'task.claim', id=task, assignee=reviewer)
+    assert transition(reviewer, 'verify')['assignee_id'] is None
+    wait(lambda: wakes('verify'))
+    verifier = spawn('verifier')
+    assert transition(verifier, 'integrate')['assignee_id'] is None
+    wait(lambda: wakes('integrate'))
+    integrator = spawn('integrator')
+    completed = transition(integrator, 'done')
+    assert completed['state'] == 'done'
+    assert (completed['reviewer_id'], completed['verifier_id']) == (reviewer, verifier)
+    assert len({implementer, reviewer, verifier, integrator}) == 4
+    assert [len(wakes(stage)) for stage in ('review', 'verify', 'integrate', 'done')] == [2, 1, 1, 0]
+    assert not any(e['task_id'] == blocked for e in cli('events', '--type', 'scheduler.ready_work'))
 
 
 def test_stale_assignment_notifies_lead_once_per_condition(dispatch, tmp_path):
