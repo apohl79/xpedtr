@@ -1,11 +1,11 @@
 /* Status colours are paired with labels. */
 :root {
   color-scheme:light dark;
-  --bg:light-dark(#fafbf8,#171c1a); --surface:light-dark(#fff,#252c28); --raised:light-dark(#edf1ec,#303933);
-  --text:light-dark(#202c26,#edf3ed); --muted:light-dark(#55645c,#bac7bf); --line:light-dark(#d5ded6,#414d45); --control:light-dark(#7d9183,#879b8c);
-  --accent:light-dark(#17654d,#96ddba); --accent-2:var(--accent); --accent-ink:light-dark(#fff,#103725); --brand:#19684e;
-  --new:light-dark(#526e94,#9dbbe1); --ready:var(--accent); --wip:light-dark(#825516,#efc782); --blocked:light-dark(#a33e49,#f9a6ad); --done:light-dark(#486835,#aecf98);
-  --shadow:0 1px 2px #10281a0d; --radius:8px;
+  --bg:light-dark(#fafbfc,#17191e); --surface:light-dark(#fff,#33373e); --raised:light-dark(#eef0f4,#282b31);
+  --text:light-dark(#20232b,#edeff4); --muted:light-dark(#525b69,#bcc1cc); --line:light-dark(#d6dae2,#464c56); --control:light-dark(#77808d,#959eae);
+  --accent:light-dark(#2658cb,#91b3ff); --accent-2:var(--accent); --accent-ink:light-dark(#fff,#131b2f); --brand:#2658cb;
+  --new:light-dark(#525b69,#c1c7d2); --ready:var(--accent); --wip:light-dark(#825516,#efc782); --blocked:light-dark(#a33e49,#f9a6ad); --done:light-dark(#34673e,#a1d6ac);
+  --shadow:0 1px 2px #1518200d; --radius:8px;
 }
 :root[data-theme="light"] { color-scheme:light; }
 :root[data-theme="dark"] { color-scheme:dark; }
@@ -31,7 +31,7 @@ button.danger { background:transparent; color:var(--blocked); border-color:color
 button.primary { background:var(--brand); color:#fff; }
 .icon { padding:4px 10px; font-size:17px; line-height:1.4; }
 .shell { min-height:100vh; display:grid; grid-template-columns:214px minmax(0,1fr); }
-.sidebar { color:var(--text); color-scheme:dark; background:#18382f; --text:#f4faf5; --muted:#c0d2c7; --raised:#2b4d40; --accent:#a7e9c4; --line:#436455; overflow-y:auto; border-right:1px solid var(--line); padding:22px 14px; display:flex; flex-direction:column; gap:18px; position:sticky; top:0; height:100vh; }
+.sidebar { color:var(--text); background:light-dark(#23262c,#101115); --text:#f3f5fa; --muted:#c0c6d1; --raised:#333944; --accent:#91b3ff; --accent-2:var(--accent); --line:#454b56; overflow-y:auto; border-right:1px solid var(--line); padding:22px 14px; display:flex; flex-direction:column; gap:18px; position:sticky; top:0; height:100vh; }
 .brand { display:flex; align-items:center; gap:10px; font-size:19px; letter-spacing:-.02em; padding:0 6px 10px; }
 .brand .icon { margin-left:auto; }
 .brand-mark { width:34px; height:34px; border-radius:6px;  }
@@ -71,7 +71,7 @@ textarea { resize:vertical; min-height:110px; }
 .column[data-col="Blocked / waiting"] { --col:var(--blocked); } .column[data-col="Done"] { --col:var(--done); }
 .column-head { display:flex; justify-content:flex-start; align-items:center; padding:4px 4px 10px; font-weight:750; }
 .column-head::before { content:attr(data-icon); margin-right:7px; color:var(--col); }
-.column-head span { margin-left:auto; color:var(--col); background:color-mix(in srgb,var(--col) 16%,transparent); border-radius:99px; min-width:24px; text-align:center; padding:0 8px; font-weight:800; }
+.column-head span { margin-left:auto; color:var(--col); background:color-mix(in srgb,var(--col) 12%,transparent); border-radius:99px; min-width:24px; text-align:center; padding:0 8px; font-weight:800; }
 .card { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:14px; margin-bottom:10px; overflow-wrap:anywhere; box-shadow:var(--shadow); }
 .board .card { border-left:3px solid var(--col,var(--line)); }
 .column .card { border-left-color:var(--col); }
