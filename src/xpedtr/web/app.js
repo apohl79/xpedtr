@@ -351,11 +351,17 @@ async function action(name, element) {
     const item = state.inbox.find(item => item.id === id);
     const decision = item.kind === "approval" || (item.kind === "permission" && !list(item.options).length);
     const options = decision ? ["Approve", "Reject"] : list(item.options);
-    const fields = options.length ? `<fieldset class="checks reply-choices"><legend>Choose one</legend>${options.map(option => `<label class="check"><input type="radio" name="choice" value="${esc(option)}" required>${esc(option)}</label>`).join("")}</fieldset>` : `<label>Answer<textarea name="answer" required></textarea></label>`;
+    const none = "None of those";
+    const choices = options.length ? [...options.filter(option => option !== none), none] : [];
+    const fields = choices.length ? `<fieldset class="checks reply-choices"><legend>Choose one</legend>${choices.map(option => `<label class="check"><input type="radio" name="choice" value="${esc(option)}" required>${esc(option)}</label>`).join("")}</fieldset>${textField("Notes (optional)", "notes")}` : `<label>Answer<textarea name="answer" required></textarea></label>`;
     openDialog("Reply", `<p><strong>${esc(item.summary)}</strong></p>${item.why && item.why !== item.summary ? `<p>${esc(item.why)}</p>` : ""}${fields}`, form => {
+      if (!choices.length) return api("inbox.answer", { id, answer: form.get("answer") });
       const choice = form.get("choice");
-      if (decision) return api(choice === "Approve" ? "inbox.approve" : "inbox.reject", { id });
-      return api("inbox.answer", options.length ? { id, choice } : { id, answer: form.get("answer") });
+      const notes = form.get("notes").trim();
+      const answer = notes ? `${choice}\n\nNotes: ${notes}` : choice;
+      if (decision) return api(choice === "Approve" ? "inbox.approve" : "inbox.reject", { id, answer });
+      if (item.kind === "permission" && choice === "Allow once" && notes) return api("inbox.approve", { id, answer });
+      return api("inbox.answer", notes ? { id, answer } : { id, choice });
     }, "Send reply");
   } else if (name === "stop-member") {
     if (confirm("Stop this member?")) { await api("member.stop", { id }); await refresh(); }
