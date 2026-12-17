@@ -274,7 +274,7 @@ dialog { border-radius:8px; padding:0; }
 
 .board .task-tile { position:relative; max-height:15rem; overflow:hidden; cursor:pointer; }
 @media (prefers-reduced-motion: no-preference) {
-  .column[data-col="WIP"] .task-tile { animation:wip-pulse 4s ease-in-out infinite; }
+  .task-tile[data-state="in_progress"] { animation:wip-pulse 4s ease-in-out infinite; }
   @keyframes wip-pulse {
     0%,100% { box-shadow:var(--shadow),0 0 0 0 transparent; }
     50% { box-shadow:var(--shadow),0 0 4px 2px color-mix(in srgb,var(--wip) 28%,transparent); }
