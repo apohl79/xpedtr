@@ -1,0 +1,655 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import secrets
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from math import isfinite
+from typing import Any
+
+from .acp import ACPClient, ACPError
+from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
+from .db import Database, utc_now
+from .policy import evaluate_model
+from .worktrees import Workspace, WorktreeError, provision_worktrees
+
+
+PermissionHandler = Callable[[str, dict[str, Any]], Awaitable[str | None]]
+
+
+def _native_instructions(member: dict[str, Any]) -> bool:
+    """Whether the harness takes the role instructions as developer/system instructions instead of a prompt."""
+    return member["harness_kind"] in CLI_KINDS or Path(member["command"]).name == "xkodr-acp"
+
+
+class ModelPolicyError(RuntimeError):
+    pass
+
+
+async def _deny_permission(member_id: str, request: dict[str, Any]) -> None:
+    return None
+
+
+def _usage_snapshot(params: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(params, dict):
+        return None
+    session = params.get("sessionId")
+    update = params.get("update")
+    if (not isinstance(session, str) or not session or not isinstance(update, dict)
+            or update.get("sessionUpdate") != "usage_update"):
+        return None
+    used, size = update.get("used"), update.get("size")
+    if any(isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**64
+           for value in (used, size)):
+        return None
+    snapshot: dict[str, Any] = {
+        "scope": "session", "source": "acp.usage_update", "session_id": session,
+        "used": used, "size": size, "observed_at": utc_now(), "cost_status": "not_reported",
+    }
+    cost = update.get("cost")
+    if cost is not None:
+        snapshot["cost_status"] = "invalid"
+    if isinstance(cost, dict):
+        amount, currency = cost.get("amount"), cost.get("currency")
+        if (not isinstance(amount, bool) and isinstance(amount, (int, float))
+                and 0 <= amount <= 1e100 and isfinite(amount) and isinstance(currency, str) and currency):
+            snapshot["cost"] = {"amount": amount, "currency": currency}
+            snapshot["cost_status"] = "reported"
+    meta = update.get("_meta")
+    token_usage = meta.get("xkodr/tokenUsage") if isinstance(meta, dict) else None
+    if isinstance(token_usage, dict):
+        fields = ("totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens",
+                  "outputTokens", "reasoningOutputTokens")
+        selected = {}
+        for kind in ("total", "last"):
+            part = token_usage.get(kind)
+            if isinstance(part, dict):
+                counters = {
+                    key: part[key] for key in fields
+                    if key in part and isinstance(part[key], int)
+                    and not isinstance(part[key], bool) and 0 <= part[key] < 2**64
+                }
+                if counters:
+                    selected[kind] = counters
+        if selected:
+            snapshot["xkodr_token_usage"] = selected
+    return session, snapshot
+
+
+def _merge_usage(snapshot: dict[str, Any], previous: dict[str, Any] | None, run_id: str) -> dict[str, Any]:
+    merged = dict(snapshot)
+    if "cost" in snapshot:
+        merged["last_reported_cost"] = {
+            **snapshot["cost"], "observed_at": snapshot["observed_at"], "run_id": run_id,
+        }
+    elif previous and "last_reported_cost" in previous:
+        merged["last_reported_cost"] = previous["last_reported_cost"]
+    return merged
+
+
+class Scheduler:
+    """Run one ACP process per member and consume persisted wake-up records."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        mcp_command: str,
+        mcp_args: Sequence[str] = ("mcp-stdio",),
+        permission: PermissionHandler = _deny_permission,
+        mcp_http_url: str | None = None,
+        mcp_env: dict[str, str] | None = None,
+        poll_interval: float = 0.2,
+        startup_timeout: float = 30,
+    ) -> None:
+        self.db = db
+        self.mcp_command = mcp_command
+        self.mcp_args = list(mcp_args)
+        self.permission = permission
+        self.mcp_http_url = mcp_http_url
+        self.mcp_env = dict(mcp_env or {})
+        self.poll_interval = poll_interval
+        self.startup_timeout = startup_timeout
+        self.loop_task: asyncio.Task[None] | None = None
+        self.workers: dict[str, asyncio.Task[None]] = {}
+        self.clients: dict[str, ACPClient | CLIHarness] = {}
+
+    async def start(self) -> None:
+        if self.loop_task is not None:
+            raise RuntimeError("scheduler already started")
+        self.loop_task = asyncio.create_task(self._loop())
+
+    async def close(self) -> None:
+        if self.loop_task is None:
+            return
+        self.loop_task.cancel()
+        await asyncio.gather(self.loop_task, return_exceptions=True)
+        self.loop_task = None
+        workers = tuple(self.workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        self.workers.clear()
+
+    async def _loop(self) -> None:
+        while True:
+            for member_id, worker in tuple(self.workers.items()):
+                if worker.done():
+                    self.workers.pop(member_id)
+                    await asyncio.gather(worker, return_exceptions=True)
+            with self.db.connect() as connection:
+                members = connection.execute(
+                    """
+                    SELECT m.id FROM members m JOIN factories f ON f.id = m.factory_id
+                    WHERE f.status = 'active' AND m.status IN ('starting', 'idle', 'busy', 'blocked')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached'
+                      )
+                    """
+                ).fetchall()
+                stopped = connection.execute(
+                    """
+                    SELECT m.id FROM members m JOIN factories f ON f.id = m.factory_id
+                    WHERE f.status = 'active' AND m.status = 'stopped'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached'
+                      )
+                    """
+                ).fetchall()
+            for row in stopped:
+                if row["id"] not in self.workers:
+                    self._wake_stopped(row["id"])
+            for row in members:
+                member_id = row["id"]
+                if member_id not in self.workers:
+                    self.workers[member_id] = asyncio.create_task(self._member(member_id))
+            await asyncio.sleep(self.poll_interval)
+
+    def _wake_stopped(self, member_id: str) -> None:
+        with self.db.transaction() as connection:
+            member = connection.execute(
+                """
+                SELECT m.factory_id, f.concurrency_cap
+                FROM members m JOIN factories f ON f.id = m.factory_id
+                JOIN harnesses h ON h.id = m.harness_id
+                WHERE m.id = ? AND m.status = 'stopped' AND f.status = 'active'
+                  AND m.session_ref IS NOT NULL AND m.session_ref <> ''
+                  AND h.installed = 1 AND h.healthy = 1
+                  AND json_extract(h.supports_json, '$.native_resume_verified') = 1
+                """, (member_id,)
+            ).fetchone()
+            if member is None:
+                return
+            pending = connection.execute(
+                """
+                SELECT 1 FROM events e
+                WHERE e.factory_id = ? AND e.id > COALESCE((
+                    SELECT MAX(id) FROM events
+                    WHERE factory_id = e.factory_id AND member_id = ? AND type = 'member.stopped'
+                ), 0) AND (
+                    (e.type = 'message.sent' AND EXISTS (
+                        SELECT 1 FROM messages m
+                        WHERE m.factory_id = e.factory_id AND m.id = json_extract(e.data_json, '$.message_id')
+                          AND m.to_member_id = ? AND m.delivered_at IS NULL
+                    )) OR
+                    (e.type IN ('task.claimed', 'task.unblocked') AND e.member_id = ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM events done
+                         WHERE done.factory_id = e.factory_id AND done.member_id = ?
+                           AND done.type IN ('scheduler.prompt_completed', 'supervisor.prompt_completed')
+                           AND json_extract(done.data_json, '$.event_id') = e.id
+                     ))
+                ) LIMIT 1
+                """,
+                (member["factory_id"], member_id, member_id, member_id, member_id),
+            ).fetchone()
+            if pending is None:
+                return
+            statuses = "('starting', 'idle', 'busy', 'blocked')"
+            factory_count = connection.execute(
+                f"SELECT COUNT(*) FROM members WHERE factory_id = ? AND status IN {statuses}",
+                (member["factory_id"],),
+            ).fetchone()[0]
+            host_count = connection.execute(
+                f"SELECT COUNT(*) FROM members WHERE status IN {statuses}"
+            ).fetchone()[0]
+            setting = connection.execute(
+                "SELECT value_json FROM installation_settings WHERE key = 'host_concurrency_cap'"
+            ).fetchone()
+            host_cap = json.loads(setting["value_json"]) if setting else 8
+            if factory_count >= member["concurrency_cap"] or host_count >= host_cap:
+                return
+            connection.execute(
+                "UPDATE members SET status = 'starting', updated_at = ? WHERE id = ? AND status = 'stopped'",
+                (utc_now(), member_id),
+            )
+
+    def _workspace_config(self, member_id: str) -> tuple[str, str, list[dict[str, str]]] | None:
+        with self.db.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT m.factory_id, m.session_ref, f.worktree_root, h.supports_json, h.installed, h.healthy FROM members m
+                JOIN factories f ON f.id = m.factory_id JOIN harnesses h ON h.id = m.harness_id
+                WHERE m.id = ? AND m.status IN ('starting', 'idle', 'busy', 'blocked')
+                  AND f.status = 'active'
+                """, (member_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if not row["session_ref"] and connection.execute(
+                "SELECT 1 FROM events WHERE member_id = ? AND type = 'member.launch_attempted' LIMIT 1",
+                (member_id,),
+            ).fetchone():
+                raise WorktreeError("member launch outcome is ambiguous; session reference was not persisted")
+            if not row["installed"] or not row["healthy"]:
+                raise RuntimeError("harness is not installed and healthy")
+            if not json.loads(row["supports_json"]).get("native_resume_verified"):
+                raise RuntimeError("harness native continuation has not been verified")
+            repos = [
+                dict(repo) for repo in connection.execute(
+                    "SELECT id, path, default_branch FROM factory_repos WHERE factory_id = ? ORDER BY id",
+                    (row["factory_id"],),
+                )
+            ]
+            return row["factory_id"], row["worktree_root"], repos
+
+    def _begin(
+        self, member_id: str, config: tuple[str, str, list[dict[str, str]]], workspace: Workspace
+    ) -> tuple[dict[str, Any], str] | None:
+        token = secrets.token_urlsafe(32)
+        now = utc_now()
+        with self.db.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT m.*, f.status AS factory_status, f.worktree_root, f.policy_json,
+                       h.kind AS harness_kind, h.native_resume_template, h.command, h.args_json, h.env_allowlist_json, h.supports_json, h.installed, h.healthy,
+                       r.permission_mode AS role_mode, r.name AS role_name, r.version AS role_version, r.instructions,
+                       model.cost_class, model.provider_model, model.provider, model.harness_id AS model_harness_id,
+                       (SELECT e.effort FROM factory_role_effort e WHERE e.factory_id = m.factory_id AND e.role_name = r.name) AS effort
+                FROM members m JOIN factories f ON f.id = m.factory_id
+                JOIN harnesses h ON h.id = m.harness_id
+                JOIN roles r ON r.id = m.role_id
+                LEFT JOIN models model ON model.id = m.model_id
+                WHERE m.id = ?
+                """,
+                (member_id,),
+            ).fetchone()
+            if row is None or row["factory_status"] != "active" or row["status"] not in {"starting", "idle", "busy", "blocked"}:
+                return None
+            member = dict(row)
+            current_repos = [
+                dict(repo) for repo in connection.execute(
+                    "SELECT id, path, default_branch FROM factory_repos WHERE factory_id = ? ORDER BY id",
+                    (member["factory_id"],),
+                )
+            ]
+            if (member["factory_id"], member["worktree_root"], current_repos) != config:
+                raise WorktreeError("factory worktree configuration changed during provisioning")
+            supports = json.loads(member["supports_json"])
+            if not member["installed"] or not member["healthy"]:
+                raise RuntimeError("harness is not installed and healthy")
+            if not supports.get("native_resume_verified"):
+                raise RuntimeError("harness native continuation has not been verified")
+            if member["model_id"]:
+                if not member["provider_model"] or member["model_harness_id"] != member["harness_id"]:
+                    raise ModelPolicyError("the selected model does not belong to this harness")
+                policy = json.loads(member["policy_json"])
+                decision = evaluate_model(policy, member["model_id"], member["cost_class"])
+                if decision.outcome != "allow":
+                    raise ModelPolicyError(decision.reason)
+            member["cwd"] = str(workspace.cwd)
+            member["repositories"] = {key: str(path) for key, path in workspace.repositories.items()}
+            open_run = connection.execute(
+                "SELECT id FROM runs WHERE member_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
+                (member_id,),
+            ).fetchone()
+            if member["status"] != "starting" or open_run is None:
+                run_id = f"run_{uuid.uuid4().hex[:12]}"
+                connection.execute(
+                    "UPDATE runs SET ended_at = ?, exit_reason = 'daemon_restart' WHERE member_id = ? AND ended_at IS NULL",
+                    (now, member_id),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runs(id, factory_id, member_id, harness_id, model_id, role_version, task_id, started_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (run_id, member["factory_id"], member_id,
+                     member["harness_id"], member["model_id"], f"{member['role_name']}@{member['role_version']}",
+                     member["current_task_id"], now),
+                )
+            else:
+                run_id = open_run["id"]
+            member["run_id"] = run_id
+            connection.execute(
+                "UPDATE members SET status = 'starting', token_hash = ?, updated_at = ? WHERE id = ?",
+                (hashlib.sha256(token.encode()).hexdigest(), now, member_id),
+            )
+            return member, token
+
+    def _token_file(self, member: dict[str, Any], token: str) -> str:
+        # The harness stores the MCP server definition in the session, so it must stay identical across restarts; only the file content changes.
+        from .daemon import home_path
+        directory = home_path() / "mcp-tokens"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{member['factory_id']}-{member['role_name']}")
+        path = directory / name
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(token)
+        return str(path)
+
+    def _event(self, connection: Any, member: dict[str, Any], event_type: str, data: dict[str, Any]) -> None:
+        connection.execute(
+            """
+            INSERT INTO events(factory_id, ts, actor, type, member_id, data_json)
+            VALUES (?, ?, 'scheduler', ?, ?, ?)
+            """,
+            (member["factory_id"], utc_now(), event_type, member["id"], json.dumps(data)),
+        )
+
+    def _next(self, member: dict[str, Any]) -> tuple[str, str, str] | None:
+        with self.db.connect() as connection:
+            message = connection.execute(
+                """
+                SELECT id, body, task_id, created_at FROM messages
+                WHERE factory_id = ? AND to_member_id = ? AND delivered_at IS NULL
+                ORDER BY created_at, rowid LIMIT 1
+                """,
+                (member["factory_id"], member["id"]),
+            ).fetchone()
+            event = connection.execute(
+                """
+                SELECT e.id, e.type, e.task_id, e.ts, e.data_json FROM events e
+                LEFT JOIN tasks t ON t.id = e.task_id AND t.factory_id = e.factory_id
+                WHERE e.factory_id = ?
+                  AND ((e.type IN ('member.spawn_requested', 'task.claimed') AND e.member_id = ?)
+                    OR (e.type = 'task.unblocked' AND
+                        (e.member_id = ? OR (e.member_id IS NULL
+                         AND json_extract(e.data_json, '$.inbox_id') IS NULL AND t.assignee_id = ?))))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM events done
+                      WHERE done.factory_id = e.factory_id AND done.member_id = ?
+                        AND done.type IN ('scheduler.prompt_completed', 'supervisor.prompt_completed')
+                        AND json_extract(done.data_json, '$.event_id') = e.id
+                  )
+                ORDER BY e.id LIMIT 1
+                """,
+                (member["factory_id"], member["id"], member["id"], member["id"], member["id"]),
+            ).fetchone()
+            if message and (event is None or message["created_at"] < event["ts"]):
+                prompt = f"Message {message['id']}:\n"
+                if message["task_id"]:
+                    prompt += f"Task: {message['task_id']}\n"
+                prompt += f"{message['body']}\nAcknowledge this message with message.ack."
+                return ("message", message["id"], prompt)
+            if event:
+                task = None
+                if event["task_id"]:
+                    task = connection.execute(
+                        "SELECT title, body, acceptance_json FROM tasks WHERE id = ? AND factory_id = ?",
+                        (event["task_id"], member["factory_id"]),
+                    ).fetchone()
+                prompt = f"Xpedtr event: {event['type']}."
+                if event["type"] == "member.spawn_requested":
+                    prompt += f"\nRole: {member['role_name']}"
+                    if not _native_instructions(member):
+                        prompt += f"\n{member['instructions']}"
+                if len(member["repositories"]) > 1:
+                    prompt += "\nRepository worktrees (repository id to path): " + json.dumps(member["repositories"])
+                if task:
+                    prompt += f"\nTask {event['task_id']}: {task['title']}\n{task['body']}\nAcceptance: {task['acceptance_json']}"
+                data = json.loads(event["data_json"])
+                if event["type"] == "task.unblocked" and "answer" in data:
+                    prompt += "\nUser answer: " + json.dumps(data["answer"], ensure_ascii=False)
+                return ("event", str(event["id"]), prompt)
+            return None
+
+    def _set_status(self, member_id: str, status: str, allowed: tuple[str, ...]) -> bool:
+        with self.db.transaction() as connection:
+            result = connection.execute(
+                f"""
+                UPDATE members SET status = ?, updated_at = ?
+                WHERE id = ? AND status IN ({','.join('?' for _ in allowed)})
+                AND (? <> 'busy' OR EXISTS (
+                    SELECT 1 FROM factories f WHERE f.id = members.factory_id AND f.status = 'active'
+                ))
+                """,
+                (status, utc_now(), member_id, *allowed, status),
+            )
+            return result.rowcount == 1
+
+    async def _watch_stop(self, member_id: str) -> None:
+        while True:
+            with self.db.connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT m.status, f.status AS factory_status FROM members m
+                    JOIN factories f ON f.id = m.factory_id WHERE m.id = ?
+                    """, (member_id,)
+                ).fetchone()
+            if row is None or row["status"] in {"stopped", "failed"} or row["factory_status"] == "archived":
+                return
+            await asyncio.sleep(self.poll_interval)
+
+    async def _prompt(self, client: ACPClient | CLIHarness, member_id: str, text: str) -> bool:
+        turn = asyncio.create_task(client.prompt(text))
+        stop = asyncio.create_task(self._watch_stop(member_id))
+        try:
+            done, _ = await asyncio.wait((turn, stop), return_when=asyncio.FIRST_COMPLETED)
+            if stop in done:
+                turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)
+                return False
+            await turn
+            return True
+        finally:
+            stop.cancel()
+            if not turn.done():
+                turn.cancel()
+            await asyncio.gather(turn, stop, return_exceptions=True)
+
+    def _finish_item(self, member: dict[str, Any], kind: str, item_id: str) -> None:
+        with self.db.transaction() as connection:
+            if kind == "message":
+                result = connection.execute(
+                    "UPDATE messages SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND factory_id = ? AND to_member_id = ?",
+                    (utc_now(), item_id, member["factory_id"], member["id"]),
+                )
+                if result.rowcount:
+                    self._event(connection, member, "message.delivered", {"message_id": item_id})
+            else:
+                self._event(connection, member, "scheduler.prompt_completed", {"event_id": int(item_id)})
+
+    async def _member(self, member_id: str) -> None:
+        member: dict[str, Any] | None = None
+        client: ACPClient | CLIHarness | None = None
+        failure: str | None = None
+        try:
+            config = self._workspace_config(member_id)
+            if config is None:
+                return
+            provisioning = asyncio.create_task(
+                asyncio.to_thread(provision_worktrees, config[1], member_id, config[2])
+            )
+            try:
+                workspace = await asyncio.shield(provisioning)
+            except asyncio.CancelledError:
+                await asyncio.gather(provisioning, return_exceptions=True)
+                raise
+            started = self._begin(member_id, config, workspace)
+            if started is None:
+                return
+            member, token = started
+            active_session: str | None = None
+            pending_usage: dict[str, dict[str, Any]] = {}
+
+            def save_usage(session_id: str, snapshot: dict[str, Any]) -> None:
+                with self.db.transaction() as connection:
+                    row = connection.execute(
+                        """SELECT usage_json FROM runs
+                           WHERE id = ? AND member_id = ? AND factory_id = ?
+                             AND transcript_ref = ? AND ended_at IS NULL
+                             AND EXISTS (SELECT 1 FROM members
+                                         WHERE id = ? AND token_hash = ?)""",
+                        (member["run_id"], member_id, member["factory_id"], session_id,
+                         member_id, hashlib.sha256(token.encode()).hexdigest()),
+                    ).fetchone()
+                    if row is None:
+                        return
+                    previous = json.loads(row["usage_json"]) if row["usage_json"] else None
+                    merged = _merge_usage(snapshot, previous, member["run_id"])
+                    connection.execute(
+                        """UPDATE runs SET usage_json = ?
+                           WHERE id = ? AND member_id = ? AND factory_id = ?
+                             AND transcript_ref = ? AND ended_at IS NULL
+                             AND EXISTS (SELECT 1 FROM members
+                                         WHERE id = ? AND token_hash = ?)""",
+                        (json.dumps(merged), member["run_id"], member_id, member["factory_id"],
+                         session_id, member_id, hashlib.sha256(token.encode()).hexdigest()),
+                    )
+
+            async def permission(params: dict[str, Any]) -> str | None:
+                return await self.permission(member_id, params)
+
+            async def update(params: dict[str, Any]) -> None:
+                observation = _usage_snapshot(params)
+                if observation is None:
+                    return
+                session_id, snapshot = observation
+                if active_session is None:
+                    if session_id in pending_usage or len(pending_usage) < 32:
+                        pending_usage[session_id] = _merge_usage(snapshot, pending_usage.get(session_id), member["run_id"])
+                elif session_id == active_session:
+                    save_usage(session_id, snapshot)
+
+            if member["harness_kind"] in CLI_KINDS:
+                mode = member["role_mode"] or json.loads(member["policy_json"]).get("permission_mode", "ask")
+                client = CLIHarness(
+                    member["harness_kind"], member["command"], json.loads(member["args_json"]),
+                    cwd=member["cwd"], env_allowlist=json.loads(member["env_allowlist_json"]),
+                    permission_mode=mode, mcp_env=self.mcp_env, instructions=member["instructions"],
+                )
+            else:
+                launch_args = json.loads(member["args_json"])
+                if member["effort"] and Path(member["command"]).name == "xkodr-acp":
+                    # xkodr-acp has no effort option; it takes thread config overrides, but the app-server rejects them for a thread it already loaded, so only a new session gets one.
+                    if not member["session_ref"] and member["effort"]:
+                        launch_args += ["-c", f"model_reasoning_effort={json.dumps(member['effort'])}"]
+                    member["effort"] = None
+                if _native_instructions(member) and not member["session_ref"]:
+                    # Developer instructions are stored with the new thread and kept when it is resumed.
+                    launch_args += ["-c", f"developer_instructions={json.dumps(member['instructions'])}"]
+                client = ACPClient(
+                    member["command"], launch_args, cwd=member["cwd"],
+                    env_allowlist=json.loads(member["env_allowlist_json"]),
+                    permission=permission, update=update,
+                )
+            self.clients[member_id] = client
+            with self.db.transaction() as connection:
+                self._event(connection, member, "member.launch_attempted", {})
+            await asyncio.wait_for(client.start(), self.startup_timeout)
+            session = await asyncio.wait_for(
+                client.open_session(
+                    mcp_stdio_command=self.mcp_command,
+                    mcp_stdio_args=[*self.mcp_args, "--token-file", self._token_file(member, token)],
+                    mcp_http_url=None,
+                    session_id=member["session_ref"],
+                    model=member["provider_model"],
+                    provider=member["provider"],
+                    effort=member["effort"],
+                ),
+                max(self.startup_timeout, 240) if isinstance(client, CLIHarness) else self.startup_timeout,
+            )
+            with self.db.transaction() as connection:
+                result = connection.execute(
+                    """
+                    UPDATE members SET session_ref = ?, status = 'idle', updated_at = ?
+                    WHERE id = ? AND status = 'starting' AND token_hash = ?
+                    """,
+                    (session, utc_now(), member_id, hashlib.sha256(token.encode()).hexdigest()),
+                )
+                if result.rowcount != 1:
+                    return
+                if member["harness_kind"] in CLI_KINDS or member["native_resume_template"]:
+                    connection.execute(
+                        "UPDATE members SET native_session_ref = ? WHERE id = ?", (session, member_id)
+                    )
+                connection.execute(
+                    "UPDATE runs SET transcript_ref = ? WHERE id = ? AND member_id = ? AND ended_at IS NULL",
+                    (session, member["run_id"], member_id),
+                )
+                self._event(connection, member, "member.started", {"session_ref": session})
+            active_session = session
+            if session in pending_usage:
+                save_usage(session, pending_usage[session])
+            pending_usage.clear()
+            while True:
+                if isinstance(client, ACPClient) and client.process is not None and client.process.returncode is not None:
+                    raise RuntimeError("ACP process exited")
+                with self.db.connect() as connection:
+                    row = connection.execute(
+                        """
+                        SELECT m.status, f.status AS factory_status FROM members m
+                        JOIN factories f ON f.id = m.factory_id WHERE m.id = ?
+                        """, (member_id,)
+                    ).fetchone()
+                if row is None or row["status"] in {"stopped", "failed"} or row["factory_status"] == "archived":
+                    return
+                if row["factory_status"] == "active" and row["status"] == "idle":
+                    item = self._next(member)
+                    if item and self._set_status(member_id, "busy", ("idle",)):
+                        if not await self._prompt(client, member_id, item[2]):
+                            return
+                        self._finish_item(member, item[0], item[1])
+                        self._set_status(member_id, "idle", ("busy",))
+                        continue
+                await asyncio.sleep(self.poll_interval)
+        except asyncio.CancelledError:
+            raise
+        except WorktreeError as error:
+            failure = str(error)
+        except ModelPolicyError as error:
+            failure = str(error)
+        except (ACPError, CLIHarnessError) as error:
+            failure = f"{type(error).__name__}: {' '.join(str(error).split())[:300]}"
+        except Exception as error:
+            failure = type(error).__name__
+        finally:
+            if client is not None:
+                await client.close()
+            self.clients.pop(member_id, None)
+            if member is not None:
+                with self.db.transaction() as connection:
+                    row = connection.execute("SELECT status FROM members WHERE id = ?", (member_id,)).fetchone()
+                    if row is not None and row["status"] not in {"stopped", "failed"}:
+                        status = "failed" if failure else "starting"
+                        connection.execute(
+                            "UPDATE members SET status = ?, token_hash = NULL, updated_at = ? WHERE id = ?",
+                            (status, utc_now(), member_id),
+                        )
+                        connection.execute(
+                            "UPDATE runs SET ended_at = ?, exit_reason = ? WHERE member_id = ? AND ended_at IS NULL",
+                            (utc_now(), failure or "scheduler_shutdown", member_id),
+                        )
+                        self._event(connection, member, "member.failed" if failure else "member.suspended", {"reason": failure or "scheduler_shutdown"})
+            elif failure:
+                with self.db.transaction() as connection:
+                    result = connection.execute(
+                        """
+                        UPDATE members SET status = 'failed', token_hash = NULL, updated_at = ?
+                        WHERE id = ? AND status IN ('starting', 'idle', 'busy', 'blocked')
+                        """, (utc_now(), member_id)
+                    )
+                    if result.rowcount:
+                        connection.execute(
+                            "UPDATE runs SET ended_at = ?, exit_reason = ? WHERE member_id = ? AND ended_at IS NULL",
+                            (utc_now(), failure, member_id),
+                        )
+                        row = connection.execute("SELECT factory_id FROM members WHERE id = ?", (member_id,)).fetchone()
+                        self._event(connection, {"id": member_id, "factory_id": row["factory_id"]}, "member.failed", {"reason": failure})

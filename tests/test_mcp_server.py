@@ -1,0 +1,159 @@
+import asyncio
+import hashlib
+import json
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from xpedtr.mcp_server import create_mcp
+from xpedtr.db import Database
+from xpedtr.service import Service
+
+
+class RecordingService:
+    def __init__(self):
+        self.calls = []
+
+    def execute_member(self, token, operation, payload):
+        self.calls.append((token, operation, payload))
+        return {"operation": operation, "member_token": "must-not-escape"}
+
+
+def test_real_sdk_transport_and_fail_closed():
+    async def run():
+        service = RecordingService()
+        manager, endpoint = create_mcp(service)
+        async with manager.run():
+            transport = httpx.ASGITransport(app=endpoint)
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+                response = await client.post("/mcp")
+                assert response.status_code == 401
+            async with httpx.AsyncClient(
+                transport=transport,
+                headers={"Authorization": "Bearer member-secret"},
+            ) as client:
+                async with streamable_http_client("http://localhost/mcp", http_client=client) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        assert {"factory.context", "task.get", "member.spawn", "role.update", "retro.facts"} <= {
+                            tool.name for tool in tools.tools
+                        }
+                        assert "status.report" not in {tool.name for tool in tools.tools}
+                        result = await session.call_tool("finding.add", {"task": "task-1", "severity": "major", "body": "problem"})
+                        assert not result.isError
+                        assert service.calls[-1] == ("member-secret", "finding.add", {"task_id": "task-1", "severity": "major", "body": "problem"})
+                        result = await session.call_tool("member.spawn", {"role": "reviewer"})
+                        assert "member_token" not in json.loads(result.content[0].text)
+                        result = await session.call_tool("task.claim", {"id": "task-1", "member_id": "other"})
+                        assert result.isError
+                        assert len(service.calls) == 2
+
+        manager, endpoint = create_mcp(object())
+        async with manager.run():
+            transport = httpx.ASGITransport(app=endpoint)
+            async with httpx.AsyncClient(transport=transport, headers={"Authorization": "Bearer token"}) as client:
+                async with streamable_http_client("http://localhost/mcp", http_client=client) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        result = await session.call_tool("member.list", {})
+                        assert result.isError
+                        assert "authorization is unavailable" in result.content[0].text
+
+    asyncio.run(run())
+
+
+def test_sdk_service_factory_isolation_and_payloads(tmp_path):
+    service = Service(Database(tmp_path / "factory.db"))
+    alpha = service.execute("factory.create", {"name": "alpha"})
+    beta = service.execute("factory.create", {"name": "beta"})
+    other_task = service.execute("task.create", {"title": "other"}, factory_id=beta["id"])
+    role = service.execute("role.update", {
+        "name": "supervisor",
+        "patch": {"permissions": ["task.*", "member.*", "message.send", "finding.add",
+                                  "evidence.add", "decision.*", "user.ask", "role.*"]},
+    }, factory_id=alpha["id"])
+    beta_role = service.execute("role.show", {"name": "reviewer"}, factory_id=beta["id"])
+    with service.db.transaction() as connection:
+        connection.execute(
+            """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+               supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+               VALUES ('test-harness', 'acp', '/bin/true', '[]', '[]',
+               '{"native_resume_verified":true}', '{}', 0, 1, 1, 'now', 'now')"""
+        )
+        connection.execute(
+            """INSERT INTO models(id, harness_id, provider_model, cost_class)
+               VALUES ('test-model', 'test-harness', 'model', 'free-local')"""
+        )
+        connection.execute(
+            """INSERT INTO members(id, factory_id, handle, role_id, status, token_hash, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'idle', ?, 'now', 'now')""",
+            ("member-a", alpha["id"], "agent", role["id"], hashlib.sha256(b"valid-token").hexdigest()),
+        )
+        connection.execute(
+            """INSERT INTO members(id, factory_id, handle, role_id, status, token_hash, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'idle', ?, 'now', 'now')""",
+            ("member-b", beta["id"], "reviewer", beta_role["id"], hashlib.sha256(b"beta-token").hexdigest()),
+        )
+
+    async def run():
+        manager, endpoint = create_mcp(service)
+        async with manager.run():
+            transport = httpx.ASGITransport(app=endpoint)
+            async with httpx.AsyncClient(transport=transport, headers={"Authorization": "Bearer valid-token"}) as client:
+                async with streamable_http_client("http://localhost/mcp", http_client=client) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+
+                        async def call(name, args, *, error=False):
+                            result = await session.call_tool(name, args)
+                            assert bool(result.isError) == error, (name, result)
+                            return result.content[0].text if error else json.loads(result.content[0].text)
+
+                        context = await call("factory.context", {})
+                        assert context["factory"]["id"] == alpha["id"]
+                        task = await call("task.create", {"title": "original", "body": "body", "acceptance_criteria": ["done"]})
+                        task_id = task["id"]
+                        assert (await call("task.get", {"id": task_id}))["title"] == "original"
+                        assert "not found" in await call("task.get", {"id": other_task["id"]}, error=True)
+                        assert (await call("task.list", {"filter": {"stage": "new"}}))[0]["id"] == task_id
+                        assert (await call("task.update", {"id": task_id, "patch": {"title": "changed"}}))["title"] == "changed"
+                        await call("task.transition", {"id": task_id, "to": "ready", "note": "ready"})
+                        await call("task.claim", {"id": task_id})
+                        await call("task.block", {"id": task_id, "on": "external", "reason": "waiting"})
+                        await call("task.unblock", {"id": task_id})
+                        assert (await call("finding.add", {"task": task_id, "severity": "major", "body": "bug"}))["task_id"] == task_id
+                        assert (await call("evidence.add", {"task": task_id, "kind": "test", "ref": "test-ref", "summary": "passed"}))["task_id"] == task_id
+                        assert (await call("member.list", {}))[0]["id"] == "member-a"
+                        msg = await call("message.send", {"to": "agent", "body": "hello", "task": task_id})
+                        assert msg["task_id"] == task_id
+                        assert (await call("message.ack", {"id": msg["id"]}))["acknowledged_at"]
+                        decision = await call("decision.record", {"question": "why", "answer": "because", "scope": "task", "task": task_id})
+                        assert decision["task_id"] == task_id
+                        assert (await call("decision.search", {"query": "because"}))[0]["id"] == decision["id"]
+                        ask = await call("user.ask", {"summary": "question", "why": "needed", "time_needed": "1 min", "options": ["yes"], "task": task_id})
+                        assert ask["details"]["task_id"] == task_id
+                        await call("role.update", {"name": "new-role", "patch": {"instructions": "review", "permissions": []}, "scope": "factory"})
+                        assert (await call("role.get", {"name": "new-role"}))["instructions"] == "review"
+                        await call("retro.facts", {"since": "2020-01-01T00:00:00+00:00"})
+                        spawned = await call("member.spawn", {"role": "new-role", "task": task_id, "model": "test-model", "harness": "test-harness", "handle": "worker"})
+                        assert spawned["current_task_id"] == task_id
+                        assert spawned["model_id"] == "test-model"
+                        assert spawned["handle"] == "worker"
+                        assert "member_token" not in spawned
+                        await call("member.stop", {"id": spawned["id"]})
+                        await call("member.stop", {"id": "member-a"})
+                        assert "revoked" in await call("factory.context", {}, error=True)
+            async with httpx.AsyncClient(transport=transport, headers={"Authorization": "Bearer beta-token"}) as client:
+                async with streamable_http_client("http://localhost/mcp", http_client=client) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        result = await session.call_tool("factory.context", {})
+                        assert json.loads(result.content[0].text)["factory"]["id"] == beta["id"]
+                        result = await session.call_tool("task.get", {"id": task_id})
+                        assert result.isError and "not found" in result.content[0].text
+                        result = await session.call_tool("task.create", {"title": "not permitted"})
+                        assert result.isError and "permission denied" in result.content[0].text
+
+    asyncio.run(run())

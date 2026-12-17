@@ -1,0 +1,643 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Callable, Sequence
+from importlib import import_module
+from typing import Any
+
+from .client import Client
+from .service import ServiceError
+
+
+class CLIError(ValueError):
+    pass
+
+
+class CLIParseError(Exception):
+    def __init__(self, parser: argparse.ArgumentParser, message: str) -> None:
+        self.parser = parser
+        self.message = message
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise CLIParseError(self, message)
+
+
+def _json_argument(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(f"invalid JSON: {error.msg}") from error
+
+
+def _json_or_string(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def _port(value: str) -> int:
+    if value == "auto":
+        return 0
+    try:
+        port = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("port must be a number or 'auto'") from error
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 0 and 65535")
+    return port
+
+
+def _take_global_options(argv: Sequence[str]) -> tuple[list[str], dict[str, Any]]:
+    remaining: list[str] = []
+    options: dict[str, Any] = {"json": False, "factory": None, "yes": False}
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        if value == "--json":
+            options["json"] = True
+        elif value == "--yes":
+            options["yes"] = True
+        elif value == "--factory":
+            index += 1
+            if index >= len(argv) or argv[index].startswith("--"):
+                raise CLIError("--factory requires a factory ID")
+            options["factory"] = argv[index]
+        elif value.startswith("--factory="):
+            options["factory"] = value.partition("=")[2]
+            if not options["factory"]:
+                raise CLIError("--factory requires a factory ID")
+        else:
+            remaining.append(value)
+        index += 1
+    return remaining, options
+
+
+def _add_operation(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+    name: str,
+    operation: str,
+    fields: Sequence[str] = (),
+    *,
+    factory_scoped: bool = True,
+    confirmation: str | None = None,
+    help: str | None = None,
+) -> argparse.ArgumentParser:
+    parser = commands.add_parser(name, help=help)
+    parser.set_defaults(
+        _operation=operation,
+        _fields=tuple(fields),
+        _factory_scoped=factory_scoped,
+        _confirmation=confirmation,
+    )
+    return parser
+
+
+def _family(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+    name: str,
+) -> argparse._SubParsersAction[argparse.ArgumentParser]:
+    parser = commands.add_parser(name)
+    return parser.add_subparsers(dest=f"{name}_command", required=True)
+
+
+def create_parser() -> argparse.ArgumentParser:
+    parser = ArgumentParser(
+        prog="xpedtr",
+        description="Manage local Xpedtr factories and agent teams.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--factory", help="use this factory instead of the selected factory")
+    parser.add_argument("--json", action="store_true", help="write stable JSON output")
+    parser.add_argument("--yes", action="store_true", help="confirm a destructive action")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    serve = commands.add_parser("serve", help="run the local control-plane daemon")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=_port, default=None, metavar="PORT|auto",
+                       help="default: the remembered port, else 50505, else a free port that is then remembered")
+    serve.set_defaults(_runner="serve")
+    bridge = commands.add_parser("mcp-stdio", help="bridge a member MCP session to the daemon")
+    bridge.add_argument("--token")
+    bridge.add_argument("--token-file")
+    bridge.set_defaults(_runner="mcp_stdio")
+
+    setup = commands.add_parser("setup", help="initialize the installation defaults")
+    setup.add_argument("--permission-mode", choices=("yolo", "guarded", "ask"), default="yolo")
+    setup.set_defaults(_runner="setup")
+
+    status = commands.add_parser("status", help="show installation and factory status")
+    status.set_defaults(_operation="status", _fields=(), _factory_scoped=False)
+
+    ui = commands.add_parser("ui", help="open the local web UI in the browser (prints a one-time URL)")
+    ui.add_argument("--no-open", action="store_true", help="only print the URL")
+    ui.set_defaults(_operation="__ui_token", _fields=(), _factory_scoped=False)
+
+    factory = _family(commands, "factory")
+    _add_operation(factory, "list", "factory.list", factory_scoped=False)
+    retry = _add_operation(factory, "bootstrap-retry", "factory.bootstrap.retry", ("id",))
+    retry.add_argument("id", nargs="?")
+    restart = _add_operation(
+        factory, "restart-supervisor", "factory.supervisor.restart", ("id",),
+        help="stop the supervisor and start a new one with the role's current harness, model and effort",
+    )
+    restart.add_argument("id", nargs="?")
+    create = _add_operation(
+        factory,
+        "create",
+        "factory.create",
+        ("name", "repos", "worktree_root", "color", "concurrency_cap", "permission_mode", "budget_usd", "supervisor_model", "supervisor_harness", "supervisor_effort", "bootstrap_supervisor"),
+        factory_scoped=False,
+    )
+    create.add_argument("name")
+    create.add_argument("--repo", dest="repos", action="append", default=[])
+    create.add_argument("--worktree-root")
+    create.add_argument("--color")
+    create.add_argument("--concurrency-cap", type=int)
+    create.add_argument("--permission-mode", choices=("yolo", "guarded", "ask"))
+    create.add_argument("--budget-usd", type=float)
+    create.add_argument("--supervisor-model", help="catalog model id for the supervisor role")
+    create.add_argument("--supervisor-harness", help="harness for the supervisor role (default: the default harness)")
+    create.add_argument("--supervisor-effort", help="reasoning effort offered by the harness")
+    create.add_argument("--no-supervisor", dest="bootstrap_supervisor", action="store_false", default=True,
+                        help="create the factory without starting a supervisor")
+    create.add_argument("--from-defaults", action="store_true", help="copy installation defaults")
+    show = _add_operation(factory, "show", "factory.show", ("id",))
+    show.add_argument("id", nargs="?")
+    update_factory = _add_operation(factory, "update", "factory.update", ("patch",))
+    update_factory.add_argument("--patch", type=_json_argument, required=True, metavar="JSON_OBJECT")
+    select = _add_operation(factory, "select", "factory.select", ("id",), factory_scoped=False)
+    select.add_argument("id")
+    for action, operation in (("pause", "factory.pause"), ("resume", "factory.resume")):
+        subparser = _add_operation(factory, action, operation, ("id",))
+        subparser.add_argument("id", nargs="?")
+    archive = _add_operation(
+        factory,
+        "archive",
+        "factory.archive",
+        ("id",),
+        confirmation="archive this factory",
+    )
+    archive.add_argument("id", nargs="?")
+
+    attach = _add_operation(
+        factory,
+        "attach",
+        "factory.attach",
+        ("role", "harness", "session_id", "handle", "cwd"),
+        factory_scoped=False,
+    )
+    attach.add_argument("factory_id")
+    attach.add_argument("--role", default="supervisor")
+    attach.add_argument("--harness")
+    attach.add_argument("--session-id")
+    attach.add_argument("--cwd", default=os.getcwd(), help="directory the session was started in (default: current)")
+    attach.add_argument("--handle")
+    attach.set_defaults(_factory_id_field="factory_id")
+
+    repo = _family(commands, "repo")
+    _add_operation(repo, "list", "repo.list")
+    add = _add_operation(repo, "add", "repo.add", ("path", "default_branch"))
+    add.add_argument("path")
+    add.add_argument("--default-branch", default="main")
+    remove = _add_operation(
+        repo,
+        "remove",
+        "repo.remove",
+        ("id", "path"),
+        confirmation="remove this repository",
+    )
+    remove.add_argument("id_or_path")
+    remove.set_defaults(_fields=("id_or_path",))
+    remove.set_defaults(_prepare=lambda args: {"id": args.id_or_path, "path": args.id_or_path})
+
+    role = _family(commands, "role")
+    _add_operation(role, "list", "role.list")
+    defaults = _add_operation(role, "defaults", "role.defaults", factory_scoped=False)
+    show = _add_operation(role, "show", "role.show", ("name",))
+    show.add_argument("name")
+    history = _add_operation(role, "history", "role.history", ("name", "scope"))
+    history.add_argument("name")
+    history.add_argument("--scope", choices=("factory", "installation"), default="factory")
+    diff = _add_operation(role, "diff", "role.diff", ("name", "scope", "from_version", "to_version"))
+    diff.add_argument("name")
+    diff.add_argument("--scope", choices=("factory", "installation"), default="factory")
+    diff.add_argument("--from-version", type=int, required=True)
+    diff.add_argument("--to-version", type=int, required=True)
+    create = _add_operation(
+        role,
+        "create",
+        "role.create",
+        ("name", "instructions", "permissions", "stages", "default_model", "permission_mode"),
+    )
+    create.add_argument("name")
+    create.add_argument("--instructions", required=True)
+    create.add_argument("--permission", dest="permissions", action="append", default=[])
+    create.add_argument("--stage", dest="stages", action="append", default=[])
+    create.add_argument("--default-model")
+    create.add_argument("--permission-mode", choices=("yolo", "guarded", "ask"))
+    configure = _add_operation(
+        role, "configure", "role.configure", ("name", "harness", "model", "effort"),
+        help="set the role's harness and/or model for this factory ('default' clears)",
+    )
+    configure.add_argument("name")
+    configure.add_argument("--harness")
+    configure.add_argument("--model", help="a catalog model id from `xpedtr model list`")
+    configure.add_argument("--effort", help="reasoning effort the harness offers (see `xpedtr model list`); 'default' clears")
+    update = _add_operation(role, "update", "role.update", ("name", "patch", "scope"))
+    update.add_argument("name")
+    update.add_argument("--patch", type=_json_argument, required=True, metavar="JSON_OBJECT")
+    update.add_argument("--scope", choices=("factory", "installation"), default="factory")
+    retire = _add_operation(
+        role,
+        "retire",
+        "role.retire",
+        ("name",),
+        confirmation="retire this role",
+    )
+    retire.add_argument("name")
+
+    pipeline = _family(commands, "pipeline")
+    _add_operation(pipeline, "show", "pipeline.show")
+    set_pipeline = _add_operation(pipeline, "set", "pipeline.set", ("stages",))
+    set_pipeline.add_argument("--stages", type=_json_argument, required=True, metavar="JSON_ARRAY")
+
+    harness = _family(commands, "harness")
+    _add_operation(harness, "list", "harness.list", factory_scoped=False)
+    _add_operation(harness, "detect", "harness.detect", factory_scoped=False)
+    create_harness = _add_operation(
+        harness, "create", "harness.create",
+        ("id", "kind", "command", "args", "env_allowlist", "authority", "priority", "native_resume_template"),
+        factory_scoped=False,
+    )
+    create_harness.add_argument("id")
+    create_harness.add_argument("--kind", choices=("acp", "cli-claude", "cli-codex", "xkodr-app-server"))
+    create_harness.add_argument("--command", required=True)
+    create_harness.add_argument("--arg", dest="args", action="append")
+    create_harness.add_argument("--env-allow", dest="env_allowlist", action="append")
+    create_harness.add_argument("--authority", type=_json_argument, metavar="JSON_OBJECT")
+    create_harness.add_argument("--priority", type=int)
+    create_harness.add_argument("--native-resume-template")
+    update_harness = _add_operation(harness, "update", "harness.update", ("id", "patch"), factory_scoped=False)
+    update_harness.add_argument("id")
+    update_harness.add_argument("--patch", type=_json_argument, required=True, metavar="JSON_OBJECT")
+    remove_harness = _add_operation(
+        harness, "remove", "harness.remove", ("id",), factory_scoped=False,
+        confirmation="remove this harness",
+    )
+    remove_harness.add_argument("id")
+    priority = _add_operation(
+        harness,
+        "priority",
+        "harness.priority",
+        ("order",),
+        factory_scoped=False,
+    )
+    priority.add_argument("order", nargs="+", metavar="HARNESS_ID")
+    test = _add_operation(harness, "test", "harness.test", ("id", "model", "provider"), factory_scoped=False)
+    test.add_argument("id")
+    test.add_argument("--provider", help="model provider for the live continuation test (ACP harnesses)")
+    test.add_argument("--model", help="provider model id used for the live continuation test (CLI harnesses)")
+
+    refresh = _add_operation(
+        harness, "refresh-models", "harness.refresh_models", ("id",), factory_scoped=False,
+        help="re-read the model list from the harness itself",
+    )
+    refresh.add_argument("id", nargs="?")
+    default_harness = _add_operation(
+        harness, "default", "harness.default", ("id",), factory_scoped=False,
+        help="set the default harness for roles without an override ('auto' clears it)",
+    )
+    default_harness.add_argument("id", nargs="?")
+
+    model = _family(commands, "model")
+    _add_operation(model, "list", "model.list", factory_scoped=False)
+    select_model = _add_operation(model, "select", "model.select", ("role", "model"))
+    select_model.add_argument("role")
+    select_model.add_argument("model")
+
+    task = _family(commands, "task")
+    task_list = _add_operation(task, "list", "task.list", ("stage", "state", "assignee_id"))
+    task_list.add_argument("--stage")
+    task_list.add_argument("--state")
+    task_list.add_argument("--assignee", dest="assignee_id")
+    task_show = _add_operation(task, "show", "task.show", ("id",))
+    task_show.add_argument("id")
+    task_create = _add_operation(
+        task,
+        "create",
+        "task.create",
+        ("title", "body", "acceptance_criteria", "labels", "repo_ids", "depends_on", "parent_id"),
+    )
+    task_create.add_argument("--title", required=True)
+    task_create.add_argument("--body", default="")
+    task_create.add_argument("--acceptance", dest="acceptance_criteria", action="append", default=[])
+    task_create.add_argument("--label", dest="labels", action="append", default=[])
+    task_create.add_argument("--repo-id", dest="repo_ids", action="append", default=[])
+    task_create.add_argument("--depends-on", action="append", default=[])
+    task_create.add_argument("--parent", dest="parent_id")
+    claim = _add_operation(task, "claim", "task.claim", ("id", "member_id"))
+    claim.add_argument("id")
+    claim.add_argument("--member", dest="member_id", required=True)
+    update_task = _add_operation(task, "update", "task.update", ("id", "patch"))
+    update_task.add_argument("id")
+    update_task.add_argument("--patch", type=_json_argument, required=True, metavar="JSON_OBJECT")
+    transition = _add_operation(task, "transition", "task.transition", ("id", "to", "note"))
+    transition.add_argument("id")
+    transition.add_argument("--to", required=True)
+    transition.add_argument("--note", default="")
+    block = _add_operation(task, "block", "task.block", ("id", "on", "reason", "summary"))
+    block.add_argument("id")
+    block.add_argument("--on", choices=("user", "task", "member", "external"), required=True)
+    block.add_argument("--reason", required=True)
+    block.add_argument("--summary")
+    unblock = _add_operation(task, "unblock", "task.unblock", ("id",))
+    unblock.add_argument("id")
+
+    member = _family(commands, "member")
+    _add_operation(member, "list", "member.list")
+    member_show = _add_operation(member, "show", "member.show", ("id",))
+    member_show.add_argument("id")
+    member_spawn = _add_operation(
+        member,
+        "spawn",
+        "member.spawn",
+        ("role", "model", "harness", "task", "handle"),
+    )
+    member_spawn.add_argument("role")
+    member_spawn.add_argument("--model")
+    member_spawn.add_argument("--harness")
+    member_spawn.add_argument("--task")
+    member_spawn.add_argument("--handle")
+    member_stop = _add_operation(
+        member,
+        "stop",
+        "member.stop",
+        ("id",),
+        confirmation="stop this member",
+    )
+    member_stop.add_argument("id")
+    member_open = _add_operation(member, "open", "member.open", ("id",))
+    member_open.add_argument("id")
+    member_launch = _add_operation(
+        member, "launch", "member.launch", ("id", "mode"),
+        help="open the member's native session in the harness's desktop app (falls back to printing the resume command)",
+    )
+    member_launch.add_argument("id")
+    member_launch.add_argument("--mode", choices=("auto", "desktop", "terminal"), default="auto")
+
+    message = _family(commands, "message")
+    message_list = _add_operation(message, "list", "message.list", ("limit",))
+    message_list.add_argument("--limit", type=int, default=100)
+    message_send = _add_operation(
+        message,
+        "send",
+        "message.send",
+        ("to", "body", "task_id", "summary"),
+    )
+    message_send.add_argument("--to", required=True, help="member ID/handle, or 'user'")
+    message_send.add_argument("--body", required=True)
+    message_send.add_argument("--task", dest="task_id")
+    message_send.add_argument("--summary")
+    ack = _add_operation(message, "ack", "message.ack", ("id",))
+    ack.add_argument("id")
+
+    user = _family(commands, "user")
+
+    def add_user_ask(parser: argparse.ArgumentParser) -> None:
+        parser.set_defaults(
+            _operation="user.ask",
+            _fields=("summary", "why", "time_needed", "options", "task_id"),
+            _factory_scoped=True,
+        )
+        parser.add_argument("--summary", required=True)
+        parser.add_argument("--why", required=True)
+        parser.add_argument("--time-needed")
+        parser.add_argument("--option", dest="options", action="append", default=[])
+        parser.add_argument("--task", dest="task_id")
+
+    add_user_ask(user.add_parser("ask", help="create a question for the user inbox"))
+    add_user_ask(commands.add_parser("user.ask", help="create a question for the user inbox"))
+
+    attach = commands.add_parser("factory-attach", help="attach an existing harness supervisor session")
+    attach.add_argument("factory_id")
+    attach.add_argument("--role", default="supervisor")
+    attach.add_argument("--harness")
+    attach.add_argument("--session-id")
+    attach.add_argument("--handle")
+    attach.add_argument("--cwd", default=os.getcwd(), help="directory the session was started in (default: current)")
+    attach.set_defaults(
+        _operation="factory.attach",
+        _fields=("role", "harness", "session_id", "handle", "cwd"),
+        _factory_scoped=False,
+        _factory_id_field="factory_id",
+    )
+
+    inbox = _family(commands, "inbox")
+    inbox_list = _add_operation(inbox, "list", "inbox.list", ("all",))
+    inbox_list.add_argument("--all", action="store_true")
+    answer = _add_operation(inbox, "answer", "inbox.answer", ("id", "answer"))
+    answer.add_argument("id")
+    answer.add_argument("--answer", type=_json_or_string, required=True)
+    for action in ("approve", "reject"):
+        inbox_action = _add_operation(inbox, action, f"inbox.{action}", ("id",))
+        inbox_action.add_argument("id")
+
+    decision = _family(commands, "decision")
+    decision_list = _add_operation(decision, "list", "decision.list", ("limit",))
+    decision_list.add_argument("--limit", type=int, default=100)
+    decision_show = _add_operation(decision, "show", "decision.show", ("id",))
+    decision_show.add_argument("id")
+    record = _add_operation(
+        decision,
+        "record",
+        "decision.record",
+        ("question", "answer", "scope", "task_id", "links"),
+    )
+    record.add_argument("--question", required=True)
+    record.add_argument("--answer", required=True)
+    record.add_argument("--scope", choices=("task", "factory"), default="factory")
+    record.add_argument("--task", dest="task_id")
+    record.add_argument("--link", dest="links", action="append", default=[])
+    search = _add_operation(decision, "search", "decision.search", ("query",))
+    search.add_argument("query")
+
+    policy = _family(commands, "policy")
+    _add_operation(policy, "show", "policy.show")
+    set_policy = _add_operation(policy, "set", "policy.set", ("key", "value"))
+    set_policy.add_argument("key")
+    set_policy.add_argument("value", type=_json_or_string)
+
+    installation = _family(commands, "installation")
+    _add_operation(installation, "show", "installation.show", factory_scoped=False)
+    installation_update = _add_operation(
+        installation, "update", "installation.update", ("patch",), factory_scoped=False
+    )
+    installation_update.add_argument("--patch", type=_json_argument, required=True, metavar="JSON_OBJECT")
+
+    events = _add_operation(
+        commands,
+        "events",
+        "events",
+        ("since", "type", "limit"),
+    )
+    events.add_argument("--since")
+    events.add_argument("--type")
+    events.add_argument("--limit", type=int, default=200)
+
+    retro = _family(commands, "retro")
+    generate = _add_operation(retro, "generate", "retro.generate", ("since",))
+    generate.add_argument("--since")
+    retro_show = _add_operation(retro, "show", "retro.show", ("id",))
+    retro_show.add_argument("id", nargs="?")
+
+    finding = _family(commands, "finding")
+    add_finding = _add_operation(finding, "add", "finding.add", ("task_id", "severity", "body"))
+    add_finding.add_argument("--task", dest="task_id", required=True)
+    add_finding.add_argument("--severity", choices=("critical", "major", "minor", "nit"), required=True)
+    add_finding.add_argument("--body", required=True)
+
+    evidence = _family(commands, "evidence")
+    add_evidence = _add_operation(
+        evidence,
+        "add",
+        "evidence.add",
+        ("task_id", "kind", "ref", "summary"),
+    )
+    add_evidence.add_argument("--task", dest="task_id", required=True)
+    add_evidence.add_argument("--kind", required=True)
+    add_evidence.add_argument("--ref", required=True)
+    add_evidence.add_argument("--summary", required=True)
+
+    service = _family(commands, "service")
+    for action in ("install", "uninstall", "start", "stop", "restart", "status", "logs"):
+        manager = service.add_parser(action)
+        manager.set_defaults(_runner="service", _service_action=action)
+        if action == "logs":
+            manager.add_argument("--limit", type=int, default=100)
+        if action in {"uninstall", "stop", "restart"}:
+            manager.set_defaults(_confirmation=f"{action} the Xpedtr service")
+
+    return parser
+
+
+def _build_payload(args: argparse.Namespace) -> dict[str, Any]:
+    prepare = getattr(args, "_prepare", None)
+    if prepare is not None:
+        return prepare(args)
+    return {
+        field: getattr(args, field)
+        for field in getattr(args, "_fields", ())
+        if hasattr(args, field) and getattr(args, field) is not None
+    }
+
+
+def _confirm(args: argparse.Namespace) -> None:
+    action = getattr(args, "_confirmation", None)
+    if not action or args.yes:
+        return
+    if not sys.stdin.isatty():
+        raise CLIError(f"{action} requires confirmation; rerun with --yes")
+    try:
+        answer = input(f"{action.capitalize()}? [y/N] ")
+    except EOFError as error:
+        raise CLIError(f"{action} cancelled") from error
+    if answer.casefold() not in {"y", "yes"}:
+        raise CLIError(f"{action} cancelled")
+
+
+def _execute(args: argparse.Namespace) -> Any:
+    _confirm(args)
+    runner = getattr(args, "_runner", None)
+    if runner == "setup":
+        return Client().execute("setup", {"permission_mode": args.permission_mode})
+    if runner == "serve":
+        daemon = import_module("xpedtr.daemon")
+        return daemon.run_server(host=args.host, port=args.port)
+    if runner == "service":
+        service_manager = import_module("xpedtr.service_manager")
+        action = args._service_action
+        function: Callable[..., Any] = getattr(service_manager, action)
+        if action == "logs":
+            return function(limit=args.limit)
+        return function()
+
+    service = Client()
+    factory_id = getattr(args, "factory", None) if getattr(args, "_factory_scoped", True) else None
+    factory_id_field = getattr(args, "_factory_id_field", None)
+    if factory_id_field:
+        factory_id = getattr(args, factory_id_field)
+    return service.execute(
+        args._operation,
+        _build_payload(args),
+        factory_id=factory_id,
+    )
+
+
+def _human_text(value: Any) -> str:
+    if value is None:
+        return "ok"
+    if isinstance(value, list):
+        if not value:
+            return "No results."
+        if all(isinstance(item, dict) for item in value):
+            return "\n".join(
+                "  ".join(f"{key}: {item[key]}" for key in item)
+                for item in value
+            )
+        return "\n".join(str(item) for item in value)
+    if isinstance(value, dict):
+        return "\n".join(
+            f"{key}: {json.dumps(item, ensure_ascii=False, sort_keys=True) if isinstance(item, (dict, list)) else item}"
+            for key, item in value.items()
+        )
+    return str(value)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        parsed_argv, common = _take_global_options(raw_argv)
+        args = create_parser().parse_args(parsed_argv)
+        args.json = common["json"]
+        args.factory = common["factory"]
+        args.yes = common["yes"]
+        if getattr(args, "_runner", None) == "mcp_stdio":
+            runtime = json.loads((import_module("xpedtr.daemon").home_path() / "daemon.json").read_text())
+            port = runtime["port"]
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("invalid daemon runtime file")
+            return import_module("xpedtr.mcp_stdio").run(f"http://127.0.0.1:{port}/mcp/", args.token or Path(args.token_file).read_text().strip())
+        result = _execute(args)
+        if getattr(args, "_operation", None) == "__ui_token" and not args.no_open:
+            import webbrowser
+
+            result = {**result, "opened": bool(webbrowser.open(result["url"]))}
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        else:
+            print(_human_text(result))
+        return 0
+    except CLIParseError as error:
+        if "--json" in raw_argv:
+            print(json.dumps({"error": error.message}, ensure_ascii=False, sort_keys=True))
+            return 2
+        error.parser.print_usage(sys.stderr)
+        error.parser.exit(2, f"{error.parser.prog}: error: {error.message}\n")
+    except (CLIError, ServiceError, OSError, RuntimeError, ValueError, ImportError) as error:
+        if "--json" in raw_argv:
+            print(json.dumps({"error": str(error)}, ensure_ascii=False, sort_keys=True))
+        else:
+            print(f"xpedtr: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

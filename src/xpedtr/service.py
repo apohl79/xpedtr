@@ -1,0 +1,3584 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import uuid
+from datetime import UTC, datetime, timedelta
+from math import isfinite
+from pathlib import Path
+from typing import Any
+
+from .db import Database, utc_now
+from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
+from .harness_probe import probe_initialize
+from .desktop_open import open_in_desktop_app
+from .model_discovery import discover
+from .policy import evaluate_model
+
+from .default_roles import INTEGRATOR, IMPLEMENTER, REVIEWER, SUPERVISOR, TEAM_LEAD, VERIFIER, with_shared
+
+DEFAULT_STAGES = (
+    ("new", {}),
+    ("ready", {"requires_acceptance": True}),
+    ("plan", {}),
+    ("implement", {}),
+    ("review", {"independent_member": True}),
+    ("verify", {"independent_member": True}),
+    ("integrate", {"requires_permission": "integrate"}),
+    ("done", {}),
+)
+
+DEFAULT_ROLES = (
+    {
+        "name": "supervisor",
+        "instructions": with_shared(SUPERVISOR),
+        "permissions": ["user.ask", "decision.*", "role.*", "factory.policy.propose", "task.create", "message.send"],
+        "stages": ["intake"],
+    },
+    {
+        "name": "team-lead",
+        "instructions": with_shared(TEAM_LEAD),
+        "permissions": ["member.spawn", "member.stop", "task.*", "decision.*", "evidence.add", "finding.add", "message.send"],
+        "stages": ["ready", "plan"],
+    },
+    {
+        "name": "implementer",
+        "instructions": with_shared(IMPLEMENTER),
+        "permissions": ["task.update.own", "task.block", "decision.*", "message.send", "evidence.add"],
+        "stages": ["implement"],
+    },
+    {
+        "name": "reviewer",
+        "instructions": with_shared(REVIEWER),
+        "permissions": ["task.transition.review", "task.update.own", "task.block", "decision.*", "finding.add", "message.send"],
+        "stages": ["review"],
+    },
+    {
+        "name": "verifier",
+        "instructions": with_shared(VERIFIER),
+        "permissions": ["task.transition.verify", "task.update.own", "task.block", "decision.*", "evidence.add", "finding.add", "message.send"],
+        "stages": ["verify"],
+    },
+    {
+        "name": "integrator",
+        "instructions": with_shared(INTEGRATOR),
+        "permissions": ["task.transition.integrate", "task.update.own", "task.block", "decision.*", "evidence.add", "message.send"],
+        "stages": ["integrate"],
+    },
+)
+
+MEMBER_INPUTS = {
+    "factory.context": set(),
+    "task.list": {"stage", "state", "assignee_id"},
+    "task.show": {"id"},
+    "task.create": {"title", "body", "repo_ids", "labels", "acceptance_criteria", "parent_id", "depends_on"},
+    "task.update": {"id", "patch"},
+    "task.claim": {"id"},
+    "task.transition": {"id", "to", "note"},
+    "task.block": {"id", "on", "reason"},
+    "task.unblock": {"id"},
+    "finding.add": {"task_id", "severity", "body"},
+    "evidence.add": {"task_id", "kind", "ref", "summary"},
+    "member.spawn": {"role", "model", "harness", "task", "handle"},
+    "member.stop": {"id"},
+    "member.list": set(),
+    "message.send": {"to", "body", "task_id"},
+    "message.ack": {"id"},
+    "decision.record": {"question", "answer", "scope", "task_id", "links"},
+    "decision.search": {"query"},
+    "user.ask": {"summary", "why", "time_needed", "options", "task_id"},
+    "role.show": {"name"},
+    "role.update": {"name", "patch", "scope"},
+    "retro.facts": {"since"},
+}
+
+
+FACTORY_COLORS = ("#56d2ca", "#bd82f5", "#edbd83", "#f17f90", "#8ebac3", "#5cd6b6")
+CODEX_APP_BINARIES = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    "/Applications/Codex.app/Contents/Resources/codex",
+)
+
+
+def _codex_version(path: str) -> tuple[int, ...]:
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return (0,)
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(part) for part in match.groups()) if match else (0,)
+
+
+def _best_codex(current: str | None = None) -> str | None:
+    """Newest installed Codex CLI. An old bundled copy can fail on a catalog the current service returns."""
+    found = [path for path in dict.fromkeys([shutil.which("codex"), *CODEX_APP_BINARIES, current])
+             if path and os.access(path, os.X_OK)]
+    return max(found, key=_codex_version, default=None)
+CLI_ENV_ALLOWLIST = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TERM",
+                     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
+
+
+def _xkodr_resume_template(acp_executable: str) -> str:
+    """Resume through the shared app-server the ACP adapter is attached to."""
+    home = Path(os.environ.get("XKODR_HOME") or Path.home() / ".xkodr")
+    binary = Path(acp_executable).with_name("xkodr")
+    socket_path = home / "app-server-control" / "app-server-control.sock"
+    return f"{shlex.quote(str(binary))} resume --remote {shlex.quote('unix://' + str(socket_path))} {{session_id}}"
+
+
+class ServiceError(ValueError):
+    pass
+
+
+def _id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _load(value: str | None, default: Any = None) -> Any:
+    if value is None:
+        return default
+    return json.loads(value)
+
+
+def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+def _slug(value: str) -> str:
+    normalized = re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-")
+    return normalized or "factory"
+
+
+def _parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+class Service:
+    def __init__(self, database: Database | None = None):
+        self.db = database or Database()
+        self.db.initialize()
+
+    def setup(self, permission_mode: str = "yolo") -> dict[str, Any]:
+        if permission_mode not in {"yolo", "guarded", "ask"}:
+            raise ServiceError("permission mode must be yolo, guarded, or ask")
+        now = utc_now()
+        defaults = {
+            "permission_mode": permission_mode,
+            "host_concurrency_cap": 8,
+            "default_stages": DEFAULT_STAGES,
+            "harness_priority": ["xkodr", "codex", "claude", "cursor", "gemini", "other"],
+            "ui_theme": "system",
+        }
+        with self.db.transaction() as connection:
+            for key, value in defaults.items():
+                connection.execute(
+                    """
+                    INSERT INTO installation_settings(key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO NOTHING
+                    """,
+                    (key, _dump(value), now),
+                )
+            for role in DEFAULT_ROLES:
+                exists = connection.execute(
+                    "SELECT 1 FROM roles WHERE factory_id IS NULL AND name = ? AND active = 1",
+                    (role["name"],),
+                ).fetchone()
+                if exists is None:
+                    connection.execute(
+                        """
+                        INSERT INTO roles(
+                            id, factory_id, name, version, instructions,
+                            permissions_json, default_model, stages_json, source,
+                            active, created_at
+                        ) VALUES (?, NULL, ?, 1, ?, ?, NULL, ?, 'installation-default@v1', 1, ?)
+                        """,
+                        (
+                            _id("role"),
+                            role["name"],
+                            role["instructions"],
+                            _dump(role["permissions"]),
+                            _dump(role["stages"]),
+                            now,
+                        ),
+                    )
+        return {"ready": True, "permission_mode": permission_mode, **self.db.health()}
+
+    def execute(
+        self,
+        operation: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+    ) -> Any:
+        data = payload or {}
+        self.setup()
+        handlers = {
+            "status": self.status,
+            "factory.list": self.factory_list,
+            "factory.create": self.factory_create,
+            "factory.bootstrap.retry": self.factory_bootstrap_retry,
+            "factory.show": self.factory_show,
+            "factory.update": self.factory_update,
+            "factory.select": self.factory_select,
+            "factory.pause": self.factory_pause,
+            "factory.resume": self.factory_resume,
+            "factory.archive": self.factory_archive,
+            "factory.attach": self.factory_attach,
+            "fs.browse": self.fs_browse,
+            "repo.list": self.repo_list,
+            "repo.add": self.repo_add,
+            "repo.remove": self.repo_remove,
+            "role.list": self.role_list,
+            "role.show": self.role_show,
+            "role.history": self.role_history,
+            "role.diff": self.role_diff,
+            "role.create": self.role_create,
+            "role.update": self.role_update,
+            "role.retire": self.role_retire,
+            "role.defaults": self.role_defaults,
+            "pipeline.show": self.pipeline_show,
+            "pipeline.set": self.pipeline_set,
+            "installation.show": self.installation_show,
+            "installation.update": self.installation_update,
+            "harness.list": self.harness_list,
+            "harness.create": self.harness_create,
+            "harness.update": self.harness_update,
+            "harness.remove": self.harness_remove,
+            "harness.detect": self.harness_detect,
+            "harness.priority": self.harness_priority,
+            "harness.test": self.harness_test,
+            "model.list": self.model_list,
+            "harness.refresh_models": self.harness_refresh_models,
+            "harness.default": self.harness_default,
+            "role.configure": self.role_configure,
+            "model.select": self.model_select,
+            "factory.supervisor.restart": self.factory_supervisor_restart,
+            "member.launch": self.member_launch,
+            "task.list": self.task_list,
+            "task.show": self.task_show,
+            "task.create": self.task_create,
+            "task.claim": self.task_claim,
+            "task.update": self.task_update,
+            "task.transition": self.task_transition,
+            "task.block": self.task_block,
+            "task.unblock": self.task_unblock,
+            "member.list": self.member_list,
+            "member.show": self.member_show,
+            "member.spawn": self.member_spawn,
+            "member.stop": self.member_stop,
+            "member.open": self.member_open,
+            "message.list": self.message_list,
+            "message.send": self.message_send,
+            "message.ack": self.message_ack,
+            "user.ask": self.user_ask,
+            "decision.list": self.decision_list,
+            "decision.show": self.decision_show,
+            "decision.record": self.decision_record,
+            "decision.search": self.decision_search,
+            "inbox.list": self.inbox_list,
+            "inbox.answer": self.inbox_answer,
+            "inbox.approve": self.inbox_approve,
+            "inbox.reject": self.inbox_reject,
+            "policy.show": self.policy_show,
+            "policy.set": self.policy_set,
+            "events": self.events,
+            "retro.generate": self.retro_generate,
+            "retro.show": self.retro_show,
+            "finding.add": self.finding_add,
+            "evidence.add": self.evidence_add,
+        }
+        handler = handlers.get(operation)
+        if handler is None:
+            raise ServiceError(f"unknown operation: {operation}")
+        return handler(
+            data,
+            factory_id=factory_id,
+            actor=actor,
+            member_id=member_id,
+        )
+
+    def execute_member(
+        self, token: str, operation: str, payload: dict[str, Any] | None = None
+    ) -> Any:
+        if not isinstance(token, str) or not token:
+            raise ServiceError("invalid or revoked member token")
+        if operation not in MEMBER_INPUTS:
+            raise ServiceError("operation is not available to members")
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict) or set(payload) - MEMBER_INPUTS[operation]:
+            raise ServiceError("invalid member operation fields")
+        self.setup()
+        with self.db.transaction() as connection:
+            member = connection.execute(
+                """
+                SELECT m.id, m.factory_id, m.handle, m.status, r.permissions_json,
+                       r.instructions, r.name AS role_name, r.version AS role_version
+                FROM members m JOIN roles r ON r.id = m.role_id AND r.factory_id = m.factory_id
+                WHERE (m.token_hash = ? OR m.id = (SELECT member_id FROM member_session_tokens WHERE token_hash = ?))
+                  AND m.status IN ('starting', 'idle', 'busy', 'blocked')
+                """,
+                (hashlib.sha256(token.encode()).hexdigest(),) * 2,
+            ).fetchone()
+            if member is None:
+                raise ServiceError("invalid or revoked member token")
+            factory = self._factory(connection, member["factory_id"])
+            permissions = _load(member["permissions_json"], [])
+
+            def permitted(scope: str) -> bool:
+                return any(
+                    isinstance(item, str)
+                    and (item == scope or (item.endswith(".*") and scope.startswith(item[:-1])))
+                    for item in permissions
+                )
+
+            reads = {"factory.context", "task.list", "task.show", "member.list", "role.show", "retro.facts"}
+            allowed = operation in reads or permitted(operation)
+            if operation == "message.ack":
+                allowed = True
+            if operation == "task.update" and not allowed and permitted("task.update.own"):
+                task = connection.execute(
+                    "SELECT assignee_id FROM tasks WHERE id = ? AND factory_id = ?",
+                    (payload.get("id"), factory["id"]),
+                ).fetchone()
+                allowed = task is not None and task["assignee_id"] == member["id"]
+            if operation == "task.transition":
+                task = connection.execute(
+                    "SELECT stage, assignee_id FROM tasks WHERE id = ? AND factory_id = ?",
+                    (payload.get("id"), factory["id"]),
+                ).fetchone()
+                if task is not None:
+                    scoped = permitted(f"task.transition.{task['stage']}")
+                    own_implementation = (
+                        permitted("task.update.own")
+                        and task["stage"] == "implement"
+                        and task["assignee_id"] == member["id"]
+                        and connection.execute(
+                            """
+                            SELECT 1 FROM pipeline_stages current_stage
+                            JOIN pipeline_stages next_stage
+                              ON next_stage.factory_id = current_stage.factory_id
+                              AND next_stage.position = current_stage.position + 1
+                            WHERE current_stage.factory_id = ? AND current_stage.name = ?
+                              AND next_stage.name = ?
+                            """,
+                            (factory["id"], task["stage"], payload.get("to")),
+                        ).fetchone() is not None
+                    )
+                    allowed = allowed or scoped or own_implementation
+                    stage_row = connection.execute(
+                        "SELECT gates_json FROM pipeline_stages WHERE factory_id = ? AND name = ?",
+                        (factory["id"], task["stage"]),
+                    ).fetchone()
+                    gates = _load(stage_row["gates_json"], {}) if stage_row else {}
+                    required_permissions = {gates["requires_permission"]} if gates.get("requires_permission") else set()
+                    if task["stage"] == "integrate":
+                        required_permissions.add("integrate")
+                    for required_permission in required_permissions:
+                        allowed = allowed and (
+                            f"task.transition.{required_permission}" in permissions
+                            or required_permission in permissions
+                        )
+            if (operation == "message.send" and payload.get("to") == "user") or (
+                operation == "task.block" and payload.get("on") == "user"
+            ) or (operation == "task.transition" and payload.get("to") == "waiting_user"):
+                allowed = allowed and permitted("user.ask")
+            if not allowed:
+                raise ServiceError(f"permission denied: {operation}")
+            if operation == "factory.context":
+                return {
+                    "factory": self._factory_view(connection, factory),
+                    "role": {"name": member["role_name"], "version": member["role_version"],
+                             "instructions": member["instructions"], "permissions": permissions},
+                    "member_id": member["id"],
+                    "decisions": self.decision_list({}, factory_id=factory["id"]),
+                }
+            if operation == "retro.facts":
+                return self.retro_generate(payload, factory_id=factory["id"], actor=member["id"])["facts"]
+            if operation == "role.update" and payload.get("scope", "factory") == "installation":
+                return self._propose_default_role(connection, factory["id"], member["id"], payload)
+            if operation == "role.update" and payload.get("scope", "factory") == "factory":
+                self._validate_role_patch(payload.get("patch"))
+                existing = connection.execute(
+                    "SELECT 1 FROM roles WHERE factory_id = ? AND name = ? AND active = 1",
+                    (factory["id"], payload.get("name")),
+                ).fetchone()
+                if existing is None:
+                    patch = payload.get("patch")
+                    if not isinstance(patch, dict):
+                        raise ServiceError("role patch must be an object")
+                    return self.role_create(
+                        {**patch, "name": payload.get("name")},
+                        factory_id=factory["id"], actor=member["id"],
+                    )
+            result = self.execute(
+                operation, payload, factory_id=factory["id"],
+                actor=member["id"], member_id=member["id"],
+            )
+            if operation == "member.spawn":
+                result.pop("member_token", None)
+            return result
+
+    def _validate_role_patch(self, patch: Any) -> None:
+        if not isinstance(patch, dict) or set(patch) - {
+            "instructions", "permissions", "stages", "default_model", "permission_mode"
+        }:
+            raise ServiceError("invalid role patch fields")
+        if "instructions" in patch and (
+            not isinstance(patch["instructions"], str) or not patch["instructions"].strip()
+        ):
+            raise ServiceError("role instructions are required")
+        for key in ("permissions", "stages"):
+            if key in patch and (
+                not isinstance(patch[key], list)
+                or any(not isinstance(value, str) or not value.strip() for value in patch[key])
+            ):
+                raise ServiceError(f"role {key} must be a list of non-empty strings")
+        if "default_model" in patch and patch["default_model"] is not None and not isinstance(patch["default_model"], str):
+            raise ServiceError("role default model must be a string or null")
+        if "permission_mode" in patch and patch["permission_mode"] not in (None, "yolo", "guarded", "ask"):
+            raise ServiceError("role permission mode must be yolo, guarded, ask, or null")
+
+    def _propose_default_role(
+        self, connection: sqlite3.Connection, factory_id: str, member_id: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        name, patch = data.get("name"), data.get("patch")
+        if not isinstance(name, str) or not name.strip():
+            raise ServiceError("role name is required")
+        self._validate_role_patch(patch)
+        current = connection.execute(
+            "SELECT id, version FROM roles WHERE factory_id IS NULL AND name = ? AND active = 1 ORDER BY version DESC LIMIT 1",
+            (name,),
+        ).fetchone()
+        if current is None:
+            raise ServiceError(f"role not found: {name}")
+        item_id = _id("approval")
+        details = {"type": "role.default_update", "name": name, "patch": patch, "base_role_id": current["id"]}
+        connection.execute(
+            """
+            INSERT INTO inbox_items(id, factory_id, kind, summary, why, details_json, created_at)
+            VALUES (?, ?, 'approval', ?, ?, ?, ?)
+            """,
+            (item_id, factory_id, f"Update installation role {name}",
+             "An agent proposed a change to installation defaults.", _dump(details), utc_now()),
+        )
+        self._event(connection, factory_id, member_id, "role.default_update_proposed", data={"inbox_id": item_id, "name": name})
+        return {"id": item_id, "factory_id": factory_id, "kind": "approval", "status": "open", "details": details}
+
+    def status(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        self.setup()
+        with self.db.connect() as connection:
+            factories = connection.execute(
+                "SELECT COUNT(*) FROM factories WHERE status <> 'archived'"
+            ).fetchone()[0]
+            members = connection.execute(
+                "SELECT COUNT(*) FROM members WHERE status IN ('starting', 'idle', 'busy', 'blocked')"
+            ).fetchone()[0]
+            selected = connection.execute(
+                """
+                SELECT f.id, f.name, f.status FROM selected_factory s
+                LEFT JOIN factories f ON f.id = s.factory_id WHERE s.singleton = 1
+                """
+            ).fetchone()
+            settings = {
+                row["key"]: _load(row["value_json"])
+                for row in connection.execute("SELECT key, value_json FROM installation_settings")
+            }
+        return {
+            **self.db.health(),
+            "factories": factories,
+            "members": members,
+            "selected_factory": _dict(selected),
+            "installation": settings,
+        }
+
+    def installation_show(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        with self.db.connect() as connection:
+            return {
+                row["key"]: _load(row["value_json"])
+                for row in connection.execute("SELECT key, value_json FROM installation_settings")
+            }
+
+    def _pipeline_items(self, stages: Any) -> list[dict[str, Any]]:
+        if not isinstance(stages, (list, tuple)) or not stages:
+            raise ServiceError("pipeline stages must be a non-empty list")
+        items = []
+        for stage in stages:
+            if isinstance(stage, str):
+                item = {"name": stage, "gates": {}}
+            elif isinstance(stage, dict) and set(stage) <= {"name", "gates"}:
+                item = {"name": stage.get("name"), "gates": stage.get("gates", {})}
+            elif isinstance(stage, (tuple, list)) and len(stage) == 2:
+                item = {"name": stage[0], "gates": stage[1]}
+            else:
+                raise ServiceError("pipeline stages must have a name and gates")
+            if not isinstance(item["name"], str) or not item["name"].strip() or not isinstance(item["gates"], dict):
+                raise ServiceError("pipeline stages must have a non-empty name and object gates")
+            items.append(item)
+        names = [item["name"] for item in items]
+        if len(set(names)) != len(names):
+            raise ServiceError("pipeline stage names must be unique")
+        if len(names) < 2 or names[0] != "new" or names[-1] != "done":
+            raise ServiceError("pipeline must start with new and end with done")
+        if set(names) & {"blocked", "waiting_user", "rejected"}:
+            raise ServiceError("blocked, waiting_user, and rejected are states, not pipeline stages")
+        for item in items:
+            gates = item["gates"]
+            if set(gates) - {"requires_acceptance", "independent_member", "requires_permission"}:
+                raise ServiceError("unknown pipeline gate")
+            for key in ("requires_acceptance", "independent_member"):
+                if key in gates and type(gates[key]) is not bool:
+                    raise ServiceError(f"pipeline gate {key} must be boolean")
+            if "requires_permission" in gates and (
+                not isinstance(gates["requires_permission"], str) or not gates["requires_permission"].strip()
+            ):
+                raise ServiceError("pipeline gate requires_permission must be a non-empty string")
+            if item["name"] == "done" and (
+                gates.get("independent_member") or gates.get("requires_permission")
+            ):
+                raise ServiceError("done cannot have gates requiring a later transition")
+        return items
+
+    def installation_update(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        patch = data.get("patch")
+        if not isinstance(patch, dict) or not patch or set(patch) - {
+            "permission_mode", "host_concurrency_cap", "ui_theme", "default_stages"
+        }:
+            raise ServiceError("invalid installation settings patch")
+        values = dict(patch)
+        if "permission_mode" in values and values["permission_mode"] not in ("yolo", "guarded", "ask"):
+            raise ServiceError("permission mode must be yolo, guarded, or ask")
+        if "host_concurrency_cap" in values and (
+            type(values["host_concurrency_cap"]) is not int or values["host_concurrency_cap"] < 1
+        ):
+            raise ServiceError("host concurrency cap must be a positive integer")
+        if "ui_theme" in values and values["ui_theme"] not in ("system", "dark", "light"):
+            raise ServiceError("UI theme must be system, dark, or light")
+        if "default_stages" in values:
+            values["default_stages"] = self._pipeline_items(values["default_stages"])
+        with self.db.transaction() as connection:
+            for key, value in values.items():
+                connection.execute(
+                    """
+                    INSERT INTO installation_settings(key, value_json, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (key, _dump(value), utc_now()),
+                )
+            return self.installation_show({})
+
+    def _factory(
+        self,
+        connection: sqlite3.Connection,
+        requested: str | None,
+        *,
+        allow_archived: bool = False,
+    ) -> sqlite3.Row:
+        target = requested
+        if target is None:
+            row = connection.execute(
+                """
+                SELECT f.* FROM selected_factory s
+                JOIN factories f ON f.id = s.factory_id
+                WHERE s.singleton = 1
+                """
+            ).fetchone()
+            if row is None:
+                raise ServiceError("no factory selected; use `xpedtr factory select <id>`")
+        else:
+            row = connection.execute(
+                "SELECT * FROM factories WHERE id = ? OR name = ? COLLATE NOCASE",
+                (target, target),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"factory not found: {target}")
+        if row["status"] == "archived" and not allow_archived:
+            raise ServiceError(f"factory is archived: {row['name']}")
+        return row
+
+    def _factory_view(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["tracker"] = _load(result.pop("tracker_json"))
+        result["policy"] = _load(result.pop("policy_json"))
+        result["repos"] = [
+            dict(repo)
+            for repo in connection.execute(
+                "SELECT id, path, default_branch FROM factory_repos WHERE factory_id = ? ORDER BY path",
+                (row["id"],),
+            )
+        ]
+        bootstrap = connection.execute(
+            """
+            SELECT b.member_id, b.reason, m.status FROM factory_bootstrap b
+            LEFT JOIN members m ON m.id = b.member_id WHERE b.factory_id = ?
+            """,
+            (row["id"],),
+        ).fetchone()
+        if bootstrap is not None:
+            status = bootstrap["status"]
+            reason = bootstrap["reason"]
+            member_ref = bootstrap["member_id"]
+            if status == "failed":
+                # A supervisor spawned later (member spawn) supersedes the failed bootstrap one.
+                successor = connection.execute(
+                    """SELECT m.id, m.status FROM members m JOIN roles r ON r.id = m.role_id
+                       WHERE m.factory_id = ? AND r.name = 'supervisor' AND m.status NOT IN ('failed', 'stopped')
+                       ORDER BY m.created_at DESC LIMIT 1""",
+                    (row["id"],),
+                ).fetchone()
+                if successor is not None:
+                    status, reason, member_ref = successor["status"], None, successor["id"]
+            if status == "failed":
+                failure = connection.execute(
+                    """SELECT data_json FROM events WHERE member_id = ? AND type = 'member.failed'
+                       ORDER BY id DESC LIMIT 1""",
+                    (bootstrap["member_id"],),
+                ).fetchone()
+                reason = reason or (_load(failure["data_json"], {}).get("reason") if failure else "supervisor failed")
+                attempted = connection.execute(
+                    "SELECT 1 FROM events WHERE member_id = ? AND type = 'member.launch_attempted' LIMIT 1",
+                    (bootstrap["member_id"],),
+                ).fetchone()
+                status = "failed_ambiguous" if attempted else "failed_prelaunch"
+            result["bootstrap"] = {
+                "status": status or "pending",
+                "reason": reason,
+                "member_id": member_ref,
+            }
+        return result
+
+    def _event(
+        self,
+        connection: sqlite3.Connection,
+        factory_id: str,
+        actor: str,
+        event_type: str,
+        *,
+        task_id: str | None = None,
+        member_id: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO events(factory_id, ts, actor, type, task_id, member_id, data_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (factory_id, utc_now(), actor, event_type, task_id, member_id, _dump(data or {})),
+        )
+
+    def factory_list(self, data: dict[str, Any], **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM factories ORDER BY name COLLATE NOCASE"
+            ).fetchall()
+            return [self._factory_view(connection, row) for row in rows]
+
+    def factory_create(
+        self,
+        data: dict[str, Any],
+        *,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        name = str(data.get("name", "")).strip()
+        if not name:
+            raise ServiceError("factory name is required")
+        supervisor_model = data.get("supervisor_model")
+        factory_id = _id("fac")
+        now = utc_now()
+        home = Path(os.environ.get("XPEDTR_HOME", Path.home() / ".xpedtr"))
+        worktree_root = Path(data.get("worktree_root") or home / "worktrees" / _slug(name)).expanduser()
+        policy = {
+            "permission_mode": data.get("permission_mode"),
+            "budget_usd": data.get("budget_usd"),
+            "model_allowlist": data.get("model_allowlist", []),
+            "integration": {"allow_push": False, "allow_merge": False},
+            "network": "ask",
+            "credential_paths": [],
+        }
+        repos = data.get("repos", [])
+        if not isinstance(repos, list):
+            raise ServiceError("repos must be a list of paths or repository objects")
+        with self.db.transaction() as connection:
+            if policy["permission_mode"] is None:
+                configured_mode = connection.execute(
+                    "SELECT value_json FROM installation_settings WHERE key = 'permission_mode'"
+                ).fetchone()
+                policy["permission_mode"] = (
+                    _load(configured_mode["value_json"]) if configured_mode else "yolo"
+                )
+            if policy["permission_mode"] not in {"yolo", "guarded", "ask"}:
+                raise ServiceError("permission mode must be yolo, guarded, or ask")
+            used = {row["color"] for row in connection.execute("SELECT color FROM factories")}
+            default_color = next((c for c in FACTORY_COLORS if c not in used), FACTORY_COLORS[len(used) % len(FACTORY_COLORS)])
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO factories(
+                        id, name, color, worktree_root, tracker_json, policy_json,
+                        concurrency_cap, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    """,
+                    (
+                        factory_id,
+                        name,
+                        data.get("color", default_color),
+                        str(worktree_root),
+                        _dump(data.get("tracker", {"kind": "internal"})),
+                        _dump(policy),
+                        int(data.get("concurrency_cap", 4)),
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ServiceError(f"factory already exists or is invalid: {name}") from error
+            default_stages = connection.execute(
+                "SELECT value_json FROM installation_settings WHERE key = 'default_stages'"
+            ).fetchone()
+            stages = self._pipeline_items(_load(default_stages["value_json"]) if default_stages else DEFAULT_STAGES)
+            for position, stage in enumerate(stages):
+                connection.execute(
+                    "INSERT INTO pipeline_stages(id, factory_id, name, position, gates_json) VALUES (?, ?, ?, ?, ?)",
+                    (_id("stage"), factory_id, stage["name"], position, _dump(stage["gates"])),
+                )
+            roles = connection.execute(
+                "SELECT * FROM roles WHERE factory_id IS NULL AND active = 1 ORDER BY name"
+            ).fetchall()
+            for role in roles:
+                connection.execute(
+                    """
+                    INSERT INTO roles(
+                        id, factory_id, name, version, instructions, permissions_json,
+                        default_model, permission_mode, stages_json, source, active, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'factory', 1, ?)
+                    """,
+                    (
+                        _id("role"),
+                        factory_id,
+                        role["name"],
+                        role["version"],
+                        role["instructions"],
+                        role["permissions_json"],
+                        role["default_model"],
+                        role["permission_mode"],
+                        role["stages_json"],
+                        now,
+                    ),
+                )
+            connection.execute(
+                "UPDATE selected_factory SET factory_id = ? WHERE singleton = 1",
+                (factory_id,),
+            )
+            for repo in repos:
+                repo_data = {"path": repo} if isinstance(repo, str) else repo
+                self._repo_add(connection, factory_id, repo_data)
+            self._event(connection, factory_id, actor, "factory.created", data={"name": name})
+            connection.execute(
+                "INSERT INTO factory_bootstrap(factory_id) VALUES (?)", (factory_id,)
+            )
+            if any(data.get(key) is not None for key in ("supervisor_model", "supervisor_harness", "supervisor_effort")):
+                configuration = {"name": "supervisor", "harness": data.get("supervisor_harness")}
+                if supervisor_model is not None:
+                    configuration["model"] = supervisor_model
+                if data.get("supervisor_effort") is not None:
+                    configuration["effort"] = data["supervisor_effort"]
+                self.role_configure(configuration, factory_id=factory_id, actor=actor, restart=False)
+            if data.get("bootstrap_supervisor", True):
+                self._bootstrap_supervisor(connection, factory_id, actor)
+            row = connection.execute("SELECT * FROM factories WHERE id = ?", (factory_id,)).fetchone()
+            return self._factory_view(connection, row)
+
+    def _bootstrap_supervisor(self, connection: sqlite3.Connection, factory_id: str, actor: str) -> None:
+        connection.execute("SAVEPOINT bootstrap_supervisor")
+        try:
+            member = self.member_spawn({"role": "supervisor"}, factory_id=factory_id, actor=actor)
+            row = connection.execute(
+                """SELECT m.model_id, model.cost_class, model.provider_model, f.policy_json
+                   FROM members m JOIN factories f ON f.id = m.factory_id
+                   LEFT JOIN models model ON model.id = m.model_id WHERE m.id = ?""",
+                (member["id"],),
+            ).fetchone()
+            if row["model_id"]:
+                if row["cost_class"] == "metered":
+                    raise ServiceError("automatic supervisor bootstrap does not launch metered models")
+                decision = evaluate_model(_load(row["policy_json"], {}), row["model_id"], row["cost_class"])
+                if decision.outcome != "allow":
+                    raise ServiceError(decision.reason)
+            connection.execute(
+                "UPDATE factory_bootstrap SET member_id = ?, reason = NULL WHERE factory_id = ?",
+                (member["id"], factory_id),
+            )
+        except ServiceError as error:
+            connection.execute("ROLLBACK TO bootstrap_supervisor")
+            connection.execute(
+                "UPDATE factory_bootstrap SET reason = ? WHERE factory_id = ?",
+                (str(error), factory_id),
+            )
+            self._event(connection, factory_id, actor, "factory.bootstrap_pending", data={"reason": str(error)})
+        finally:
+            connection.execute("RELEASE bootstrap_supervisor")
+
+    def factory_bootstrap_retry(
+        self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any
+    ) -> dict[str, Any]:
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, data.get("id") or factory_id)
+            if factory["status"] != "active":
+                raise ServiceError("factory must be active before retrying supervisor bootstrap")
+            bootstrap = connection.execute(
+                "SELECT member_id FROM factory_bootstrap WHERE factory_id = ?", (factory["id"],)
+            ).fetchone()
+            if bootstrap is None:
+                raise ServiceError("factory has no bootstrap request")
+            if bootstrap["member_id"]:
+                existing = connection.execute(
+                    "SELECT status FROM members WHERE id = ?", (bootstrap["member_id"],)
+                ).fetchone()
+                if existing is None or existing["status"] != "failed":
+                    raise ServiceError("supervisor bootstrap already has a member; inspect its status before retrying")
+                if connection.execute(
+                    "SELECT 1 FROM events WHERE member_id = ? AND type = 'member.launch_attempted' LIMIT 1",
+                    (bootstrap["member_id"],),
+                ).fetchone():
+                    raise ServiceError("supervisor launch outcome is ambiguous; automatic retry could create a duplicate session")
+                connection.execute("SAVEPOINT bootstrap_retry_validation")
+                self._bootstrap_supervisor(connection, factory["id"], actor)
+                candidate = connection.execute(
+                    """SELECT b.reason, m.model_id, m.harness_id, m.role_id
+                       FROM factory_bootstrap b LEFT JOIN members m ON m.id = b.member_id
+                       WHERE b.factory_id = ?""",
+                    (factory["id"],),
+                ).fetchone()
+                reason = candidate["reason"]
+                values = (candidate["model_id"], candidate["harness_id"], candidate["role_id"])
+                connection.execute("ROLLBACK TO bootstrap_retry_validation")
+                connection.execute("RELEASE bootstrap_retry_validation")
+                if reason:
+                    connection.execute(
+                        "UPDATE factory_bootstrap SET reason = ? WHERE factory_id = ?", (reason, factory["id"])
+                    )
+                else:
+                    connection.execute(
+                        """UPDATE members SET model_id = ?, harness_id = ?, role_id = ?, status = 'starting',
+                           token_hash = NULL, updated_at = ? WHERE id = ?""",
+                        (*values, utc_now(), bootstrap["member_id"]),
+                    )
+                    connection.execute(
+                        "UPDATE factory_bootstrap SET reason = NULL WHERE factory_id = ?", (factory["id"],)
+                    )
+                    self._event(connection, factory["id"], actor, "factory.bootstrap_retried",
+                                member_id=bootstrap["member_id"])
+            else:
+                self._bootstrap_supervisor(connection, factory["id"], actor)
+            return self._factory_view(connection, factory)
+
+    def factory_show(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        target = data.get("id") or factory_id
+        with self.db.connect() as connection:
+            return self._factory_view(connection, self._factory(connection, target, allow_archived=True))
+
+    def factory_update(
+        self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any
+    ) -> dict[str, Any]:
+        patch = data.get("patch")
+        allowed = {"name", "color", "worktree_root", "concurrency_cap", "tracker"}
+        if not isinstance(patch, dict) or not patch or set(patch) - allowed:
+            raise ServiceError("invalid factory settings patch")
+        values = dict(patch)
+        for key in ("name", "color", "worktree_root"):
+            if key in values and (not isinstance(values[key], str) or not values[key].strip()):
+                raise ServiceError(f"factory {key} must be a non-empty string")
+        if "concurrency_cap" in values and (type(values["concurrency_cap"]) is not int or values["concurrency_cap"] < 1):
+            raise ServiceError("factory concurrency cap must be a positive integer")
+        if "tracker" in values and not isinstance(values["tracker"], dict):
+            raise ServiceError("factory tracker must be an object")
+        if "worktree_root" in values:
+            values["worktree_root"] = str(Path(values["worktree_root"]).expanduser())
+        if "tracker" in values:
+            values["tracker_json"] = _dump(values.pop("tracker"))
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            assignments = ", ".join(f"{key} = ?" for key in values)
+            try:
+                connection.execute(
+                    f"UPDATE factories SET {assignments}, updated_at = ? WHERE id = ?",
+                    (*values.values(), utc_now(), factory["id"]),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ServiceError("factory settings conflict with an existing factory") from error
+            self._event(connection, factory["id"], actor, "factory.updated", data=patch)
+            return self._factory_view(connection, connection.execute(
+                "SELECT * FROM factories WHERE id = ?", (factory["id"],)
+            ).fetchone())
+
+    def factory_select(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        target = data.get("id") or factory_id
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, target)
+            connection.execute(
+                "UPDATE selected_factory SET factory_id = ? WHERE singleton = 1",
+                (factory["id"],),
+            )
+            self._event(connection, factory["id"], actor, "factory.selected")
+            return self._factory_view(connection, factory)
+
+    def _factory_status(
+        self,
+        status: str,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None,
+        actor: str,
+    ) -> dict[str, Any]:
+        target = data.get("id") or factory_id
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, target, allow_archived=status == "archived")
+            connection.execute(
+                "UPDATE factories SET status = ?, updated_at = ? WHERE id = ?",
+                (status, utc_now(), factory["id"]),
+            )
+            self._event(connection, factory["id"], actor, f"factory.{status}")
+            if status == "archived":
+                connection.execute(
+                    "UPDATE selected_factory SET factory_id = NULL WHERE singleton = 1 AND factory_id = ?",
+                    (factory["id"],),
+                )
+            updated = connection.execute(
+                "SELECT * FROM factories WHERE id = ?", (factory["id"],)
+            ).fetchone()
+            return self._factory_view(connection, updated)
+
+    def factory_pause(self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any) -> dict[str, Any]:
+        return self._factory_status("paused", data, factory_id=factory_id, actor=actor)
+
+    def factory_resume(self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any) -> dict[str, Any]:
+        return self._factory_status("active", data, factory_id=factory_id, actor=actor)
+
+    def factory_archive(self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any) -> dict[str, Any]:
+        return self._factory_status("archived", data, factory_id=factory_id, actor=actor)
+
+    def _repo_add(
+        self,
+        connection: sqlite3.Connection,
+        factory_id: str,
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw_path = str(data.get("path", "")).strip()
+        if not raw_path:
+            raise ServiceError("repository path is required")
+        path = Path(raw_path).expanduser()
+        try:
+            resolved = path.resolve(strict=True)
+        except FileNotFoundError as error:
+            raise ServiceError(f"repository path does not exist: {path}") from error
+        if not resolved.is_dir():
+            raise ServiceError(f"repository path is not a directory: {resolved}")
+        repo_id = _id("repo")
+        branch = str(data.get("default_branch", "main"))
+        try:
+            connection.execute(
+                """
+                INSERT INTO factory_repos(id, factory_id, path, default_branch, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (repo_id, factory_id, str(resolved), branch, utc_now()),
+            )
+        except sqlite3.IntegrityError as error:
+            raise ServiceError(f"repository already exists in this factory: {resolved}") from error
+        return {"id": repo_id, "path": str(resolved), "default_branch": branch}
+
+    def repo_add(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            repo = self._repo_add(connection, factory["id"], data)
+            self._event(connection, factory["id"], actor, "repo.added", data=repo)
+            return repo
+
+    def fs_browse(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        """List the sub-directories of a directory so the UI can offer a folder chooser."""
+        path = Path(data.get("path") or Path.home()).expanduser().resolve()
+        if not path.is_dir():
+            raise ServiceError(f"not a directory: {path}")
+        dirs = []
+        try:
+            for entry in sorted(path.iterdir(), key=lambda item: item.name.lower()):
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                dirs.append({"name": entry.name, "path": str(entry), "git": (entry / ".git").exists()})
+        except PermissionError:
+            raise ServiceError(f"cannot read {path}") from None
+        result: dict[str, Any] = {
+            "path": str(path), "parent": str(path.parent) if path.parent != path else None,
+            "home": str(Path.home()), "git": (path / ".git").exists(), "dirs": dirs[:500],
+            "branches": [], "branch": None,
+        }
+        if result["git"]:
+            def git(*args: str) -> str:
+                done = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True, timeout=10)
+                return done.stdout.strip() if done.returncode == 0 else ""
+            result["branches"] = [name for name in git("branch", "--format=%(refname:short)").splitlines() if name]
+            result["branch"] = git("symbolic-ref", "--short", "HEAD") or None
+        return result
+
+    def repo_list(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT id, path, default_branch, created_at FROM factory_repos WHERE factory_id = ? ORDER BY path",
+                    (factory["id"],),
+                )
+            ]
+
+    def repo_remove(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        repo_id = data.get("id")
+        path = data.get("path")
+        if not repo_id and not path:
+            raise ServiceError("repository id or path is required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT id, path FROM factory_repos WHERE factory_id = ? AND (id = ? OR path = ?)",
+                (factory["id"], repo_id, path),
+            ).fetchone()
+            if row is None:
+                raise ServiceError("repository not found in this factory")
+            connection.execute("DELETE FROM factory_repos WHERE id = ?", (row["id"],))
+            self._event(connection, factory["id"], actor, "repo.removed", data=dict(row))
+            return dict(row)
+
+    def role_defaults(self, data: dict[str, Any], **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            return [
+                self._role_view(row)
+                for row in connection.execute(
+                    "SELECT * FROM roles WHERE factory_id IS NULL AND active = 1 ORDER BY name"
+                )
+            ]
+
+    def _role_view(self, row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["permissions"] = _load(result.pop("permissions_json"))
+        result["stages"] = _load(result.pop("stages_json"))
+        if result.get("factory_id"):
+            with self.db.connect() as connection:
+                selected = connection.execute(
+                    "SELECT model_id FROM factory_models WHERE factory_id = ? AND role_name = ?",
+                    (result["factory_id"], result["name"]),
+                ).fetchone()
+            result["selected_model"] = selected["model_id"] if selected else None
+            with self.db.connect() as connection:
+                chosen = connection.execute(
+                    "SELECT harness_id FROM factory_role_harness WHERE factory_id = ? AND role_name = ?",
+                    (result["factory_id"], result["name"]),
+                ).fetchone()
+            result["selected_harness"] = chosen["harness_id"] if chosen else None
+            with self.db.connect() as connection:
+                effort = connection.execute(
+                    "SELECT effort FROM factory_role_effort WHERE factory_id = ? AND role_name = ?",
+                    (result["factory_id"], result["name"]),
+                ).fetchone()
+            result["selected_effort"] = effort["effort"] if effort else None
+        return result
+
+    def role_list(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            rows = connection.execute(
+                "SELECT * FROM roles WHERE factory_id = ? AND active = 1 ORDER BY name, version DESC",
+                (factory["id"],),
+            )
+            return [self._role_view(row) for row in rows]
+
+    def role_show(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        name = data.get("name")
+        if not name:
+            raise ServiceError("role name is required")
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT * FROM roles WHERE factory_id = ? AND name = ? AND active = 1 ORDER BY version DESC LIMIT 1",
+                (factory["id"], name),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"role not found: {name}")
+            return self._role_view(row)
+
+    def role_history(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> list[dict[str, Any]]:
+        name, scope = data.get("name"), data.get("scope", "factory")
+        if not isinstance(name, str) or not name.strip():
+            raise ServiceError("role name is required")
+        if scope not in ("factory", "installation"):
+            raise ServiceError("role scope must be factory or installation")
+        with self.db.connect() as connection:
+            target = self._factory(connection, factory_id, allow_archived=True)["id"] if scope == "factory" else None
+            rows = connection.execute(
+                "SELECT * FROM roles WHERE factory_id IS ? AND name = ? ORDER BY version",
+                (target, name),
+            ).fetchall()
+            if not rows:
+                raise ServiceError(f"role not found: {name}")
+            return [self._role_view(row) for row in rows]
+
+    def role_diff(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        from_version, to_version = data.get("from_version"), data.get("to_version")
+        if type(from_version) is not int or type(to_version) is not int or from_version < 1 or to_version < 1:
+            raise ServiceError("role versions must be positive integers")
+        history = self.role_history(data, factory_id=factory_id)
+        versions = {role["version"]: role for role in history}
+        if from_version not in versions or to_version not in versions:
+            raise ServiceError("role version not found")
+        before, after = versions[from_version], versions[to_version]
+        fields = ("instructions", "permissions", "stages", "default_model", "permission_mode")
+        return {
+            "name": data["name"], "scope": data.get("scope", "factory"),
+            "from_version": from_version, "to_version": to_version,
+            "changes": {field: {"from": before[field], "to": after[field]}
+                        for field in fields if before[field] != after[field]},
+        }
+
+    def role_create(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        name = str(data.get("name", "")).strip()
+        if not name:
+            raise ServiceError("role name is required")
+        instructions = str(data.get("instructions", "")).strip()
+        if not instructions:
+            raise ServiceError("role instructions are required")
+        permissions = data.get("permissions", [])
+        stages = data.get("stages", [])
+        self._validate_role_patch({key: data[key] for key in ("permissions", "stages", "default_model", "permission_mode") if key in data})
+        if not isinstance(permissions, list) or not isinstance(stages, list):
+            raise ServiceError("role permissions and stages must be lists")
+        now = utc_now()
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            existing = connection.execute(
+                "SELECT MAX(version) FROM roles WHERE factory_id = ? AND name = ?",
+                (factory["id"], name),
+            ).fetchone()[0]
+            version = int(existing or 0) + 1
+            role_id = _id("role")
+            connection.execute(
+                """
+                INSERT INTO roles(
+                    id, factory_id, name, version, instructions, permissions_json,
+                    default_model, permission_mode, stages_json, source, active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'factory', 1, ?)
+                """,
+                (
+                    role_id,
+                    factory["id"],
+                    name,
+                    version,
+                    instructions,
+                    _dump(permissions),
+                    data.get("default_model"),
+                    data.get("permission_mode"),
+                    _dump(stages),
+                    now,
+                ),
+            )
+            self._event(connection, factory["id"], actor, "role.created", data={"name": name, "version": version})
+            row = connection.execute("SELECT * FROM roles WHERE id = ?", (role_id,)).fetchone()
+            return self._role_view(row)
+
+    def role_update(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        name = data.get("name")
+        patch = data.get("patch", {})
+        scope = data.get("scope", "factory")
+        if not name or not isinstance(patch, dict):
+            raise ServiceError("role name and an update object are required")
+        if scope not in {"factory", "installation"}:
+            raise ServiceError("role scope must be factory or installation")
+        self._validate_role_patch(patch)
+        with self.db.transaction() as connection:
+            if scope == "factory":
+                factory = self._factory(connection, factory_id)
+                target_factory = factory["id"]
+            else:
+                target_factory = None
+                selected = connection.execute(
+                    "SELECT factory_id FROM selected_factory WHERE singleton = 1"
+                ).fetchone()
+                selected_id = factory_id or (selected["factory_id"] if selected else None)
+                factory = self._factory(connection, selected_id) if selected_id else None
+            current = connection.execute(
+                "SELECT * FROM roles WHERE factory_id IS ? AND name = ? AND active = 1 ORDER BY version DESC LIMIT 1",
+                (target_factory, name),
+            ).fetchone()
+            if current is None:
+                raise ServiceError(f"role not found: {name}")
+            instructions = patch.get("instructions", current["instructions"])
+            permissions = patch.get("permissions", _load(current["permissions_json"]))
+            stages = patch.get("stages", _load(current["stages_json"]))
+            model = patch.get("default_model", current["default_model"])
+            permission_mode = patch.get("permission_mode", current["permission_mode"])
+            version = current["version"] + 1
+            connection.execute("UPDATE roles SET active = 0 WHERE id = ?", (current["id"],))
+            role_id = _id("role")
+            source = f"installation-default@v{version}" if scope == "installation" else "factory"
+            connection.execute(
+                """
+                INSERT INTO roles(
+                    id, factory_id, name, version, instructions, permissions_json,
+                    default_model, permission_mode, stages_json, source, active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    role_id,
+                    target_factory,
+                    name,
+                    version,
+                    instructions,
+                    _dump(permissions),
+                    model,
+                    permission_mode,
+                    _dump(stages),
+                    source,
+                    utc_now(),
+                ),
+            )
+            if scope == "installation" and factory is not None:
+                self._event(
+                    connection,
+                    factory["id"],
+                    actor,
+                    "role.default_updated",
+                    data={"name": name, "version": version},
+                )
+            elif scope == "factory":
+                self._event(
+                    connection,
+                    factory["id"],
+                    actor,
+                    "role.updated",
+                    data={"name": name, "version": version},
+                )
+            row = connection.execute("SELECT * FROM roles WHERE id = ?", (role_id,)).fetchone()
+            return self._role_view(row)
+
+    def role_retire(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        name = data.get("name")
+        if not name:
+            raise ServiceError("role name is required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT * FROM roles WHERE factory_id = ? AND name = ? AND active = 1 ORDER BY version DESC LIMIT 1",
+                (factory["id"], name),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"role not found: {name}")
+            connection.execute("UPDATE roles SET active = 0 WHERE id = ?", (row["id"],))
+            self._event(connection, factory["id"], actor, "role.retired", data={"name": name})
+            return self._role_view(connection.execute("SELECT * FROM roles WHERE id = ?", (row["id"],)).fetchone())
+
+    def pipeline_show(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            return [
+                {**dict(row), "gates": _load(row["gates_json"])}
+                for row in connection.execute(
+                    "SELECT * FROM pipeline_stages WHERE factory_id = ? ORDER BY position",
+                    (factory["id"],),
+                )
+            ]
+
+    def pipeline_set(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        stages = self._pipeline_items(data.get("stages"))
+        names = [item["name"] for item in stages]
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            occupied = {
+                row["stage"] for row in connection.execute(
+                    "SELECT DISTINCT stage FROM tasks WHERE factory_id = ?", (factory["id"],)
+                )
+            }
+            if occupied - set(names):
+                raise ServiceError(
+                    f"cannot remove stages containing tasks: {', '.join(sorted(occupied - set(names)))}"
+                )
+            connection.execute("DELETE FROM pipeline_stages WHERE factory_id = ?", (factory["id"],))
+            for position, item in enumerate(stages):
+                connection.execute(
+                    "INSERT INTO pipeline_stages(id, factory_id, name, position, gates_json) VALUES (?, ?, ?, ?, ?)",
+                    (_id("stage"), factory["id"], names[position], position, _dump(item.get("gates", {}))),
+                )
+            self._event(connection, factory["id"], actor, "pipeline.updated", data={"stages": names})
+            return [
+                {**dict(row), "gates": _load(row["gates_json"])}
+                for row in connection.execute(
+                    "SELECT * FROM pipeline_stages WHERE factory_id = ? ORDER BY position",
+                    (factory["id"],),
+                )
+            ]
+
+    def harness_list(self, data: dict[str, Any], **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            return [
+                {
+                    **dict(row),
+                    "args": _load(row["args_json"]),
+                    "env_allowlist": _load(row["env_allowlist_json"]),
+                    "supports": _load(row["supports_json"]),
+                    "authority": _load(row["authority_json"]),
+                    "installed": bool(row["installed"]),
+                    "healthy": bool(row["healthy"]),
+                }
+                for row in connection.execute(
+                    "SELECT * FROM harnesses ORDER BY priority, id"
+                )
+            ]
+
+    def _harness_fields(self, data: dict[str, Any], *, creating: bool) -> dict[str, Any]:
+        fields = {"kind", "command", "args", "env_allowlist", "authority", "priority", "native_resume_template"}
+        if not isinstance(data, dict) or set(data) - fields or (not data and not creating):
+            raise ServiceError("invalid harness fields")
+        values = dict(data)
+        if creating:
+            values = {
+                "kind": "acp", "args": [], "env_allowlist": [], "authority": {},
+                "priority": 100, "native_resume_template": None, **values,
+            }
+        if "kind" in values and values["kind"] not in ("acp", "cli-claude", "cli-codex", "xkodr-app-server"):
+            raise ServiceError("harness kind must be acp, cli-claude, cli-codex, or xkodr-app-server")
+        if "command" in values and (not isinstance(values["command"], str) or not values["command"].strip()):
+            raise ServiceError("harness command is required")
+        if creating and "command" not in values:
+            raise ServiceError("harness command is required")
+        for key in ("args", "env_allowlist"):
+            if key in values and (
+                not isinstance(values[key], list)
+                or any(not isinstance(item, str) or not item for item in values[key])
+            ):
+                raise ServiceError(f"harness {key} must be a list of non-empty strings")
+        if "authority" in values and not isinstance(values["authority"], dict):
+            raise ServiceError("harness authority must be an object")
+        if "priority" in values and (type(values["priority"]) is not int or values["priority"] < 0):
+            raise ServiceError("harness priority must be a non-negative integer")
+        if "native_resume_template" in values and values["native_resume_template"] is not None and (
+            not isinstance(values["native_resume_template"], str) or "{session_id}" not in values["native_resume_template"]
+        ):
+            raise ServiceError("native resume template must include {session_id}, or be null")
+        return values
+
+    def harness_create(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        harness_id = data.get("id")
+        if not isinstance(harness_id, str) or not harness_id.strip():
+            raise ServiceError("harness id is required")
+        values = self._harness_fields({key: value for key, value in data.items() if key != "id"}, creating=True)
+        now = utc_now()
+        with self.db.transaction() as connection:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                        supports_json, authority_json, priority, installed, healthy,
+                        native_resume_template, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, '{}', ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (harness_id, values["kind"], values["command"], _dump(values["args"]),
+                     _dump(values["env_allowlist"]), _dump(values["authority"]), values["priority"],
+                     int(shutil.which(values["command"]) is not None), values["native_resume_template"], now, now),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ServiceError(f"harness already exists: {harness_id}") from error
+            return next(item for item in self.harness_list({}) if item["id"] == harness_id)
+
+    def harness_update(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        harness_id = data.get("id")
+        if not isinstance(harness_id, str) or not harness_id:
+            raise ServiceError("harness id is required")
+        values = self._harness_fields(data.get("patch"), creating=False)
+        with self.db.transaction() as connection:
+            current = connection.execute("SELECT * FROM harnesses WHERE id = ?", (harness_id,)).fetchone()
+            if current is None:
+                raise ServiceError(f"harness not found: {harness_id}")
+            mapping = {"args": "args_json", "env_allowlist": "env_allowlist_json", "authority": "authority_json"}
+            updates = {mapping.get(key, key): _dump(value) if key in mapping else value for key, value in values.items()}
+            launch_fields = {"kind", "command", "args_json", "env_allowlist_json", "authority_json", "native_resume_template"}
+            changed = any(key in launch_fields and current[key] != value for key, value in updates.items())
+            if changed:
+                updates["supports_json"] = "{}"
+                updates["healthy"] = 0
+                updates["installed"] = int(shutil.which(values.get("command", current["command"])) is not None)
+            assignments = ", ".join(f"{key} = ?" for key in updates)
+            connection.execute(
+                f"UPDATE harnesses SET {assignments}, updated_at = ? WHERE id = ?",
+                (*updates.values(), utc_now(), harness_id),
+            )
+            return next(item for item in self.harness_list({}) if item["id"] == harness_id)
+
+    def harness_remove(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        harness_id = data.get("id")
+        if not isinstance(harness_id, str) or not harness_id:
+            raise ServiceError("harness id is required")
+        with self.db.transaction() as connection:
+            row = next((item for item in self.harness_list({}) if item["id"] == harness_id), None)
+            if row is None:
+                raise ServiceError(f"harness not found: {harness_id}")
+            if any(connection.execute(query, (harness_id,)).fetchone() for query in (
+                "SELECT 1 FROM models WHERE harness_id = ?",
+                "SELECT 1 FROM members WHERE harness_id = ?",
+                "SELECT 1 FROM runs WHERE harness_id = ?",
+            )):
+                raise ServiceError("harness is referenced by models, members, or runs")
+            connection.execute("DELETE FROM harnesses WHERE id = ?", (harness_id,))
+            return row
+
+    def harness_detect(self, data: dict[str, Any], **_: Any) -> list[dict[str, Any]]:
+        # Discovery is intentionally limited to documented ACP entry points.
+        # It never probes Xkodr's test-only mock or reads any harness credentials.
+        candidates = (
+            ("xkodr", "acp", "xkodr-acp", [], 0),
+            ("codex", "cli-codex", "codex", [], 1),
+            ("claude", "cli-claude", "claude", [], 2),
+            ("cursor", "acp", "cursor-agent", ["acp"], 3),
+            ("gemini", "acp", "gemini", ["--acp"], 4),
+        )
+        detected: list[dict[str, Any]] = []
+        with self.db.transaction() as connection:
+            for harness_id, kind, command, args, priority in candidates:
+                existing = connection.execute(
+                    "SELECT * FROM harnesses WHERE id = ?", (harness_id,)
+                ).fetchone()
+                if existing is not None:
+                    executable = shutil.which(existing["command"])
+                    if kind == "cli-codex" and (best := _best_codex(executable)) and best != existing["command"]:
+                        # Only repoint auto-detected paths, and make the harness prove itself again.
+                        if existing["command"] in (shutil.which("codex"), *CODEX_APP_BINARIES):
+                            supports = _load(existing["supports_json"], {})
+                            supports["native_resume_verified"] = False
+                            connection.execute(
+                                """UPDATE harnesses SET command = ?, native_resume_template = ?, healthy = 0,
+                                   supports_json = ?, updated_at = ? WHERE id = ?""",
+                                (best, resume_template(kind, shlex.quote(best)), _dump(supports), utc_now(), harness_id),
+                            )
+                            existing = connection.execute("SELECT * FROM harnesses WHERE id = ?", (harness_id,)).fetchone()
+                            executable = best
+                    if executable is None:
+                        connection.execute(
+                            "UPDATE harnesses SET installed = 0, healthy = 0, supports_json = '{}', updated_at = ? WHERE id = ?",
+                            (utc_now(), harness_id),
+                        )
+                        continue
+                    connection.execute(
+                        "UPDATE harnesses SET installed = 1, updated_at = ? WHERE id = ?",
+                        (utc_now(), harness_id),
+                    )
+                    detected.append({
+                        "id": harness_id, "command": existing["command"],
+                        "args": _load(existing["args_json"]), "installed": True,
+                        "healthy": bool(existing["healthy"]),
+                        "native_resume": _load(existing["supports_json"], {}).get("native_resume", False),
+                    })
+                    continue
+                executable = _best_codex() if kind == "cli-codex" else shutil.which(command)
+                if executable is None:
+                    continue
+                cli = kind in CLI_KINDS
+                xkodr = harness_id == "xkodr"
+                supports = {
+                    "mcp_stdio": True,
+                    "resume": cli or xkodr,
+                    "native_resume": cli or xkodr,
+                    "native_resume_verified": False,
+                }
+                now = utc_now()
+                connection.execute(
+                    """
+                    INSERT INTO harnesses(
+                        id, kind, command, args_json, env_allowlist_json, supports_json,
+                        authority_json, priority, installed, healthy, native_resume_template,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, '{}', ?, 1, 0, ?, ?, ?)
+                    """,
+                    (
+                        harness_id,
+                        kind,
+                        executable,
+                        _dump(args),
+                        _dump([*CLI_ENV_ALLOWLIST, "XKODR_HOME"] if cli or xkodr else []),
+                        _dump(supports),
+                        priority,
+                        resume_template(kind, shlex.quote(executable)) if cli else (
+                            _xkodr_resume_template(executable) if xkodr else None),
+                        now,
+                        now,
+                    ),
+                )
+                detected.append(
+                    {
+                        "id": harness_id,
+                        "command": executable,
+                        "args": args,
+                        "installed": True,
+                        "healthy": False,
+                        "native_resume": supports["native_resume"],
+                    }
+                )
+        for item in detected:
+            try:
+                self.harness_refresh_models({"id": item["id"]})
+            except ServiceError:
+                pass
+        return detected
+
+    def harness_priority(
+        self,
+        data: dict[str, Any],
+        *,
+        actor: str = "user",
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        order = data.get("order")
+        if not isinstance(order, list) or not order:
+            raise ServiceError("harness priority order must be a list of harness ids")
+        with self.db.transaction() as connection:
+            for priority, harness_id in enumerate(order):
+                connection.execute(
+                    "UPDATE harnesses SET priority = ?, updated_at = ? WHERE id = ?",
+                    (priority, utc_now(), harness_id),
+                )
+            connection.execute(
+                """
+                INSERT INTO installation_settings(key, value_json, updated_at)
+                VALUES ('harness_priority', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (_dump(order), utc_now()),
+            )
+            for row in connection.execute("SELECT factory_id FROM factories WHERE status <> 'archived'"):
+                self._event(connection, row["factory_id"], actor, "harness.priority_updated", data={"order": order})
+        return self.harness_list({})
+
+    def harness_refresh_models(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        """Read each harness's own model list. This is the only way models enter the catalog."""
+        wanted = data.get("id")
+        harnesses = [item for item in self.harness_list({}) if item["installed"] and (not wanted or item["id"] == wanted)]
+        if wanted and not harnesses:
+            raise ServiceError(f"harness is not installed: {wanted}")
+        report: dict[str, Any] = {}
+        for harness in harnesses:
+            try:
+                found = discover(harness["kind"], harness["command"], harness["args"], harness["env_allowlist"])
+                ids = [
+                    self.model_register({
+                        "harness_id": harness["id"], "provider_model": item["provider_model"],
+                        "provider": item["provider"], "cost_class": "subscription",
+                    })["id"]
+                    for item in found
+                ]
+                efforts = {item["provider_model"]: item.get("efforts", []) for item in found}
+            except Exception as error:  # discovery runs third-party CLIs; one harness must not break the rest
+                report[harness["id"]] = {"error": f"{type(error).__name__}: {error}"}
+                continue
+            with self.db.transaction() as connection:
+                row = connection.execute("SELECT supports_json FROM harnesses WHERE id = ?", (harness["id"],)).fetchone()
+                supports = _load(row["supports_json"], {})
+                supports["efforts"] = efforts
+                connection.execute("UPDATE harnesses SET supports_json = ? WHERE id = ?", (_dump(supports), harness["id"]))
+            with self.db.transaction() as connection:
+                for row in connection.execute("SELECT id FROM models WHERE harness_id = ?", (harness["id"],)).fetchall():
+                    if row["id"] in ids:
+                        continue
+                    if not any(connection.execute(query, (row["id"],)).fetchone() for query in (
+                        "SELECT 1 FROM factory_models WHERE model_id = ?", "SELECT 1 FROM members WHERE model_id = ?",
+                        "SELECT 1 FROM runs WHERE model_id = ?", "SELECT 1 FROM roles WHERE default_model = ?",
+                    )):
+                        connection.execute("DELETE FROM models WHERE id = ?", (row["id"],))
+            report[harness["id"]] = {"models": ids}
+        return report
+
+    def harness_default(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        """Installation default harness; null means highest-priority verified harness."""
+        with self.db.transaction() as connection:
+            if "id" in data:
+                value = data["id"]
+                if value in (None, "", "auto"):
+                    connection.execute("DELETE FROM installation_settings WHERE key = 'default_harness'")
+                else:
+                    if connection.execute("SELECT 1 FROM harnesses WHERE id = ?", (value,)).fetchone() is None:
+                        raise ServiceError(f"harness not found: {value}")
+                    connection.execute(
+                        """INSERT INTO installation_settings(key, value_json, updated_at) VALUES ('default_harness', ?, ?)
+                           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at""",
+                        (_dump(value), utc_now()),
+                    )
+            row = connection.execute("SELECT value_json FROM installation_settings WHERE key = 'default_harness'").fetchone()
+            return {"default_harness": _load(row["value_json"]) if row else None}
+
+    def _restart_supervisor(self, factory_id: str, actor: str) -> None:
+        """Stop the factory's running (non-attached) supervisor and start it again with the new settings, resuming its session unless the harness changed.
+
+        The stopped member keeps its native session, so it can still be resumed from its harness.
+        """
+        with self.db.connect() as connection:
+            factory = connection.execute("SELECT status FROM factories WHERE id = ?", (factory_id,)).fetchone()
+            managed = connection.execute("SELECT 1 FROM factory_bootstrap WHERE factory_id = ?", (factory_id,)).fetchone()
+            running = [row["id"] for row in connection.execute(
+                """SELECT m.id FROM members m JOIN roles r ON r.id = m.role_id
+                   WHERE m.factory_id = ? AND r.name = 'supervisor' AND m.status NOT IN ('failed', 'stopped')
+                     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached')""",
+                (factory_id,))]
+        if factory is None or factory["status"] != "active" or managed is None:
+            return
+        with self.db.transaction() as connection:
+            connection.execute("SAVEPOINT restart_supervisor")
+            for member_id in running:
+                self.member_stop({"id": member_id}, factory_id=factory_id, actor=actor)
+            previous = connection.execute(
+                """SELECT m.harness_id, m.session_ref, m.native_session_ref FROM members m JOIN roles r ON r.id = m.role_id
+                   WHERE m.factory_id = ? AND r.name = 'supervisor' AND m.session_ref IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached')
+                   ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1""",
+                (factory_id,)).fetchone()
+            connection.execute("UPDATE factory_bootstrap SET member_id = NULL, reason = NULL WHERE factory_id = ?", (factory_id,))
+            self._bootstrap_supervisor(connection, factory_id, actor)
+            fresh = connection.execute("SELECT member_id, reason FROM factory_bootstrap WHERE factory_id = ?", (factory_id,)).fetchone()
+            reason = fresh["reason"]
+            if previous and not reason and fresh["member_id"]:
+                # Only a different harness needs a new session; otherwise the supervisor resumes its own.
+                connection.execute(
+                    "UPDATE members SET session_ref = ?, native_session_ref = ? WHERE id = ? AND harness_id = ?",
+                    (previous["session_ref"], previous["native_session_ref"], fresh["member_id"], previous["harness_id"]),
+                )
+            if reason:
+                # The new supervisor cannot start: keep the old one running rather than leave the factory without.
+                connection.execute("ROLLBACK TO restart_supervisor")
+                connection.execute("RELEASE restart_supervisor")
+                raise ServiceError(f"supervisor not restarted, the current one keeps running: {reason}")
+            connection.execute("RELEASE restart_supervisor")
+
+    def factory_supervisor_restart(
+        self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any
+    ) -> dict[str, Any]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, data.get("id") or factory_id)
+        self._restart_supervisor(factory["id"], actor)
+        return self.factory_show({"id": factory["id"]})
+
+    def role_configure(
+        self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", restart: bool = True, **_: Any
+    ) -> dict[str, Any]:
+        """Set a role's harness and model for this factory. "default" or null clears the override."""
+        name = data.get("name") or data.get("role")
+        if not name:
+            raise ServiceError("role name is required")
+        clear = (None, "", "default")
+        def settings() -> tuple[Any, ...]:
+            view = self.role_show({"name": name}, factory_id=factory_id)
+            return view.get("selected_harness"), view.get("selected_model"), view.get("selected_effort")
+
+        before = settings() if restart and name == "supervisor" else None
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            if connection.execute(
+                "SELECT 1 FROM roles WHERE factory_id = ? AND name = ? AND active = 1", (factory["id"], name)
+            ).fetchone() is None:
+                raise ServiceError(f"role not found: {name}")
+            harness = data["harness"] if "harness" in data else None
+            model = data["model"] if "model" in data else None
+            if "harness" in data and harness not in clear:
+                if connection.execute("SELECT 1 FROM harnesses WHERE id = ?", (harness,)).fetchone() is None:
+                    raise ServiceError(f"harness not found: {harness}")
+            if "model" in data and model not in clear:
+                row = connection.execute("SELECT harness_id FROM models WHERE id = ?", (model,)).fetchone()
+                if row is None:
+                    raise ServiceError(f"model not found: {model}; models come from `xpedtr harness refresh-models`")
+                current = harness if "harness" in data else (
+                    connection.execute("SELECT harness_id FROM factory_role_harness WHERE factory_id = ? AND role_name = ?",
+                                       (factory["id"], name)).fetchone() or {"harness_id": None})["harness_id"]
+                if harness in clear and "harness" in data:
+                    raise ServiceError("a model requires a harness; set both or neither")
+                if current and current != row["harness_id"]:
+                    raise ServiceError(f"model {model} belongs to harness {row['harness_id']}, not {current}")
+                if not current:
+                    harness, data = row["harness_id"], {**data, "harness": row["harness_id"]}
+            if "harness" in data:
+                if harness in clear:
+                    connection.execute("DELETE FROM factory_role_harness WHERE factory_id = ? AND role_name = ?", (factory["id"], name))
+                    if "model" not in data:
+                        connection.execute("DELETE FROM factory_models WHERE factory_id = ? AND role_name = ?", (factory["id"], name))
+                else:
+                    connection.execute(
+                        """INSERT INTO factory_role_harness(factory_id, role_name, harness_id) VALUES (?, ?, ?)
+                           ON CONFLICT(factory_id, role_name) DO UPDATE SET harness_id = excluded.harness_id""",
+                        (factory["id"], name, harness),
+                    )
+                    kept = connection.execute(
+                        "SELECT m.harness_id FROM factory_models f JOIN models m ON m.id = f.model_id WHERE f.factory_id = ? AND f.role_name = ?",
+                        (factory["id"], name),
+                    ).fetchone()
+                    if kept and kept["harness_id"] != harness and "model" not in data:
+                        connection.execute("DELETE FROM factory_models WHERE factory_id = ? AND role_name = ?", (factory["id"], name))
+            if "model" in data:
+                if model in clear:
+                    connection.execute("DELETE FROM factory_models WHERE factory_id = ? AND role_name = ?", (factory["id"], name))
+                else:
+                    connection.execute(
+                        """INSERT INTO factory_models(factory_id, role_name, model_id) VALUES (?, ?, ?)
+                           ON CONFLICT(factory_id, role_name) DO UPDATE SET model_id = excluded.model_id""",
+                        (factory["id"], name, model),
+                    )
+            if "effort" not in data and ("harness" in data or "model" in data):
+                connection.execute("DELETE FROM factory_role_effort WHERE factory_id = ? AND role_name = ?", (factory["id"], name))
+            if "effort" in data:
+                if data["effort"] in clear:
+                    connection.execute("DELETE FROM factory_role_effort WHERE factory_id = ? AND role_name = ?", (factory["id"], name))
+                else:
+                    chosen_model = connection.execute(
+                        "SELECT m.provider_model, m.harness_id FROM factory_models f JOIN models m ON m.id = f.model_id WHERE f.factory_id = ? AND f.role_name = ?",
+                        (factory["id"], name)).fetchone()
+                    chosen_harness = connection.execute(
+                        "SELECT harness_id FROM factory_role_harness WHERE factory_id = ? AND role_name = ?", (factory["id"], name)).fetchone()
+                    allowed = self._effort_levels(
+                        connection, chosen_model["harness_id"] if chosen_model else (chosen_harness["harness_id"] if chosen_harness else None),
+                        chosen_model["provider_model"] if chosen_model else None)
+                    if data["effort"] not in allowed:
+                        raise ServiceError(
+                            f"effort {data['effort']!r} is not offered here; offered: {', '.join(allowed) or 'none'} "
+                            "(read from the harness: `xpedtr harness refresh-models`)")
+                    connection.execute(
+                        """INSERT INTO factory_role_effort(factory_id, role_name, effort) VALUES (?, ?, ?)
+                           ON CONFLICT(factory_id, role_name) DO UPDATE SET effort = excluded.effort""",
+                        (factory["id"], name, data["effort"]))
+            self._event(connection, factory["id"], actor, "role.configured", data={
+                "role": name, **({"harness": harness} if "harness" in data else {}), **({"model": model} if "model" in data else {}),
+                **({"effort": data["effort"]} if "effort" in data else {}),
+            })
+        if before is not None and settings() != before:
+            self._restart_supervisor(factory["id"], actor)
+        return self.role_show({"name": name}, factory_id=factory["id"])
+
+    @staticmethod
+    def _effort_levels(connection: sqlite3.Connection, harness_id: str | None, provider_model: str | None) -> list[str]:
+        """Effort levels the harness reported: for one model, else the union over the harness (or all harnesses)."""
+        rows = connection.execute(
+            "SELECT supports_json FROM harnesses" + (" WHERE id = ?" if harness_id else ""), (harness_id,) if harness_id else ()
+        ).fetchall()
+        levels: list[str] = []
+        for row in rows:
+            efforts = _load(row["supports_json"], {}).get("efforts", {})
+            for model, values in efforts.items():
+                if provider_model is None or model == provider_model:
+                    levels.extend(value for value in values if value not in levels)
+        return levels
+
+    def harness_test(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        harness_id = data.get("id")
+        if not harness_id:
+            raise ServiceError("harness id is required")
+        with self.db.connect() as connection:
+            row = connection.execute("SELECT * FROM harnesses WHERE id = ?", (harness_id,)).fetchone()
+        if row is None or not row["installed"]:
+            raise ServiceError(f"harness is not installed: {harness_id}")
+        snapshot = dict(row)
+        verified: bool | None = None
+        if snapshot["kind"] in CLI_KINDS:
+            model = data.get("model") or None
+            if model is not None and not isinstance(model, str):
+                raise ServiceError("invalid model")
+            with tempfile.TemporaryDirectory(prefix="xpedtr-harness-test-") as workdir:
+                error = verify_native_continuation(
+                    snapshot["kind"], snapshot["command"], _load(snapshot["args_json"]),
+                    _load(snapshot["env_allowlist_json"]), model, workdir=workdir,
+                )
+            capabilities, verified = {"mcp_stdio": True, "resume": True, "native_resume": True}, error is None
+        else:
+            fallback_model = None
+            capabilities, error = probe_initialize(
+                snapshot["command"], _load(snapshot["args_json"]), _load(snapshot["env_allowlist_json"])
+            )
+            model = data.get("model") or None
+            if error is None and snapshot["native_resume_template"]:
+                provider = data.get("provider")
+                if (model is not None and not isinstance(model, str)) or (provider is not None and not isinstance(provider, str)):
+                    raise ServiceError("invalid model or provider")
+                def attempt(model: str | None, provider: str | None) -> str | None:
+                    with tempfile.TemporaryDirectory(prefix="xpedtr-harness-test-") as workdir:
+                        return verify_acp_native_continuation(
+                            snapshot["command"], _load(snapshot["args_json"]), _load(snapshot["env_allowlist_json"]),
+                            model, provider, snapshot["native_resume_template"], workdir=workdir,
+                        )
+                error = attempt(model, provider)
+                if error and model is None:
+                    # The harness's own default model may be unusable on this account; look for one that works.
+                    with self.db.connect() as connection:
+                        candidates = [dict(item) for item in connection.execute(
+                            "SELECT id, provider_model, provider FROM models WHERE harness_id = ? ORDER BY id", (harness_id,))]
+                    for candidate in candidates[:6]:
+                        if attempt(candidate["provider_model"], candidate["provider"]) is None:
+                            error, fallback_model = None, candidate["id"]
+                            break
+                verified = error is None
+        with self.db.transaction() as connection:
+            current = connection.execute("SELECT * FROM harnesses WHERE id = ?", (harness_id,)).fetchone()
+            compared = (
+                "kind", "command", "args_json", "env_allowlist_json", "authority_json",
+                "native_resume_template", "supports_json", "installed", "healthy", "updated_at",
+            )
+            if current is None or any(current[key] != snapshot[key] for key in compared):
+                raise ServiceError("harness changed during test; run it again")
+            supports = _load(current["supports_json"], {})
+            if capabilities is not None:
+                supports.update(capabilities)
+                if not capabilities["resume"]:
+                    supports["native_resume_verified"] = False
+            if verified is not None:
+                supports["native_resume_verified"] = verified
+            if snapshot["kind"] not in CLI_KINDS and model is None:
+                supports["fallback_model"] = fallback_model
+            supports["last_test"] = {
+                "at": utc_now(), "ok": error is None and bool(supports.get("native_resume_verified")),
+                "error": error or (None if supports.get("native_resume_verified") else "native session continuity has not been verified"),
+                "model": model if isinstance(model, str) else None,
+            }
+            connection.execute(
+                "UPDATE harnesses SET healthy = ?, supports_json = ?, updated_at = ? WHERE id = ?",
+                (int(error is None), _dump(supports), utc_now(), harness_id),
+            )
+            return {
+                "id": harness_id,
+                "installed": True,
+                "healthy": error is None,
+                "capabilities": supports,
+                "native_resumability_verified": bool(supports.get("native_resume_verified")),
+                "error": error if error else (
+                    None if supports.get("native_resume_verified") else "native session continuity has not been verified"
+                ),
+            }
+
+    def model_list(self, data: dict[str, Any], **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            supported = {row["id"]: _load(row["supports_json"], {}).get("efforts", {})
+                         for row in connection.execute("SELECT id, supports_json FROM harnesses")}
+            return [
+                {**dict(row), "efforts": supported.get(row["harness_id"], {}).get(row["provider_model"], [])}
+                for row in connection.execute(
+                    """
+                    SELECT m.*, h.id AS harness_name FROM models m
+                    JOIN harnesses h ON h.id = m.harness_id
+                    ORDER BY h.priority, m.id
+                    """
+                )
+            ]
+
+    def _model_fields(self, data: Any, *, creating: bool) -> dict[str, Any]:
+        fields = {"harness_id", "provider_model", "provider", "cost_class", "effort"}
+        if not isinstance(data, dict) or set(data) - fields or (not data and not creating):
+            raise ServiceError("invalid model fields")
+        values = dict(data)
+        if creating:
+            values.setdefault("effort", None)
+            if not {"harness_id", "provider_model", "cost_class"} <= values.keys():
+                raise ServiceError("model harness_id, provider_model, and cost_class are required")
+        for key in ("harness_id", "provider_model"):
+            if key in values and (not isinstance(values[key], str) or not values[key].strip()):
+                raise ServiceError(f"model {key} must be a non-empty string")
+        if "provider" in values and values["provider"] is not None and (
+            not isinstance(values["provider"], str) or not values["provider"].strip()
+        ):
+            raise ServiceError("model provider must be a non-empty string or null")
+        if "cost_class" in values and values["cost_class"] not in ("free-local", "subscription", "metered"):
+            raise ServiceError("model cost class must be free-local, subscription, or metered")
+        if "effort" in values and values["effort"] is not None and (
+            not isinstance(values["effort"], str) or not values["effort"].strip()
+        ):
+            raise ServiceError("model effort must be a non-empty string or null")
+        return values
+
+    def model_register(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        """Internal: record a model that a harness reported. Not exposed to users."""
+        harness_id = data["harness_id"]
+        model_id = data.get("id") or f"{harness_id}:{data['provider_model']}"
+        values = self._model_fields(
+            {key: data[key] for key in ("harness_id", "provider_model", "provider", "cost_class", "effort") if key in data},
+            creating=True,
+        )
+        with self.db.transaction() as connection:
+            if connection.execute("SELECT 1 FROM harnesses WHERE id = ?", (harness_id,)).fetchone() is None:
+                raise ServiceError(f"harness not found: {harness_id}")
+            existing = connection.execute(
+                "SELECT id FROM models WHERE harness_id = ? AND COALESCE(provider, '') = COALESCE(?, '') AND provider_model = ?",
+                (harness_id, values.get("provider"), values["provider_model"]),
+            ).fetchone()
+            if existing is None and values.get("provider"):
+                # A model first registered without a provider gets the one the harness now reports.
+                legacy = connection.execute(
+                    "SELECT id FROM models WHERE harness_id = ? AND provider IS NULL AND provider_model = ?",
+                    (harness_id, values["provider_model"]),
+                ).fetchone()
+                if legacy is not None:
+                    connection.execute("UPDATE models SET provider = ? WHERE id = ?", (values["provider"], legacy["id"]))
+                    existing = legacy
+            if existing is None:
+                connection.execute(
+                    "INSERT INTO models(id, harness_id, provider_model, provider, cost_class, effort) VALUES (?, ?, ?, ?, ?, ?)",
+                    (model_id, harness_id, values["provider_model"], values.get("provider"), values["cost_class"], values["effort"]),
+                )
+            else:
+                model_id = existing["id"]
+            return next(item for item in self.model_list({}) if item["id"] == model_id)
+
+    def model_select(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        role_name = data.get("role")
+        model_id = data.get("model")
+        if not role_name or not model_id:
+            raise ServiceError("role and model are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            model = connection.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            if model is None:
+                raise ServiceError(f"model not found: {model_id}")
+            decision = evaluate_model(_load(factory["policy_json"], {}), model_id, model["cost_class"])
+            if decision.outcome != "allow":
+                raise ServiceError(decision.reason)
+            role = connection.execute(
+                "SELECT * FROM roles WHERE factory_id = ? AND name = ? AND active = 1 ORDER BY version DESC LIMIT 1",
+                (factory["id"], role_name),
+            ).fetchone()
+            if role is None:
+                raise ServiceError(f"role not found: {role_name}")
+            connection.execute(
+                """
+                INSERT INTO factory_models(factory_id, role_name, model_id) VALUES (?, ?, ?)
+                ON CONFLICT(factory_id, role_name) DO UPDATE SET model_id = excluded.model_id
+                """,
+                (factory["id"], role_name, model_id),
+            )
+            self._event(connection, factory["id"], actor, "model.selected", data={"role": role_name, "model": model_id})
+            return {"factory_id": factory["id"], "role": role_name, "model": model_id}
+
+    def task_list(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            clauses = ["factory_id = ?"]
+            values: list[Any] = [factory["id"]]
+            for key in ("stage", "state", "assignee_id"):
+                if data.get(key):
+                    clauses.append(f"{key} = ?")
+                    values.append(data[key])
+            rows = connection.execute(
+                f"SELECT * FROM tasks WHERE {' AND '.join(clauses)} ORDER BY created_at, id",
+                values,
+            ).fetchall()
+            return [self._task_view(connection, row) for row in rows]
+
+    def _task_view(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["labels"] = _load(result.pop("labels_json"))
+        result["acceptance_criteria"] = _load(result.pop("acceptance_json"))
+        result["repo_ids"] = [
+            item[0]
+            for item in connection.execute("SELECT repo_id FROM task_repos WHERE task_id = ? ORDER BY repo_id", (row["id"],))
+        ]
+        result["depends_on"] = [
+            item[0]
+            for item in connection.execute("SELECT depends_on_id FROM task_dependencies WHERE task_id = ? ORDER BY depends_on_id", (row["id"],))
+        ]
+        return result
+
+    def task_show(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id = data.get("id")
+        if not task_id:
+            raise ServiceError("task id is required")
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT * FROM tasks WHERE factory_id = ? AND id = ?", (factory["id"], task_id)
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"task not found: {task_id}")
+            return self._task_view(connection, row)
+
+    def task_create(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        title = str(data.get("title", "")).strip()
+        if not title:
+            raise ServiceError("task title is required")
+        acceptance = data.get("acceptance_criteria", [])
+        labels = data.get("labels", [])
+        repos = data.get("repo_ids", [])
+        depends = data.get("depends_on", [])
+        if not isinstance(acceptance, list) or not isinstance(labels, list):
+            raise ServiceError("acceptance criteria and labels must be lists")
+        if not all(isinstance(item, str) and item.strip() for item in acceptance):
+            raise ServiceError("acceptance criteria must be non-empty strings")
+        task_id = _id("task")
+        now = utc_now()
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            initial_stage = connection.execute(
+                "SELECT gates_json FROM pipeline_stages WHERE factory_id = ? AND name = 'new'",
+                (factory["id"],),
+            ).fetchone()
+            if initial_stage and _load(initial_stage["gates_json"], {}).get("requires_acceptance") and not acceptance:
+                raise ServiceError("new requires at least one acceptance criterion")
+            parent_id = data.get("parent_id")
+            if parent_id and connection.execute(
+                "SELECT 1 FROM tasks WHERE factory_id = ? AND id = ?",
+                (factory["id"], parent_id),
+            ).fetchone() is None:
+                raise ServiceError(f"parent task not found in factory: {parent_id}")
+            connection.execute(
+                """
+                INSERT INTO tasks(
+                    id, factory_id, title, body, labels_json, acceptance_json,
+                    stage, state, parent_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'new', 'new', ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    factory["id"],
+                    title,
+                    str(data.get("body", "")),
+                    _dump(labels),
+                    _dump(acceptance),
+                    data.get("parent_id"),
+                    now,
+                    now,
+                ),
+            )
+            for repo_id in repos:
+                self._assert_factory_repo(connection, factory["id"], str(repo_id))
+                connection.execute("INSERT INTO task_repos(task_id, repo_id) VALUES (?, ?)", (task_id, repo_id))
+            for dependency in depends:
+                parent = connection.execute(
+                    "SELECT id FROM tasks WHERE factory_id = ? AND id = ?",
+                    (factory["id"], dependency),
+                ).fetchone()
+                if parent is None:
+                    raise ServiceError(f"dependency not found in factory: {dependency}")
+                connection.execute(
+                    "INSERT INTO task_dependencies(task_id, depends_on_id) VALUES (?, ?)",
+                    (task_id, dependency),
+                )
+            self._event(connection, factory["id"], actor, "task.created", task_id=task_id, data={"title": title})
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._task_view(connection, row)
+
+    def _assert_factory_repo(self, connection: sqlite3.Connection, factory_id: str, repo_id: str) -> None:
+        if connection.execute(
+            "SELECT 1 FROM factory_repos WHERE id = ? AND factory_id = ?", (repo_id, factory_id)
+        ).fetchone() is None:
+            raise ServiceError(f"repository does not belong to this factory: {repo_id}")
+
+    def task_claim(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        member_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id = data.get("id")
+        target_member = data.get("member_id") or member_id
+        if not task_id or not target_member:
+            raise ServiceError("task id and member id are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            member = connection.execute(
+                "SELECT id FROM members WHERE id = ? AND factory_id = ?",
+                (target_member, factory["id"]),
+            ).fetchone()
+            if member is None:
+                raise ServiceError(f"member not found in this factory: {target_member}")
+            task = connection.execute(
+                "SELECT * FROM tasks WHERE id = ? AND factory_id = ?",
+                (task_id, factory["id"]),
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            if task["state"] not in {"ready", "in_progress"}:
+                raise ServiceError("task must be ready or in progress before it can be claimed")
+            if task["assignee_id"] and task["assignee_id"] != target_member:
+                raise ServiceError("task is already assigned to another member")
+            if task["stage"] == "implement" and task["implementer_id"] and task["implementer_id"] != target_member:
+                raise ServiceError("task already has a different implementer")
+            if task["stage"] == "implement":
+                independent_stages = {
+                    row["name"] for row in connection.execute(
+                        "SELECT name, gates_json FROM pipeline_stages WHERE factory_id = ?", (factory["id"],)
+                    )
+                    if row["name"] in {"review", "verify"} or _load(row["gates_json"], {}).get("independent_member")
+                }
+                previous = connection.execute(
+                    "SELECT data_json FROM events WHERE factory_id = ? AND task_id = ? AND member_id = ? AND type = 'task.transitioned'",
+                    (factory["id"], task_id, target_member),
+                )
+                if target_member in (task["reviewer_id"], task["verifier_id"]) or any(
+                    _load(row["data_json"], {}).get("from") in independent_stages for row in previous
+                ):
+                    raise ServiceError("implementer must be a different member from an independent reviewer")
+            unfinished_dependency = connection.execute(
+                """
+                SELECT d.depends_on_id FROM task_dependencies d
+                JOIN tasks dependency ON dependency.id = d.depends_on_id
+                WHERE d.task_id = ? AND dependency.state <> 'done' LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            if unfinished_dependency is not None:
+                raise ServiceError(
+                    f"task dependency is not done: {unfinished_dependency['depends_on_id']}"
+                )
+            connection.execute(
+                """
+                UPDATE tasks SET assignee_id = ?,
+                    implementer_id = CASE WHEN stage = 'implement' THEN ? ELSE implementer_id END,
+                    updated_at = ? WHERE id = ?
+                """,
+                (target_member, target_member, utc_now(), task_id),
+            )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "task.claimed",
+                task_id=task_id,
+                member_id=target_member,
+            )
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    def task_update(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id = data.get("id")
+        patch = data.get("patch", {})
+        if not task_id or not isinstance(patch, dict):
+            raise ServiceError("task id and update object are required")
+        fields = {
+            "title": "title",
+            "body": "body",
+            "labels": "labels_json",
+            "acceptance_criteria": "acceptance_json",
+        }
+        if not patch or any(key not in fields for key in patch):
+            raise ServiceError(f"task update fields must be among: {', '.join(fields)}")
+        values: list[Any] = []
+        assignments: list[str] = []
+        for key, value in patch.items():
+            if key in {"labels", "acceptance_criteria"}:
+                if not isinstance(value, list):
+                    raise ServiceError(f"{key} must be a list")
+                value = _dump(value)
+            assignments.append(f"{fields[key]} = ?")
+            values.append(value)
+        assignments.append("updated_at = ?")
+        values.append(utc_now())
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT id FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"task not found: {task_id}")
+            values.append(task_id)
+            connection.execute(f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?", values)
+            self._event(connection, factory["id"], actor, "task.updated", task_id=task_id, data=patch)
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    def task_transition(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id = data.get("id")
+        target = data.get("to")
+        actor_member = data.get("actor_member_id") or member_id
+        if not task_id or not target:
+            raise ServiceError("task id and target stage/state are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            task = connection.execute(
+                "SELECT * FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            if actor_member:
+                actor_row = connection.execute(
+                    "SELECT id FROM members WHERE id = ? AND factory_id = ?",
+                    (actor_member, factory["id"]),
+                ).fetchone()
+                if actor_row is None:
+                    raise ServiceError("transition actor must be a member of this factory")
+            pipeline = connection.execute(
+                "SELECT name, position, gates_json FROM pipeline_stages WHERE factory_id = ? ORDER BY position",
+                (factory["id"],),
+            ).fetchall()
+            positions = {row["name"]: row["position"] for row in pipeline}
+            gates_by_stage = {row["name"]: _load(row["gates_json"], {}) for row in pipeline}
+            note = str(data.get("note", ""))
+            if target in {"blocked", "waiting_user", "rejected"}:
+                state = target
+                stage = task["stage"]
+            else:
+                if target not in positions:
+                    raise ServiceError(f"unknown pipeline stage: {target}")
+                if task["state"] in {"blocked", "waiting_user", "done", "rejected"}:
+                    raise ServiceError("task must be unblocked and active before transitioning")
+                stage = target
+                state = ("done" if target == "done" else "ready" if target == "ready"
+                         else "new" if target == "new" else "in_progress")
+                current_position = positions.get(task["stage"])
+                target_position = positions[target]
+                if current_position is None:
+                    raise ServiceError(f"task stage is not in this factory's pipeline: {task['stage']}")
+                returning = target_position < current_position
+                current_gates = gates_by_stage[task["stage"]]
+                independent = task["stage"] in {"review", "verify"} or current_gates.get("independent_member", False)
+                if target_position > current_position + 1 or target_position == current_position:
+                    skipped = [row["name"] for row in pipeline[current_position + 1:target_position]]
+                    detail = f"; skipped stages: {', '.join(skipped)}" if skipped else ""
+                    raise ServiceError(f"invalid transition: {task['stage']} -> {target}{detail}")
+                if returning and not independent:
+                    raise ServiceError(f"returning to {target} is only allowed from an independent review stage")
+                if (target == "ready" or gates_by_stage[target].get("requires_acceptance")) and not _load(task["acceptance_json"], []):
+                    raise ServiceError("ready requires at least one acceptance criterion")
+                if task["stage"] == "implement" and not returning:
+                    if not actor_member:
+                        raise ServiceError("an implementing member must complete the implementation stage")
+                    if actor_member != task["implementer_id"]:
+                        raise ServiceError("only the implementer may complete the implementation stage")
+                if independent:
+                    if not actor_member:
+                        raise ServiceError("an independent reviewer member is required to pass the gate")
+                    if actor_member == task["implementer_id"]:
+                        raise ServiceError("review or verification must be performed by a member other than the implementer")
+                    if returning and connection.execute(
+                        "SELECT 1 FROM findings WHERE task_id = ? AND member_id = ? LIMIT 1",
+                        (task_id, actor_member),
+                    ).fetchone() is None:
+                        raise ServiceError("returning a task requires a finding from the reviewer")
+                policy = _load(factory["policy_json"], {})
+                if data.get("requires_push") and not policy.get("integration", {}).get("allow_push", False):
+                    raise ServiceError("factory policy does not allow push")
+            reopen = target not in {"blocked", "waiting_user", "rejected"} and positions[stage] < positions[task["stage"]]
+            updates = {
+                "stage": stage,
+                "state": state,
+                "updated_at": utc_now(),
+                "reopen_count": task["reopen_count"] + (1 if reopen else 0),
+            }
+            if task["stage"] == "review" and not reopen and target not in {"blocked", "waiting_user", "rejected"}:
+                updates["reviewer_id"] = actor_member
+            if task["stage"] == "verify" and not reopen and target not in {"blocked", "waiting_user", "rejected"}:
+                updates["verifier_id"] = actor_member
+            if task["stage"] == "implement" and target not in {"blocked", "waiting_user", "rejected"}:
+                updates["assignee_id"] = None
+            if reopen:
+                updates["assignee_id"] = task["implementer_id"] if stage == "implement" else None
+            assignments = ", ".join(f"{key} = ?" for key in updates)
+            connection.execute(
+                f"UPDATE tasks SET {assignments} WHERE id = ?",
+                (*updates.values(), task_id),
+            )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "task.transitioned",
+                task_id=task_id,
+                member_id=actor_member,
+                data={"from": task["stage"], "to": stage if state == "in_progress" else state, "note": note},
+            )
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    def task_block(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id, blocked_on, reason = data.get("id"), data.get("on"), str(data.get("reason", "")).strip()
+        if not task_id or blocked_on not in {"user", "task", "member", "external"} or not reason:
+            raise ServiceError("task id, block condition (user|task|member|external), and reason are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            task = connection.execute(
+                "SELECT * FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            state = "waiting_user" if blocked_on == "user" else "blocked"
+            connection.execute(
+                "UPDATE tasks SET state = ?, blocked_on = ?, blocked_reason = ?, updated_at = ? WHERE id = ?",
+                (state, blocked_on, reason, utc_now(), task_id),
+            )
+            if blocked_on == "user":
+                inbox_id = _id("ask")
+                connection.execute(
+                    """
+                    INSERT INTO inbox_items(id, factory_id, kind, summary, why, details_json, created_at)
+                    VALUES (?, ?, 'user.ask', ?, ?, ?, ?)
+                    """,
+                    (inbox_id, factory["id"], data.get("summary", reason), reason, _dump({"task_id": task_id}), utc_now()),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO messages(id, factory_id, from_member_id, to_user, task_id, body, created_at)
+                    VALUES (?, ?, ?, 1, ?, ?, ?)
+                    """,
+                    (_id("msg"), factory["id"], member_id, task_id, reason, utc_now()),
+                )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "task.blocked",
+                task_id=task_id,
+                member_id=member_id,
+                data={"on": blocked_on, "reason": reason},
+            )
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    def task_unblock(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id = data.get("id")
+        if not task_id:
+            raise ServiceError("task id is required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            task = connection.execute(
+                "SELECT * FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            if task["state"] not in {"blocked", "waiting_user"}:
+                raise ServiceError("task is not blocked")
+            connection.execute(
+                """
+                UPDATE tasks SET state = 'in_progress', blocked_on = NULL,
+                    blocked_reason = NULL, updated_at = ? WHERE id = ?
+                """,
+                (utc_now(), task_id),
+            )
+            self._event(
+                connection, factory["id"], actor, "task.unblocked",
+                task_id=task_id, member_id=task["assignee_id"],
+            )
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    def member_list(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            rows = connection.execute(
+                """
+                SELECT m.id, m.factory_id, m.handle, m.role_id, r.name AS role_name,
+                    r.version AS role_version, m.model_id, m.harness_id, h.id AS harness_name,
+                    m.session_ref, m.native_session_ref, m.status, m.current_task_id,
+                    m.spawned_by, m.created_at, m.updated_at
+                FROM members m
+                LEFT JOIN roles r ON r.id = m.role_id
+                LEFT JOIN harnesses h ON h.id = m.harness_id
+                WHERE m.factory_id = ? ORDER BY m.created_at, m.handle
+                """,
+                (factory["id"],),
+            )
+            return [dict(row) for row in rows]
+
+    def member_show(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        member_id = data.get("id")
+        if not member_id:
+            raise ServiceError("member id is required")
+        members = self.member_list({}, factory_id=factory_id)
+        for member in members:
+            if member["id"] == member_id or member["handle"] == member_id:
+                return member
+        raise ServiceError(f"member not found: {member_id}")
+
+    def member_spawn(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        role_name = data.get("role")
+        if not role_name:
+            raise ServiceError("role name is required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            role = connection.execute(
+                "SELECT * FROM roles WHERE factory_id = ? AND name = ? AND active = 1 ORDER BY version DESC LIMIT 1",
+                (factory["id"], role_name),
+            ).fetchone()
+            if role is None:
+                raise ServiceError(f"role not found: {role_name}")
+            if factory["status"] != "active":
+                raise ServiceError(f"factory is {factory['status']}; resume it before spawning members")
+            running_statuses = ("starting", "idle", "busy", "blocked")
+            factory_running = connection.execute(
+                f"""
+                SELECT COUNT(*) FROM members
+                WHERE factory_id = ? AND status IN ({','.join('?' for _ in running_statuses)})
+                """,
+                (factory["id"], *running_statuses),
+            ).fetchone()[0]
+            if factory_running >= factory["concurrency_cap"]:
+                raise ServiceError("factory concurrency cap reached")
+            host_setting = connection.execute(
+                "SELECT value_json FROM installation_settings WHERE key = 'host_concurrency_cap'"
+            ).fetchone()
+            host_cap = int(_load(host_setting["value_json"])) if host_setting else 8
+            host_running = connection.execute(
+                f"SELECT COUNT(*) FROM members WHERE status IN ({','.join('?' for _ in running_statuses)})",
+                running_statuses,
+            ).fetchone()[0]
+            if host_running >= host_cap:
+                raise ServiceError("host concurrency cap reached")
+
+            selected_model = connection.execute(
+                "SELECT model_id FROM factory_models WHERE factory_id = ? AND role_name = ?",
+                (factory["id"], role_name),
+            ).fetchone()
+            model_id = (
+                data.get("model")
+                or (selected_model["model_id"] if selected_model else None)
+                or role["default_model"]
+            )
+            model = None
+            if model_id:
+                model = connection.execute(
+                    "SELECT * FROM models WHERE id = ?", (model_id,)
+                ).fetchone()
+                if model is None:
+                    raise ServiceError(f"model not found: {model_id}")
+                policy = _load(factory["policy_json"], {})
+                decision = evaluate_model(policy, model_id, model["cost_class"])
+                if decision.outcome != "allow":
+                    raise ServiceError(decision.reason)
+
+            role_harness = connection.execute(
+                "SELECT harness_id FROM factory_role_harness WHERE factory_id = ? AND role_name = ?",
+                (factory["id"], role_name),
+            ).fetchone()
+            default_setting = connection.execute(
+                "SELECT value_json FROM installation_settings WHERE key = 'default_harness'"
+            ).fetchone()
+            requested_harness = data.get("harness")
+            harness_id = (
+                requested_harness
+                or (model["harness_id"] if model else None)
+                or (role_harness["harness_id"] if role_harness else None)
+                or (_load(default_setting["value_json"]) if default_setting else None)
+            )
+            if harness_id:
+                harness = connection.execute(
+                    """
+                    SELECT * FROM harnesses
+                    WHERE id = ? AND installed = 1 AND healthy = 1
+                    """,
+                    (harness_id,),
+                ).fetchone()
+                if harness is None:
+                    raise ServiceError(f"harness is not installed and healthy: {harness_id}")
+            else:
+                harness = None
+                for candidate in connection.execute(
+                    """
+                    SELECT * FROM harnesses
+                    WHERE installed = 1 AND healthy = 1
+                    ORDER BY priority, id
+                    """
+                ):
+                    if _load(candidate["supports_json"], {}).get("native_resume_verified"):
+                        harness = candidate
+                        break
+                if harness is None:
+                    raise ServiceError(
+                        "no installed healthy harness with verified native continuation; "
+                        "run `xpedtr harness detect` and complete `xpedtr harness test`"
+                    )
+                harness_id = harness["id"]
+            if not _load(harness["supports_json"], {}).get("native_resume_verified"):
+                raise ServiceError(
+                    f"harness does not have verified native session continuation: {harness_id}"
+                )
+            fallback = _load(harness["supports_json"], {}).get("fallback_model")
+            if model is None and fallback:
+                # Only this model passed the harness test; the harness's own default does not work here.
+                model = connection.execute("SELECT * FROM models WHERE id = ?", (fallback,)).fetchone()
+                model_id = fallback if model else None
+                if model:
+                    decision = evaluate_model(_load(factory["policy_json"], {}), model_id, model["cost_class"])
+                    if decision.outcome != "allow":
+                        raise ServiceError(decision.reason)
+            if model and model["harness_id"] != harness_id:
+                raise ServiceError(
+                    f"model {model_id} belongs to harness {model['harness_id']}, not {harness_id}"
+                )
+            handle = data.get("handle")
+            if not handle:
+                taken = {row["handle"] for row in connection.execute(
+                    "SELECT handle FROM members WHERE factory_id = ?", (factory["id"],))}
+                handle = next(candidate for candidate in (f"{role_name}-{secrets.randbelow(9000) + 1000}" for _ in range(1000))
+                              if candidate not in taken)
+            new_member_id = _id("mem")
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+            task_id = data.get("task")
+            if task_id:
+                task = connection.execute(
+                    "SELECT id FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+                ).fetchone()
+                if task is None:
+                    raise ServiceError(f"task not found: {task_id}")
+            connection.execute(
+                """
+                INSERT INTO members(
+                    id, factory_id, handle, role_id, model_id, harness_id, status,
+                    current_task_id, spawned_by, token_hash, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_member_id,
+                    factory["id"],
+                    handle,
+                    role["id"],
+                    model_id,
+                    harness_id,
+                    task_id,
+                    member_id,
+                    token_hash,
+                    utc_now(),
+                    utc_now(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO runs(
+                    id, factory_id, member_id, harness_id, model_id, role_version,
+                    task_id, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (_id("run"), factory["id"], new_member_id, harness_id, model_id, f"{role_name}@{role['version']}", task_id, utc_now()),
+            )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "member.spawn_requested",
+                member_id=new_member_id,
+                task_id=task_id,
+                data={"handle": handle, "role": role_name, "harness": harness_id, "model": model_id},
+            )
+            row = connection.execute(
+                """
+                SELECT m.id, m.factory_id, m.handle, r.name AS role_name, r.version AS role_version,
+                    m.model_id, m.harness_id, m.status, m.current_task_id, m.session_ref,
+                    m.native_session_ref, m.created_at, m.updated_at
+                FROM members m JOIN roles r ON r.id = m.role_id WHERE m.id = ?
+                """,
+                (new_member_id,),
+            ).fetchone()
+            result = dict(row)
+            result["member_token"] = raw_token
+            return result
+
+    def factory_attach(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        role_name = str(data.get("role") or "supervisor").strip()
+        harness_id = data.get("harness")
+        session_id = str(data.get("session_id") or "").strip()
+        if not role_name or not session_id:
+            raise ServiceError("role and native session id are required")
+        if not harness_id:
+            raise ServiceError("harness is required")
+        handle = str(data.get("handle") or f"{role_name}-attached").strip()
+        if not handle:
+            raise ServiceError("member handle cannot be empty")
+
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            role = connection.execute(
+                """
+                SELECT * FROM roles
+                WHERE factory_id = ? AND name = ? AND active = 1
+                ORDER BY version DESC LIMIT 1
+                """,
+                (factory["id"], role_name),
+            ).fetchone()
+            if role is None:
+                raise ServiceError(f"role not found: {role_name}")
+            harness = connection.execute(
+                """
+                SELECT * FROM harnesses
+                WHERE id = ? AND installed = 1 AND healthy = 1
+                """,
+                (harness_id,),
+            ).fetchone()
+            if harness is None:
+                raise ServiceError(f"harness is not installed and healthy: {harness_id}")
+            capabilities = _load(harness["supports_json"], {})
+            if (
+                not capabilities.get("native_resume")
+                or not capabilities.get("native_resume_verified")
+                or not harness["native_resume_template"]
+            ):
+                raise ServiceError(
+                    f"harness does not have verified native session continuation: {harness_id}"
+                )
+            duplicate = connection.execute(
+                """
+                SELECT id FROM members
+                WHERE harness_id = ? AND native_session_ref = ?
+                """,
+                (harness_id, session_id),
+            ).fetchone()
+            if duplicate is not None:
+                raise ServiceError("native session is already attached to an Xpedtr member")
+
+            member_id = _id("mem")
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+            now = utc_now()
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO members(
+                        id, factory_id, handle, role_id, harness_id, session_ref,
+                        native_session_ref, status, token_hash, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'busy', ?, ?, ?)
+                    """,
+                    (
+                        member_id,
+                        factory["id"],
+                        handle,
+                        role["id"],
+                        harness_id,
+                        session_id,
+                        session_id,
+                        token_hash,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ServiceError(f"member handle already exists: {handle}") from error
+            connection.execute(
+                """
+                INSERT INTO runs(
+                    id, factory_id, member_id, harness_id, role_version,
+                    started_at, transcript_ref
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _id("run"),
+                    factory["id"],
+                    member_id,
+                    harness_id,
+                    f"{role_name}@{role['version']}",
+                    now,
+                    session_id,
+                ),
+            )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "member.attached",
+                member_id=member_id,
+                data={"handle": handle, "role": role_name, "harness": harness_id,
+                      **({"cwd": str(data["cwd"])} if data.get("cwd") else {})},
+            )
+            row = connection.execute(
+                """
+                SELECT m.id, m.factory_id, m.handle, r.name AS role_name,
+                    r.version AS role_version, m.harness_id, m.status,
+                    m.session_ref, m.native_session_ref, m.created_at, m.updated_at
+                FROM members m JOIN roles r ON r.id = m.role_id
+                WHERE m.id = ?
+                """,
+                (member_id,),
+            ).fetchone()
+            result = dict(row)
+            result["member_token"] = raw_token
+            return result
+
+    def member_stop(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        target = data.get("id")
+        if not target:
+            raise ServiceError("member id or handle is required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            member = connection.execute(
+                "SELECT * FROM members WHERE factory_id = ? AND (id = ? OR handle = ?)",
+                (factory["id"], target, target),
+            ).fetchone()
+            if member is None:
+                raise ServiceError(f"member not found: {target}")
+            connection.execute(
+                "UPDATE members SET status = 'stopped', token_hash = NULL, updated_at = ? WHERE id = ?",
+                (utc_now(), member["id"]),
+            )
+            connection.execute(
+                "UPDATE runs SET ended_at = ?, exit_reason = 'stopped' WHERE member_id = ? AND ended_at IS NULL",
+                (utc_now(), member["id"]),
+            )
+            self._event(connection, factory["id"], actor, "member.stopped", member_id=member["id"])
+            return self.member_show({"id": member["id"]}, factory_id=factory["id"])
+
+    def _member_cwd(self, member: dict[str, Any]) -> str | None:
+        """Directory the native session was started in; native resume only finds it from there."""
+        with self.db.connect() as connection:
+            root = connection.execute(
+                "SELECT worktree_root FROM factories WHERE id = ?", (member["factory_id"],)
+            ).fetchone()
+            attached = connection.execute(
+                "SELECT data_json FROM events WHERE member_id = ? AND type = 'member.attached' ORDER BY id DESC LIMIT 1",
+                (member["id"],),
+            ).fetchone()
+        if attached and _load(attached["data_json"], {}).get("cwd"):
+            return _load(attached["data_json"])["cwd"]
+        base = Path(root["worktree_root"]).expanduser() / member["id"] if root else None
+        if base is not None and base.is_dir():
+            children = [child for child in base.iterdir() if child.is_dir() and not child.name.startswith(".")]
+            return str(children[0] if len(children) == 1 else base)
+        return None
+
+    def member_open(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        member = self.member_show(data, factory_id=factory_id)
+        if not member["native_session_ref"]:
+            raise ServiceError("native harness session has not been verified for this member")
+        with self.db.connect() as connection:
+            harness = connection.execute("SELECT * FROM harnesses WHERE id = ?", (member["harness_id"],)).fetchone()
+        if harness is None or not harness["native_resume_template"]:
+            raise ServiceError("harness has no native resume command configured")
+        capabilities = _load(harness["supports_json"], {})
+        if not capabilities.get("native_resume_verified"):
+            raise ServiceError("native harness continuation has not been verified")
+        command = harness["native_resume_template"].replace(
+            "{session_id}", shlex.quote(member["native_session_ref"])
+        )
+        return {
+            "member_id": member["id"], "harness": member["harness_id"], "command": command,
+            "kind": harness["kind"], "session_id": member["native_session_ref"], "cwd": self._member_cwd(member),
+            "factory_id": member["factory_id"],
+        }
+
+    def issue_terminal_token(self, member_id: str, token: str) -> bool:
+        """A second credential for a user-driven terminal session of a live member. Replaces earlier ones."""
+        with self.db.transaction() as connection:
+            member = connection.execute("SELECT status FROM members WHERE id = ?", (member_id,)).fetchone()
+            if member is None or member["status"] not in ("starting", "idle", "busy", "blocked"):
+                return False
+            connection.execute("DELETE FROM member_session_tokens WHERE member_id = ?", (member_id,))
+            connection.execute(
+                "INSERT INTO member_session_tokens(token_hash, member_id, created_at) VALUES (?, ?, ?)",
+                (hashlib.sha256(token.encode()).hexdigest(), member_id, utc_now()),
+            )
+            return True
+
+    def member_launch(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        """Open the member's native session in the harness's desktop app if there is one, else say to use the terminal."""
+        target = self.member_open(data, factory_id=factory_id)
+        mode = data.get("mode", "auto")
+        if mode not in ("auto", "desktop", "terminal"):
+            raise ServiceError("mode must be auto, desktop or terminal")
+        result = {**target, "mode": "terminal", "app": None}
+        if mode != "terminal":
+            opened = open_in_desktop_app(target["kind"], target["session_id"], target["harness"])
+            if opened:
+                result.update(mode="desktop", app=opened)
+            elif mode == "desktop":
+                raise ServiceError("no desktop app is available for this harness; use the terminal")
+        return result
+
+    def message_list(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            rows = connection.execute(
+                """
+                SELECT m.*, sender.handle AS from_handle, recipient.handle AS to_handle
+                FROM messages m
+                LEFT JOIN members sender ON sender.id = m.from_member_id
+                LEFT JOIN members recipient ON recipient.id = m.to_member_id
+                WHERE m.factory_id = ? ORDER BY m.created_at DESC LIMIT ?
+                """,
+                (factory["id"], int(data.get("limit", 100))),
+            )
+            return [{**dict(row), "to_user": bool(row["to_user"])} for row in rows]
+
+    def message_send(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        recipient = data.get("to")
+        body = str(data.get("body", "")).strip()
+        if not recipient or not body:
+            raise ServiceError("message recipient and body are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            to_member = None
+            to_user = recipient == "user"
+            if not to_user:
+                to_member = connection.execute(
+                    "SELECT id, status FROM members WHERE factory_id = ? AND (id = ? OR handle = ?)",
+                    (factory["id"], recipient, recipient),
+                ).fetchone()
+                if to_member is None:
+                    raise ServiceError(f"member not found: {recipient}")
+            task_id = data.get("task_id")
+            if task_id:
+                if connection.execute(
+                    "SELECT 1 FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+                ).fetchone() is None:
+                    raise ServiceError(f"task not found: {task_id}")
+            msg_id = _id("msg")
+            now = utc_now()
+            delivered = now if to_user else None
+            connection.execute(
+                """
+                INSERT INTO messages(
+                    id, factory_id, from_member_id, to_member_id, to_user,
+                    task_id, body, created_at, delivered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (msg_id, factory["id"], member_id, to_member["id"] if to_member else None, int(to_user), task_id, body, now, delivered),
+            )
+            if to_user:
+                connection.execute(
+                    """
+                    INSERT INTO inbox_items(id, factory_id, kind, summary, details_json, created_at)
+                    VALUES (?, ?, 'user.ask', ?, ?, ?)
+                    """,
+                    (_id("ask"), factory["id"], data.get("summary", body[:120]), _dump({"message_id": msg_id}), now),
+                )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "message.sent",
+                task_id=task_id,
+                member_id=member_id or (to_member["id"] if to_member else None),
+                data={"message_id": msg_id, "to": recipient, "delivered": delivered is not None},
+            )
+            return _dict(connection.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone())
+
+    def message_ack(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        message_id = data.get("id")
+        if not message_id:
+            raise ServiceError("message id is required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT * FROM messages WHERE id = ? AND factory_id = ?", (message_id, factory["id"])
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"message not found: {message_id}")
+            if member_id and row["to_member_id"] != member_id:
+                raise ServiceError("member can only acknowledge messages addressed to them")
+            connection.execute(
+                "UPDATE messages SET acknowledged_at = COALESCE(acknowledged_at, ?) WHERE id = ?",
+                (utc_now(), message_id),
+            )
+            self._event(connection, factory["id"], actor, "message.acknowledged", member_id=member_id, data={"message_id": message_id})
+            return _dict(connection.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
+
+    def user_ask(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        summary = str(data.get("summary") or "").strip()
+        why = str(data.get("why") or "").strip()
+        time_needed = str(data.get("time_needed") or "").strip()
+        options = data.get("options", [])
+        task_id = data.get("task_id")
+        if not summary or not why:
+            raise ServiceError("user ask summary and why are required")
+        if not isinstance(options, list) or any(
+            not isinstance(option, str) or not option.strip() for option in options
+        ):
+            raise ServiceError("user ask options must be a list of non-empty strings")
+
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            if member_id and connection.execute(
+                "SELECT 1 FROM members WHERE id = ? AND factory_id = ?",
+                (member_id, factory["id"]),
+            ).fetchone() is None:
+                raise ServiceError("user ask caller must be a member of this factory")
+            if task_id and connection.execute(
+                "SELECT 1 FROM tasks WHERE id = ? AND factory_id = ?",
+                (task_id, factory["id"]),
+            ).fetchone() is None:
+                raise ServiceError(f"task not found: {task_id}")
+            item_id = _id("ask")
+            now = utc_now()
+            details = {"task_id": task_id} if task_id else {}
+            connection.execute(
+                """
+                INSERT INTO inbox_items(
+                    id, factory_id, kind, summary, why, time_needed,
+                    options_json, details_json, created_at
+                ) VALUES (?, ?, 'user.ask', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id,
+                    factory["id"],
+                    summary,
+                    why,
+                    time_needed,
+                    _dump(options),
+                    _dump(details),
+                    now,
+                ),
+            )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "user.ask.created",
+                task_id=task_id,
+                member_id=member_id,
+                data={"inbox_id": item_id},
+            )
+            row = connection.execute(
+                "SELECT * FROM inbox_items WHERE id = ?", (item_id,)
+            ).fetchone()
+            return {
+                **dict(row),
+                "options": _load(row["options_json"]),
+                "details": _load(row["details_json"]),
+                "answer": None,
+            }
+
+    def decision_list(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM decisions WHERE factory_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (factory["id"], int(data.get("limit", 100))),
+                )
+            ]
+
+    def decision_show(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        decision_id = data.get("id")
+        if not decision_id:
+            raise ServiceError("decision id is required")
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT * FROM decisions WHERE factory_id = ? AND id = ?", (factory["id"], decision_id)
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"decision not found: {decision_id}")
+            result = dict(row)
+            result["links"] = _load(result.pop("links_json"))
+            return result
+
+    def decision_record(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        question, answer = str(data.get("question", "")).strip(), str(data.get("answer", "")).strip()
+        scope = data.get("scope", "factory")
+        if not question or not answer or scope not in {"task", "factory"}:
+            raise ServiceError("decision question, answer, and task|factory scope are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            task_id = data.get("task_id")
+            if scope == "task" and not task_id:
+                raise ServiceError("task-scoped decisions require task_id")
+            if task_id and connection.execute(
+                "SELECT 1 FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+            ).fetchone() is None:
+                raise ServiceError(f"task not found: {task_id}")
+            decision_id = _id("dec")
+            connection.execute(
+                """
+                INSERT INTO decisions(
+                    id, factory_id, question, answer, decided_by, scope, task_id, links_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision_id,
+                    factory["id"],
+                    question,
+                    answer,
+                    actor,
+                    scope,
+                    task_id,
+                    _dump(data.get("links", [])),
+                    utc_now(),
+                ),
+            )
+            self._event(connection, factory["id"], actor, "decision.recorded", task_id=task_id, data={"decision_id": decision_id})
+            row = connection.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+            result = dict(row)
+            result["links"] = _load(result.pop("links_json"))
+            return result
+
+    def decision_search(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> list[dict[str, Any]]:
+        query = str(data.get("query", "")).strip()
+        if not query:
+            raise ServiceError("search query is required")
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            pattern = f"%{query}%"
+            rows = connection.execute(
+                """
+                SELECT * FROM decisions WHERE factory_id = ?
+                    AND (question LIKE ? OR answer LIKE ?) ORDER BY created_at DESC
+                """,
+                (factory["id"], pattern, pattern),
+            )
+            return [{**dict(row), "links": _load(row["links_json"])} for row in rows]
+
+    def inbox_list(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            clauses = ["factory_id = ?"]
+            values: list[Any] = [factory["id"]]
+            if not data.get("all", False):
+                clauses.append("status = 'open'")
+            rows = connection.execute(
+                f"SELECT * FROM inbox_items WHERE {' AND '.join(clauses)} ORDER BY created_at",
+                values,
+            )
+            return [
+                {
+                    **dict(row),
+                    "options": _load(row["options_json"]),
+                    "details": _load(row["details_json"]),
+                    "answer": _load(row["answer_json"]),
+                }
+                for row in rows
+            ]
+
+    def _resolve_inbox(
+        self,
+        data: dict[str, Any],
+        *,
+        status: str,
+        factory_id: str | None,
+        actor: str,
+    ) -> dict[str, Any]:
+        item_id = data.get("id")
+        if not item_id:
+            raise ServiceError("inbox item id is required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            row = connection.execute(
+                "SELECT * FROM inbox_items WHERE id = ? AND factory_id = ?", (item_id, factory["id"])
+            ).fetchone()
+            if row is None:
+                raise ServiceError(f"inbox item not found: {item_id}")
+            if row["status"] != "open":
+                raise ServiceError("inbox item is already resolved")
+            details = _load(row["details_json"], {})
+            if row["kind"] == "approval" and details.get("type") == "role.default_update":
+                if status == "answered":
+                    raise ServiceError("role proposals must be approved or rejected")
+                if status == "approved":
+                    current = connection.execute(
+                        "SELECT id FROM roles WHERE factory_id IS NULL AND name = ? AND active = 1 ORDER BY version DESC LIMIT 1",
+                        (details["name"],),
+                    ).fetchone()
+                    if current is None or current["id"] != details["base_role_id"]:
+                        raise ServiceError("installation role changed since this proposal; submit a new proposal")
+                    self.role_update(
+                        {"name": details["name"], "patch": details["patch"], "scope": "installation"},
+                        factory_id=factory["id"], actor=actor,
+                    )
+            answer = data.get("answer", data.get("choice"))
+            connection.execute(
+                "UPDATE inbox_items SET status = ?, answer_json = ?, resolved_at = ? WHERE id = ?",
+                (status, _dump(answer), utc_now(), item_id),
+            )
+            task_id = details.get("task_id")
+            if task_id:
+                task = connection.execute("SELECT * FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])).fetchone()
+                if task and task["state"] == "waiting_user":
+                    connection.execute(
+                        """
+                        UPDATE tasks SET state = 'in_progress', blocked_on = NULL,
+                            blocked_reason = NULL, updated_at = ? WHERE id = ?
+                        """,
+                        (utc_now(), task_id),
+                    )
+                    self._event(
+                        connection, factory["id"], actor, "task.unblocked",
+                        task_id=task_id, member_id=task["assignee_id"],
+                        data={"inbox_id": item_id, "answer": answer} if status == "answered" else {"inbox_id": item_id},
+                    )
+            self._event(connection, factory["id"], actor, f"inbox.{status}", task_id=task_id, data={"inbox_id": item_id})
+            return {
+                **dict(connection.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()),
+                "answer": answer,
+            }
+
+    def inbox_answer(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        if "answer" not in data and "choice" not in data:
+            raise ServiceError("answer or choice is required")
+        return self._resolve_inbox(data, status="answered", factory_id=factory_id, actor=actor)
+
+    def inbox_approve(self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any) -> dict[str, Any]:
+        return self._resolve_inbox(data, status="approved", factory_id=factory_id, actor=actor)
+
+    def inbox_reject(self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any) -> dict[str, Any]:
+        return self._resolve_inbox(data, status="rejected", factory_id=factory_id, actor=actor)
+
+    def policy_show(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            return _load(factory["policy_json"], {})
+
+    def policy_set(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        key, value = data.get("key"), data.get("value")
+        if not key:
+            raise ServiceError("policy key is required")
+        allowed = {"permission_mode", "budget_usd", "model_allowlist", "integration.allow_push", "integration.allow_merge", "network"}
+        if key not in allowed:
+            raise ServiceError(f"policy key must be one of: {', '.join(sorted(allowed))}")
+        if key == "permission_mode" and value not in {"yolo", "guarded", "ask"}:
+            raise ServiceError("permission mode must be yolo, guarded, or ask")
+        if key == "budget_usd" and value is not None and float(value) < 0:
+            raise ServiceError("budget must be non-negative")
+        if key == "model_allowlist" and not isinstance(value, list):
+            raise ServiceError("model_allowlist must be a list")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            policy = _load(factory["policy_json"], {})
+            keys = key.split(".")
+            target = policy
+            for part in keys[:-1]:
+                target = target.setdefault(part, {})
+            target[keys[-1]] = value
+            connection.execute(
+                "UPDATE factories SET policy_json = ?, updated_at = ? WHERE id = ?",
+                (_dump(policy), utc_now(), factory["id"]),
+            )
+            self._event(connection, factory["id"], actor, "policy.updated", data={"key": key, "value": value})
+            return policy
+
+    def events(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id, allow_archived=True)
+            clauses = ["factory_id = ?"]
+            values: list[Any] = [factory["id"]]
+            if data.get("type"):
+                clauses.append("type = ?")
+                values.append(data["type"])
+            if data.get("since"):
+                clauses.append("ts >= ?")
+                values.append(data["since"])
+            values.append(int(data.get("limit", 200)))
+            rows = connection.execute(
+                f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+                values,
+            )
+            return [{**dict(row), "data": _load(row["data_json"])} for row in rows]
+
+    def retro_generate(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        **_: Any,
+    ) -> dict[str, Any]:
+        since = str(data.get("since") or (datetime.now(UTC) - timedelta(days=30)).isoformat())
+        try:
+            since_at = _parse_timestamp(since)
+        except ValueError as error:
+            raise ServiceError("since must be an ISO 8601 timestamp") from error
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id, allow_archived=True)
+            stages = {
+                row["name"]
+                for row in connection.execute(
+                    "SELECT name FROM pipeline_stages WHERE factory_id = ?",
+                    (factory["id"],),
+                )
+            }
+            transitions = connection.execute(
+                """
+                SELECT data_json, ts, task_id
+                FROM events
+                WHERE factory_id = ? AND type = 'task.transitioned' AND task_id IS NOT NULL
+                ORDER BY ts, id
+                """,
+                (factory["id"],),
+            ).fetchall()
+            transitions_by_task: dict[str, list[sqlite3.Row]] = {}
+            transition_counts: dict[str, int] = {}
+            for row in transitions:
+                transitions_by_task.setdefault(row["task_id"], []).append(row)
+                transition = _load(row["data_json"], {})
+                to_stage = transition.get("to")
+                if row["ts"] >= since and to_stage in stages:
+                    transition_counts[to_stage] = transition_counts.get(to_stage, 0) + 1
+
+            stage_durations: dict[str, list[float]] = {}
+            tasks = connection.execute(
+                "SELECT id, created_at FROM tasks WHERE factory_id = ?",
+                (factory["id"],),
+            ).fetchall()
+            for task in tasks:
+                try:
+                    entered_at = _parse_timestamp(task["created_at"])
+                except ValueError:
+                    continue
+                current_stage = "new"
+                for row in transitions_by_task.get(task["id"], []):
+                    transition = _load(row["data_json"], {})
+                    from_stage = transition.get("from")
+                    to_stage = transition.get("to")
+                    if from_stage not in stages or to_stage not in stages or from_stage == to_stage:
+                        continue
+                    try:
+                        exited_at = _parse_timestamp(row["ts"])
+                    except ValueError:
+                        continue
+                    if current_stage == from_stage:
+                        duration = (exited_at - entered_at).total_seconds()
+                        if exited_at >= since_at and duration >= 0:
+                            stage_durations.setdefault(from_stage, []).append(duration)
+                    current_stage = to_stage
+                    entered_at = exited_at
+            reopens = connection.execute(
+                "SELECT COALESCE(SUM(reopen_count), 0) FROM tasks WHERE factory_id = ?",
+                (factory["id"],),
+            ).fetchone()[0]
+            asks = connection.execute(
+                "SELECT COUNT(*) FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask' AND created_at >= ?",
+                (factory["id"], since),
+            ).fetchone()[0]
+            waits = connection.execute(
+                """
+                SELECT AVG((julianday(resolved_at) - julianday(created_at)) * 86400.0)
+                FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask'
+                    AND resolved_at IS NOT NULL AND created_at >= ?
+                """,
+                (factory["id"], since),
+            ).fetchone()[0]
+            message_latency = connection.execute(
+                """
+                SELECT AVG((julianday(delivered_at) - julianday(created_at)) * 86400.0)
+                FROM messages WHERE factory_id = ? AND delivered_at IS NOT NULL AND created_at >= ?
+                """,
+                (factory["id"], since),
+            ).fetchone()[0]
+            undelivered = connection.execute(
+                "SELECT COUNT(*) FROM messages WHERE factory_id = ? AND delivered_at IS NULL",
+                (factory["id"],),
+            ).fetchone()[0]
+            unknown_usage = connection.execute(
+                "SELECT COUNT(*) FROM runs WHERE factory_id = ? AND started_at >= ? AND usage_json IS NULL",
+                (factory["id"], since),
+            ).fetchone()[0]
+            usage_observations = [
+                {"run_id": row["id"], "member_id": row["member_id"], "usage": _load(row["usage_json"])}
+                for row in connection.execute(
+                    """SELECT id, member_id, usage_json FROM runs
+                       WHERE factory_id = ? AND started_at >= ? AND usage_json IS NOT NULL
+                       ORDER BY started_at, id""",
+                    (factory["id"], since),
+                )
+            ]
+            stage_counts = dict(sorted(transition_counts.items()))
+            cycle_times = {
+                stage: {
+                    "count": len(values),
+                    "average_seconds": round(sum(values) / len(values), 3),
+                    "min_seconds": round(min(values), 3),
+                    "max_seconds": round(max(values), 3),
+                }
+                for stage, values in sorted(stage_durations.items())
+            }
+            facts = {
+                "since": since,
+                "stage_transitions": stage_counts,
+                "stage_cycle_times_seconds": cycle_times,
+                "reopen_count": reopens,
+                "user_asks": asks,
+                "user_wait_seconds_avg": waits,
+                "message_delivery_seconds_avg": message_latency,
+                "undelivered_messages": undelivered,
+                "runs_with_unknown_usage": unknown_usage,
+                "usage_observations": usage_observations,
+            }
+            report_id = _id("retro")
+            connection.execute(
+                "INSERT INTO retro_reports(id, factory_id, since, generated_at, facts_json) VALUES (?, ?, ?, ?, ?)",
+                (report_id, factory["id"], since, utc_now(), _dump(facts)),
+            )
+            self._event(connection, factory["id"], actor, "retro.generated", data={"report_id": report_id})
+            return {"id": report_id, "factory_id": factory["id"], "generated_at": utc_now(), "facts": facts}
+
+    def retro_show(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        report_id = data.get("id")
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id, allow_archived=True)
+            if report_id:
+                row = connection.execute(
+                    "SELECT * FROM retro_reports WHERE id = ? AND factory_id = ?",
+                    (report_id, factory["id"]),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM retro_reports WHERE factory_id = ? ORDER BY generated_at DESC LIMIT 1",
+                    (factory["id"],),
+                ).fetchone()
+            if row is None:
+                raise ServiceError("no retrospective report found")
+            result = dict(row)
+            result["facts"] = _load(result.pop("facts_json"))
+            return result
+
+    def finding_add(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id = data.get("task_id")
+        severity = data.get("severity")
+        body = str(data.get("body", "")).strip()
+        if not task_id or severity not in {"critical", "major", "minor", "nit"} or not body:
+            raise ServiceError("task id, severity (critical|major|minor|nit), and finding body are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            if connection.execute(
+                "SELECT 1 FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+            ).fetchone() is None:
+                raise ServiceError(f"task not found: {task_id}")
+            finding_id = _id("find")
+            connection.execute(
+                "INSERT INTO findings(id, factory_id, task_id, member_id, severity, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (finding_id, factory["id"], task_id, member_id, severity, body, utc_now()),
+            )
+            self._event(connection, factory["id"], actor, "finding.added", task_id=task_id, member_id=member_id, data={"finding_id": finding_id})
+            return _dict(connection.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone())
+
+    def evidence_add(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id, kind = data.get("task_id"), data.get("kind")
+        ref, summary = data.get("ref"), data.get("summary")
+        if not task_id or not kind or not ref or not summary:
+            raise ServiceError("task id, kind, reference, and summary are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            if connection.execute(
+                "SELECT 1 FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+            ).fetchone() is None:
+                raise ServiceError(f"task not found: {task_id}")
+            evidence_id = _id("evid")
+            connection.execute(
+                """
+                INSERT INTO evidence(id, factory_id, task_id, member_id, kind, ref, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (evidence_id, factory["id"], task_id, member_id, kind, ref, summary, utc_now()),
+            )
+            self._event(connection, factory["id"], actor, "evidence.added", task_id=task_id, member_id=member_id, data={"evidence_id": evidence_id})
+            return _dict(connection.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)).fetchone())

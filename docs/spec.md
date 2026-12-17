@@ -11,12 +11,12 @@ Xpedtr is a standalone, local-first control plane. It runs agent teams across on
 - Agents run in their own harness CLI: Xkodr, Codex, Claude Code, Cursor, and others. Xpedtr starts and drives those agents.
 - **All team management goes through MCP tools** that Xpedtr exposes to its agents. This includes spawning teammates, moving tasks, messaging, asking the user, and editing roles.
 - **Xpedtr is the source of truth** for tasks, decisions, and events. Transcripts and repository ledgers are not.
-- **Xpedtr does not replicate harness UIs.** The user refines new work by talking to the lead in the lead's own harness (for example the Xkodr app). The web UI only links into that session.
+- **Xpedtr does not replicate harness UIs.** The user refines new work by talking to the supervisor in the supervisor's own harness (for example the Xkodr app). The web UI only links into that session.
 - **Xpedtr runs unattended forever.** Members are woken by events; there is no schedule. Pausing is a manual action.
 
 ### Design stance
 
-Model the factory as a **pipeline with gates, not a simulated office**. Roles are stage responsibilities and protocols, not personalities. Use a human-like role only where it is the clearest owner for a gate, such as the user-facing lead.
+Model the factory as a **pipeline with gates, not a simulated office**. Roles are stage responsibilities and protocols, not personalities. Use a human-like role only where it is the clearest owner for a gate, such as the user-facing supervisor.
 
 ### Non-goals (v1)
 
@@ -37,17 +37,17 @@ Each lesson becomes a mechanism, not a prompt instruction.
 | A blocked agent stopped and waited forever | A blocked task has an owner and an unblock condition. When the condition clears, Xpedtr wakes the assigned member automatically. |
 | Status chatter cost tokens | No status-report tool exists. State changes are events, and the board is the status. |
 | Settled questions were asked again | `decision` records can be searched and are injected into a task's context when it is assigned. |
-| Only the lead should contact the user | `user.ask` is a permission. By default, only the lead role has it. Questions appear in the UI inbox and trigger a notification. |
+| Only the supervisor should contact the user | `user.ask` is a permission. By default, only the supervisor role has it. Questions appear in the UI inbox and trigger a notification. |
 | An accidental paid-provider call happened | Each factory has a spend and authority policy that Xpedtr enforces at launch and permission time, not in role text. The permission mode is configurable; see section 7. |
 | Self-review missed bugs | Gate rule: the reviewer or verifier of a task must be a different member from the implementer. Xpedtr enforces this. |
 
 ## 3. Concepts and data model
 
-One host daemon uses one SQLite database at `~/.factory/factory.db`. Every row except installation defaults is scoped by `factory_id`.
+One host daemon uses one SQLite database at `~/.xpedtr/factory.db`. Every row except installation defaults is scoped by `factory_id`.
 
 - **Installation:** host-wide defaults. Includes default roles, the default pipeline, harness definitions, model catalog, concurrency cap, permission mode, and UI preferences. The runtime ships a **baseline** (default roles and pipeline) that seeds an empty installation. After that, all of it is data that users and agents edit.
-- **Harness:** a way to start an agent. On first start, and on demand, Xpedtr **detects installed harnesses** (command on `PATH`, ACP adapter present, `initialize` succeeds) and registers them. Fields:
-  - `id` and `kind` (`acp` or `xkodr-app-server`)
+- **Harness:** a way to start an agent. On first start, and on demand, Xpedtr **detects installed harnesses** (command on `PATH` or a known app location; for ACP kinds `initialize` succeeds; for CLI kinds a live continuation test passes) and registers them. Fields:
+  - `id` and `kind` (`acp`, `cli-claude`, `cli-codex`, or `xkodr-app-server`)
   - `command` and `args`
   - `env_allowlist`
   - `supports`, for example `mcp_http`, `mcp_stdio`, `usage_reporting`, `resume`
@@ -55,11 +55,13 @@ One host daemon uses one SQLite database at `~/.factory/factory.db`. Every row e
   - `priority`. Default order: Xkodr → Codex → Claude Code → Cursor → Gemini → others.
 
   A role's `default_harness` is `auto` unless set. `auto` resolves to the highest-priority installed harness that is healthy and has a model allowed by policy. The reviewer/verifier independence gate is about members, not harnesses; a different harness is only a preference when more than one is installed.
-- **Model:** `id`, `harness_id`, provider model string, `cost_class` (`free-local`, `subscription`, `metered`), and optional effort.
+- **Model:** `id`, `harness_id`, provider model string, `cost_class`, and optional effort. **Models are read from the harness itself** (`harness detect` and `harness refresh-models`: Claude from its `--help` aliases, Codex from `codex debug models`, ACP harnesses from the model option of a throwaway `session/new`). There is no manual model create, edit or remove, in the CLI or the UI.
+- **Default harness:** an installation setting (`xpedtr harness default <id|auto>`). Each role can override harness and model per factory (`xpedtr role configure <role> --harness H --model M`; `default` clears). Resolution for a spawn: explicit harness, then the explicit model's harness, then the role's harness, then the installation default harness, then the highest-priority verified harness. With no model set, the harness chooses its own (for example Xkodr's router).
 - **Factory:** `id`, `name`, `color`, `repos[]` (path and default branch), worktree root, tracker config, policy, concurrency cap, and status (`active`, `paused`, `archived`). A factory may use one repository, a monorepo, or several repositories.
 - **Role:** a versioned record per factory. Roles can be created, edited, and retired at any time in a running factory, through the UI or MCP; no restart or new factory is needed. Fields:
   - `id`, `name`, `version`
   - `instructions`, a short protocol in Markdown
+    - Role instructions are delivered as developer/system instructions, not as a prompt, so they stay at the head of the context, are never compacted away, and form a stable cache prefix. Claude gets `--append-system-prompt` on every launch and resume; Codex gets `-c developer_instructions=...` on every turn; `xkodr-acp` gets `-c developer_instructions=...` when the thread is created, and the thread keeps them across resume. Other ACP harnesses fall back to sending them in the first prompt.
   - `permissions`, a list of MCP tool scopes
   - `default_model`
   - `stages[]`, the pipeline stages the role may own
@@ -72,7 +74,7 @@ One host daemon uses one SQLite database at `~/.factory/factory.db`. Every row e
   - acceptance criteria
   - `blocked_on`, one of `user`, `task`, `member`, or `external`, plus a reason
 - **Message:** `from`, `to` (a member or `user`), `task`, body, and the timestamps `created`, `delivered`, and `acknowledged`.
-- **Decision:** `question`, `answer`, `decided_by` (`user`, `lead`, or a member), scope (`task` or `factory`), and links.
+- **Decision:** `question`, `answer`, `decided_by` (`user`, `supervisor`, or a member), scope (`task` or `factory`), and links.
 - **Event:** an append-only, harness-neutral log. Fields: `ts`, `factory`, `actor`, `type`, `task`, `member`, and `data` JSON. This is the source for the UI, retrospectives, and audit.
 - **Run:** one harness session lifetime for a member. Fields:
   - harness, model, `role@version`, and task
@@ -100,18 +102,20 @@ Board columns are grouped as **New**, **Ready**, **WIP** (`plan`, `implement`, `
 
 ### Default roles (installation defaults, copied into each new factory)
 
+Naming: the **supervisor** is the role the user talks to (in its own harness session). The **team lead** is scheduled by Xpedtr to run delivery. The **scheduler** is the daemon component that starts members and delivers queued prompts.
+
 These roles reuse the default texts from the Bandloom/Xkodr discussion. Their wording focuses on responsibility and protocol, not personality.
 
 | Role | Owns stages | Key permissions | Default model class |
 |---|---|---|---|
-| `lead` | intake and refinement with the user, decisions, user contact | `user.ask`, `decision.*`, `role.*`, `factory.policy.propose` | strongest |
+| `supervisor` | intake and refinement with the user, decisions, user contact | `user.ask`, `decision.*`, `role.*`, `factory.policy.propose` | strongest |
 | `team-lead` | `ready`, `plan`, assignment, unblocking | `member.spawn`/`stop`, `task.*`, `message.send` | strong |
 | `implementer` | `implement` | `task.update` (own task), `message.send` | strong/fast |
 | `reviewer` | `review` | `task.transition` (review), `finding.add` | different model or harness from the implementer when available |
 | `verifier` | `verify` | `task.transition` (verify), `evidence.add` | fast |
 | `integrator` | `integrate` | `task.transition` (integrate); push only if policy allows | fast |
 
-A small factory can bind several stages to one role, such as `lead+team-lead`. The independence gate still applies.
+A small factory can bind several stages to one role, such as `supervisor+team-lead`. The independence gate still applies.
 
 ### Role editing
 
@@ -127,7 +131,7 @@ Any member with `role.*` can create or change a role through MCP. The user can a
                         ▼
               factoryd (one per host, 127.0.0.1)
    ┌───────────┬────────────┬────────────┬──────────────┐
-   │ REST + SSE│ MCP server │ Supervisor │ Policy engine│
+   │ REST + SSE│ MCP server │ Scheduler │ Policy engine│
    │ (UI/CLI)  │ (agents)   │ (runs)     │ (authority)  │
    └─────┬─────┴─────┬──────┴─────┬──────┴──────┬───────┘
          └──────── SQLite (tasks, events, roles, …) ┘
@@ -138,26 +142,36 @@ Any member with `role.*` can create or change a role through MCP. The user can a
 
 ### Runtime adapters
 
-Use **ACP first**, with Xkodr as the exception.
+Transport is chosen **per harness**, by whichever integration gives native session resumability with the least adapter code. Decided by the user: Claude Code and Codex are driven through their own CLIs (`cli-claude`, `cli-codex`); Xkodr and Gemini use ACP; others use ACP when it works.
 
-- Xpedtr acts as an **ACP client**. The supervisor starts the harness's ACP command once per member (for example `codex-acp`, `claude-agent-acp`, `gemini --acp`) and runs `initialize` and `session/new` with `cwd` set to the member's worktree. It then sends work through `session/prompt` and receives `session/update` streams. There is no per-turn CLI invocation and no output scraping.
+- **CLI harnesses** (`src/xpedtr/cli_harness.py`). One non-interactive CLI process per turn, resumed by the harness's own session id, so every session is the harness's own persisted conversation:
+  - Claude: `claude -p --output-format stream-json --verbose --session-id <uuid>` on the first turn, then `--resume <uuid>`. MCP comes from `--mcp-config <json> --strict-mcp-config` (nothing is written to Claude config); `--allowedTools mcp__xpedtr` lets the member use the team tools.
+  - Codex: `codex exec --json` on the first turn; the native thread id comes from the `thread.started` event, then `codex exec resume <thread-id>`. MCP comes from per-run `-c mcp_servers.xpedtr.*` overrides, with `default_tools_approval_mode="approve"` for the team tools.
+  - Session creation runs one handshake turn so the id exists in the harness store before Xpedtr records it. The recorded `native_session_ref` is the id the harness itself reported.
+  - `harness test <id> --model <m>` runs a live check: create a session, tell it a random word, reopen it by the stored id with a fresh process, and require that it recalls the word. Only a pass sets `native_resume_verified`.
+  - The permission mode maps to launch flags: Claude `bypassPermissions`/`acceptEdits`/`default`; Codex full bypass/`workspace-write`/`read-only`. Subscription login stays inside the harness; Xpedtr never reads credentials, and secret-looking environment variables are never forwarded.
+- **Xkodr** is an ACP harness through `xkodr-acp`, an app-server client (not part of Xkodr core). It attaches to the shared Xkodr app-server (`xkodr app-server daemon start`). ACP session id equals the native thread id, and the native resume command is `xkodr resume --remote unix://<XKODR_HOME>/app-server-control/app-server-control.sock <id>`; `harness test <id> --model <m> --provider <p>` proves it by creating a session with a sentinel and requiring that the native TUI, attached through that command, shows it. A standalone `xkodr exec resume` is refused while the app-server holds the thread.
+- **ACP harnesses** use the client described next.
+
+- For ACP harnesses Xpedtr acts as an **ACP client**. The scheduler starts the harness's ACP command once per member (for example `codex-acp`, `claude-agent-acp`, `gemini --acp`) and runs `initialize` and `session/new` with `cwd` set to the member's worktree. It then sends work through `session/prompt` and receives `session/update` streams. There is no per-turn CLI invocation and no output scraping.
 - **No per-harness MCP setup.** `session/new` carries `mcpServers`. ACP requires every agent to support stdio MCP servers; HTTP is an optional capability advertised at `initialize`. Xpedtr therefore passes `xpedtr mcp-stdio --token <member-token>`, a tiny stdio bridge to the daemon, and uses the HTTP endpoint directly when `mcpCapabilities.http` is true. Nothing is written into harness config files.
 - Remaining per-harness work is limited to: installing the ACP adapter, the harness's own login, and mapping the permission mode to launch flags.
 - ACP `session/request_permission` goes to the **policy engine**, which returns allow, deny, or ask. **Ask** creates an inbox item. Authority is therefore enforced outside role text.
 - **Xkodr** has no ACP support today (checked in `apohl79/xkodr`). Native ACP agent support is being added in Xkodr itself (`xkodr acp`) so all harnesses go through one path. Xpedtr has no Xkodr-specific adapter; until Xkodr ACP lands, Xkodr is simply not detected as an installed harness.
 - MCP tools are available **only inside factory sessions** because Xpedtr injects them per session. They are not installed globally in any harness.
 
-### Refining work with the lead (in the harness)
+### Refining work with the supervisor (in the harness)
 
-The lead is an ordinary harness session that the user can open in that harness's own UI.
+The supervisor is an ordinary harness session that the user can open in that harness's own UI.
 
-- **Harness-owned session:** Xpedtr starts the lead through ACP. When the harness persists ACP sessions in its own store (Xkodr threads, Claude sessions), the UI shows an **"Open in <harness>"** link or the resume command, for example `xkodr resume <session-id>`. The user talks to the lead there; Xpedtr keeps driving the same session via `session/load` when the user is not active.
-- **User-started lead:** the user can start a session in their harness and run `factory attach <factory> --role lead`. This registers the stdio MCP bridge with a lead token for that one session. This is the only case that touches harness MCP config.
-- Concurrent turns are avoided: while a user turn is running in the lead session, Factory queues its prompts to the lead.
+- **Harness-owned session:** Xpedtr starts the supervisor through ACP. When the harness persists ACP sessions in its own store (Xkodr threads, Claude sessions), the UI shows an **"Open in <harness>"** link or the resume command, for example `xkodr resume <session-id>`. The user talks to the supervisor there; Xpedtr keeps driving the same session via `session/load` when the user is not active.
+- **Native resumability is required for every real harness integration.** An ACP `session/load` or `session/resume` implementation alone is not sufficient. Xpedtr must expose the harness-native link or resume command and verify that it opens the same persisted conversation, with its prior context, in the harness's supported UI or CLI.
+- **User-started supervisor:** the user can start a session in their harness and run `factory attach <factory> --role supervisor`. This registers the stdio MCP bridge with a supervisor token for that one session. This is the only case that touches harness MCP config.
+- Concurrent turns are avoided: Xpedtr never starts turns in an attached supervisor session. **Known limitation (MVP):** messages to an attached supervisor are therefore not auto-delivered; the supervisor reads them with the MCP tools (`factory.context`, `message.*`) during its own turns.
 
 ### Message delivery and wake-up
 
-The supervisor owns one prompt queue per member.
+The scheduler owns one prompt queue per member.
 
 - If the member is idle, a new message, assignment, or cleared block is sent as the next prompt immediately.
 - If the member is busy, the item waits in the queue.
@@ -174,7 +188,7 @@ The supervisor owns one prompt queue per member.
 
 ### Bootstrap from a running agent
 
-Use `xpedtr factory create <name> --repo <path>... [--from-defaults]` or `POST /api/factories`. An existing agent session can bootstrap a factory by running the CLI. Xpedtr starts that factory's lead member, and the lead runs everything after that.
+Use `xpedtr factory create <name> --repo <path>... [--from-defaults]` or `POST /api/factories`. An existing agent session can bootstrap a factory by running the CLI. Xpedtr starts that factory's supervisor member, and the supervisor runs everything after that. Creation fails, and creates nothing, when the supervisor role has no model; pass `--supervisor-model <catalog model id>` (or set an installation default for the `supervisor` role). `--no-supervisor` creates a factory without a supervisor. If the model is set but the harness is not yet verified, the factory is created with the supervisor pending and `factory bootstrap-retry` starts it.
 
 ## 6. MCP tool surface (agents)
 
@@ -192,6 +206,43 @@ Calls are authenticated by a member token. Xpedtr derives the caller's factory a
 - `retro.facts(since)`
 
 Do not add a `status.report` tool.
+
+### CLI contract (complete management surface)
+
+The CLI is a first-class control surface, not a setup-only wrapper. Every core
+operation exposed by the UI or MCP has a CLI equivalent; no browser is needed
+to administer a factory or operate its team. The CLI talks to the same local
+daemon and SQLite-backed service as the UI and MCP server. Commands support
+human-readable output and stable `--json` output for scripts.
+
+```text
+xpedtr serve [--host 127.0.0.1] [--port auto]
+xpedtr setup [--permission-mode yolo|guarded|ask]
+xpedtr status [--json]
+xpedtr factory list|create|show|select|pause|resume|archive
+xpedtr repo list|add|remove
+xpedtr role list|show|create|update|retire|defaults
+xpedtr harness detect|list|priority|test|refresh-models|default
+xpedtr model list|select      # read-only catalog; use `role configure` to choose
+xpedtr role configure <role> --harness H --model M
+xpedtr ui [--no-open]         # opens the browser
+xpedtr member open|launch <id> # resume command / open in the harness desktop app
+xpedtr task list|show|create|claim|update|transition|block|unblock
+xpedtr member list|show|spawn|stop
+xpedtr message list|send|ack
+xpedtr decision list|show|record|search
+xpedtr policy show|set
+xpedtr events [--since ...] [--type ...]
+xpedtr retro generate|show
+xpedtr service install|uninstall|start|stop|restart|status|logs
+```
+
+Factory and task operations accept explicit IDs or use the selected factory.
+`--factory <id>` overrides selection. Commands fail with a concise error when
+no factory is selected rather than silently targeting the wrong one.
+Destructive actions require an explicit confirmation flag in non-interactive
+use. Shell completion and a full-screen terminal UI are optional and do not
+replace this command surface.
 
 ## 7. Authority and spend policy (per factory)
 
@@ -221,7 +272,7 @@ The setup wizard shows the mode and lets the user change it before the first fac
    - usage where known
 2. **Optional per-harness extractors** add tool-call counts, failures, and compactions to a run. They are only enrichment.
 3. **Raw transcripts** are opened only from a flagged item through `transcript_ref`.
-4. A retrospective runs after a milestone or on demand. Xpedtr generates the facts page. The lead or team lead records **one** process change with an owner as a decision or role update, and the next retrospective checks it.
+4. A retrospective runs after a milestone or on demand. Xpedtr generates the facts page. The supervisor or team lead records **one** process change with an owner as a decision or role update, and the next retrospective checks it.
 
 ## 9. Web UI
 
@@ -232,14 +283,14 @@ The UI should be simple, colorful, and fast.
 - **Left sidebar:** a factory switcher where each factory has its color dot and status, a "new factory" action, and installation settings.
 - **Factory view (default):** (one view per factory instance)
   - **Board:** grouped columns from section 4. Cards show stage chip, repository chips, assignee handle, blocked reason, and reopen count. Filters cover repository, label, member, and stage.
-  - **Inbox:** "Waiting for you" items, including `user.ask`, approvals, and permission prompts. Each item shows the summary, why it matters, time needed, option buttons, and an "Open lead in <harness>" link for longer discussion. The inbox has a count badge.
-  - **Notifications:** browser notification plus a **desktop notification** from the daemon (macOS Notification Center, Linux `notify-send`). Optional phone push through a pluggable notifier (for example ntfy) in M2.
-  - **Team:** members, role@version, model and harness, status, current task, the last event, an "Open in <harness>" link, and stop/restart actions.
+  - **Inbox:** "Waiting for you" items, including `user.ask`, approvals, and permission prompts. Each item shows the summary, why it matters, time needed, option buttons, and an "Open supervisor in <harness>" link for longer discussion. The inbox has a count badge.
+  - **Notifications:** browser Notification API only (the inbox also updates live over SSE). The daemon sends no OS-level notifications. Optional phone push through a pluggable notifier (for example ntfy) in M2.
+  - **Team:** members, role@version, model and harness, status, current task, the last event, an "Open session" action, and stop/restart actions.
   - **Activity:** a live event stream over SSE with filters.
   - **Roles and pipeline:** an editor with version history and diffs. Saving asks for the scope, `factory` or `installation`.
   - **Policy**
   - **Retro**
-- **Installation settings:** detected harnesses with priority order, "re-detect", and "test launch"; the model catalog; permission mode; default roles and pipeline; and host caps.
+- **Installation settings:** detected harnesses with priority order, "re-detect", and "test launch"; the default harness; the read-only model catalog per harness with "refresh models"; permission mode; default roles and pipeline; and host caps.
 
 ### Theme
 
@@ -280,7 +331,10 @@ Xpedtr uses CSS custom properties and switches mode with `prefers-color-scheme` 
 - **ACP:** start with the official Python ACP library. If it is heavier than a few hundred lines of stdio JSON-RPC, write the client directly. Decide after the spike in M0.
 - **Storage:** stdlib `sqlite3` in WAL mode, with plain SQL migrations.
 - **UI:** no build step. Use plain HTML, ES modules, CSS custom properties, `EventSource` for live updates, and no framework. Add a small dependency only when a feature needs it.
-- **CLI:** `factory serve | create | list | open`.
+- **CLI:** `xpedtr` implements the complete command surface in section 6,
+  backed by the same service as the UI and MCP. Use the standard library
+  `argparse` unless the ACP/server dependency stack already supplies a suitable
+  parser.
 
 ## 11. Starting points evaluated
 
@@ -296,14 +350,15 @@ Xpedtr uses CSS custom properties and switches mode with `prefers-color-scheme` 
 ## 12. Milestones
 
 - **M0 spike, 1–2 days:**
-  - Start `claude-agent-acp`, inject the stdio MCP bridge through `session/new`, and route one permission request.
-  - Same against `xkodr acp` once available (parallel work in the Xkodr repo).
-  - Exit criterion: each harness calls an Xpedtr MCP tool from a real session, and the session opens in the harness's own UI.
+  - Start Claude Code and Codex through their CLI drivers, inject the stdio MCP bridge per run, and verify native session resume. (The ACP client is exercised with the Xkodr mock.)
+  - Use a test ACP client/fixture to mock Xkodr until its ACP implementation is available; keep this mock out of production harness detection.
+  - Exit criterion: Claude calls an Xpedtr MCP tool from a real session, and a mock Xkodr agent exercises the same scheduler contract.
 - **M1 MVP:**
   - daemon, SQLite, and multiple factories
+  - complete `xpedtr` CLI from section 6, including service management and JSON output
   - internal tracker and default pipeline and roles
   - MCP tools from section 6
-  - supervisor with queue and wake-up
+  - scheduler with queue and wake-up
   - policy engine with launch flags and permission rules
   - web UI with switcher, board, inbox, team, activity, roles editor, and dark/light mode
 - **M2:**
@@ -314,46 +369,64 @@ Xpedtr uses CSS custom properties and switches mode with `prefers-color-scheme` 
 
 ## 13. Acceptance scenarios (M1)
 
-Each scenario runs on this host against the real daemon, UI, and two real harnesses: **Xkodr and Claude Code**. Xpedtr must not use any metered model.
+Each scenario runs on this host against the real daemon and UI. Use **Claude
+Code and Codex through their CLIs** as the real harnesses and a **mock Xkodr ACP agent** until
+Xkodr's native ACP support is available. The mock is test-only and cannot be
+selected as an installed production harness. Do not use any metered model.
 
-1. **Two factories:** create `alpha` with one repository and `beta` with two repositories. Switch between them in the UI. Boards, members, and roles are isolated. An `alpha` token calling `beta` data receives 403.
-2. **Bootstrap:**
-   - Run `factory create` from inside an Xkodr session.
-   - The lead member starts on the highest-priority detected harness (Xkodr).
-   - The user opens the lead session in the Xkodr app, refines a request, and the lead turns it into a task.
-   - The lead calls `factory.context` and creates a task.
-   - The task appears live on the board within 1 second.
-3. **Pipeline with independence:**
-   - The team lead spawns an implementer on Claude and a reviewer on Xkodr.
+1. **CLI-only factory lifecycle:** without opening the web UI, use `xpedtr`
+   commands to initialize defaults, create/select a factory, add two
+   repositories, create a task, set a role, detect/list harnesses, spawn and
+   stop a member, block/unblock the task, record a decision, inspect events,
+   generate a retrospective, pause/resume, and output JSON. Verify persisted
+   state after restarting the CLI process.
+2. **Two factories:** create `alpha` with one repository and `beta` with two repositories using the CLI. Switch between them in the CLI and UI. Boards, members, and roles are isolated. An `alpha` token calling `beta` data is refused: MCP tool calls return an `isError` result indistinguishable from "not found" (no existence leak), and an invalid or unknown token gets HTTP 401.
+3. **Bootstrap:** run `xpedtr factory create` from inside the real Claude Code supervisor session. The user can open the same supervisor conversation in Claude's supported UI/session surface, refine a request there, and the supervisor turns it into a task. The supervisor calls `factory.context`; the task appears live on the board within 1 second.
+4. **Pipeline with independence:**
+   - The team lead spawns an implementer on Claude and a reviewer on the mocked Xkodr ACP agent.
    - The implementer moves the task to review.
    - An attempt by the implementer to pass review itself is rejected.
    - The reviewer returns the task with a finding, so `reopen_count` becomes 1.
    - The task then reaches done.
-4. **Delivery and wake-up:**
+5. **Delivery and wake-up:**
    - Send a message to a busy member. It is queued and delivered when the member becomes idle.
    - Block a task on the user, then answer in the inbox.
    - The blocked member is prompted automatically.
    - `delivered` and `acknowledged` are recorded.
-5. **Authority:**
+6. **Authority:**
    - In `yolo` mode, no permission prompt reaches the inbox.
    - Then switch the factory to `guarded`:
    - A member tries `git push` without permission.
    - The ACP permission request is denied by policy, or creates an inbox ask if the rule is `ask`.
    - A `metered` model cannot be spawned without a budget.
-6. **Roles:**
-   - The lead updates `reviewer` at factory scope. It creates version 2, and the next spawn uses it.
-   - Installation-scope updates by the lead create an approval item.
+7. **Roles:**
+   - The supervisor updates `reviewer` at factory scope. It creates version 2, and the next spawn uses it.
+   - Installation-scope updates by the supervisor create an approval item.
    - After approval, a new factory gets the new default, while existing factories are unchanged.
-7. **Retro:** after scenarios 3 and 4, the retrospective page shows:
+8. **Retro:** after scenarios 4 and 5, the retrospective page shows:
    - stage cycle times
    - reopen rate
    - user wait time
    - delivery latency
    - usage marked unknown where the harness did not report it
-8. **UI:** dark and light mode match the token table. Light-mode text and controls pass WCAG AA. The board and inbox are usable at 390 px width. A `user.ask` produces a desktop notification.
-9. **Detection:** with Codex absent and Xkodr and Claude installed, `auto` resolves to Xkodr; disabling Xkodr in settings makes new spawns use Claude.
-10. **Roles at runtime:** the lead creates a new `security-reviewer` role via MCP in a running factory and spawns it without a restart.
+9. **UI:** dark and light mode match the token table. Light-mode text and controls pass WCAG AA. The board and inbox are usable at 390 px width. A `user.ask` produces a browser notification once permission is granted.
+10. **Detection:** with Claude installed and the Xkodr test mock available, production harness detection lists Claude but never offers the mock as a real harness. `auto` selects Claude.
+11. **Roles at runtime:** the supervisor creates a new `security-reviewer` role via MCP in a running factory and spawns it without a restart.
+12. **Native harness continuation:** for every real harness integration, start a supervisor through Xpedtr, open the native resume link or run the supplied native resume command, and verify that the same conversation and prior context continue in the harness. ACP-only resume does not pass.
 
 ## 14. Decisions and open questions
 
-Decided (user): product/repository name `Xpedtr` (pronounced “expediter”); repository location `~/workspace/code/xpedtr`; runs unattended forever; desktop notifications yes; harness by detection and priority Xkodr → Codex → Claude → Cursor → Gemini → others; `yolo` default but configurable; "team lead" instead of "coordinator"; acceptance on Xkodr + Claude on this host; Xkodr gets native ACP.
+Decided (user): product/repository name `Xpedtr` (pronounced “expediter”); repository location `~/workspace/code/xpedtr`; runs unattended forever; browser notifications only (no daemon desktop notifications); harness by detection and priority Xkodr → Codex → Claude → Cursor → Gemini → others; `yolo` default but configurable; "team lead" instead of "coordinator"; complete CLI administration; use Claude over ACP and mock Xkodr at the ACP boundary for now; Xkodr native ACP is a later integration, not an MVP blocker.
+
+### Opening a member's session from the UI (and CLI)
+
+`member.launch` (`xpedtr member launch <id>`, the Team tab's "Open session") resumes the member's native session where the user already works:
+
+- **Claude:** deep link `claude://resume?session=<id>` into Claude.app.
+- **Codex:** deep link `codex://threads/<id>` into Codex.app or ChatGPT.app.
+- **Xkodr:** the desktop app (`org.e47.xedoc.desktop`) registers no URL scheme and accepts no thread argument, so it can only be brought to the front (`open -a Xkodr`); the UI then tells the user which session id to select. The embedded terminal (`xkodr resume --remote unix://.../app-server-control.sock <id>`) opens the exact session. A real deep link needs support in the Xkodr app.
+- **Fallback:** an embedded terminal (xterm.js, vendored under `web/vendor/`) over a loopback websocket `/api/terminal/<factory>/<member>`. The command is derived by the daemon from the member's verified `native_resume_template`, never from the client; the socket needs the UI session cookie and a same-origin `Origin`. The command runs in the member's worktree, or for an attached session in the `--cwd` recorded at attach (Claude can only resume from the directory the session was started in).
+
+### UI address and session
+
+The UI is always at `http://127.0.0.1:50505/` with no token in the URL. If 50505 is taken, the daemon picks a free port, stores it in `~/.xpedtr/ui-port`, and uses that port from then on (it retries the stored port briefly on restart before moving). `xpedtr ui` prints the URL and opens it. The browser gets an HttpOnly, SameSite=Strict session cookie from `POST /api/session`, which requires `Origin` equal to the daemon's own origin and rejects cross-site `Sec-Fetch-Site`; the `Host` check blocks DNS rebinding. Any local process can still forge those headers, so this protects against web pages, not against other programs of the same user (who can read `daemon.json` anyway).

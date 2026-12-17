@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Xpedtr</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/vendor/xterm.js"></script>
+  <script defer src="/vendor/addon-fit.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><img class="brand-mark" src="/logo.svg" alt="" width="34" height="34"><strong>Xpedtr</strong><button id="theme" class="icon" title="Toggle theme" aria-label="Toggle theme">◐</button></div>
+      <div class="side-heading">Factories <button id="new-factory" class="icon" title="New factory" aria-label="New factory">＋</button></div>
+      <div id="factories" class="factories"></div>
+      <button id="installation" class="side-link">⚙ <span>Installation</span></button>
+    </aside>
+    <main>
+      <header class="topbar"><div><div class="eyebrow">FACTORY</div><h1 id="factory-name">Xpedtr</h1></div><div id="factory-actions"></div></header>
+      <nav id="tabs" aria-label="Factory views"></nav>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section id="content" aria-live="polite"></section>
+    </main>
+  </div>
+  <dialog id="dialog"><form method="dialog" id="dialog-form"><div id="dialog-content"></div><div class="dialog-actions"><button value="cancel" class="secondary">Cancel</button><button id="dialog-submit" value="default">Save</button></div></form></dialog>
+</body>
+</html>

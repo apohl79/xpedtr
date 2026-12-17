@@ -1,0 +1,108 @@
+"""Opt-in: released xkodr-acp (shared app-server client) through a real daemon and CLI.
+
+XPEDTR_XKODR_ACP=1 pytest tests/test_xkodr_acp_native.py   (needs `xkodr` and `xkodr-acp` on PATH)
+Uses an isolated XKODR_HOME and a loopback fake model; no real model or credential is touched.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from test_daemon import seed_model, command, daemon  # noqa: F401
+
+XKODR, ACP = shutil.which("xkodr"), shutil.which("xkodr-acp")
+
+
+@pytest.mark.skipif(not os.environ.get("XPEDTR_XKODR_ACP") or not XKODR or not ACP, reason="opt-in; requires xkodr and xkodr-acp")
+def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
+    requests = []
+
+    class Model(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_error(404)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            item = {"id": "m", "type": "message", "status": "completed", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "OK", "annotations": []}]}
+            response = {"id": "r", "object": "response", "created_at": 1, "status": "completed", "model": body["model"],
+                        "output": [item], "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+            events = [{"type": "response.created", "response": dict(response, status="in_progress", output=[])},
+                      {"type": "response.output_item.added", "output_index": 0, "item": item},
+                      {"type": "response.output_item.done", "output_index": 0, "item": item},
+                      {"type": "response.completed", "response": response}]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for event in events:
+                self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *_):
+            pass
+
+    model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    home = Path("/tmp") / f"xpx{os.getpid()}"
+    home.mkdir(exist_ok=True)
+    sock = home / "app-server-control" / "app-server-control.sock"
+    sock.parent.mkdir(exist_ok=True)
+    config = ["-c", 'model="local-probe"', "-c", 'model_provider="local"',
+              "-c", f'model_providers.local.base_url="http://127.0.0.1:{model.server_port}/v1"',
+              "-c", 'model_providers.local.name="local"', "-c", 'model_providers.local.wire_api="responses"',
+              "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+    xenv = {"HOME": str(home), "XKODR_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(home)}
+    server = subprocess.Popen([XKODR, "app-server", "--listen", f"unix://{sock}", *config], env=xenv,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if sock.exists():
+                break
+            time.sleep(0.2)
+        env, start = daemon
+        env.update(xenv)
+        start()
+        command(env, "harness", "create", "xk", "--kind", "acp", "--command", ACP,
+                "--arg=--socket", "--arg", str(sock), "--env-allow", "HOME", "--env-allow", "XKODR_HOME",
+                "--env-allow", "PATH", "--env-allow", "TMPDIR",
+                "--native-resume-template", f"{XKODR} resume --remote unix://{sock} {{session_id}}")
+        tested = command(env, "harness", "test", "xk", "--model", "local-probe", "--provider", "local")
+        assert tested["native_resumability_verified"] and tested["error"] is None, tested
+        seed_model(env, "xk-model", "xk", "local-probe", "free-local", provider="local")
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        (repo / "f").write_text("x")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "i"], check=True)
+        factory = command(env, "factory", "create", "xk-factory", "--budget-usd", "1", "--no-supervisor")
+        command(env, "factory", "select", factory["id"])
+        command(env, "repo", "add", str(repo))
+        command(env, "role", "create", "analyst", "--instructions", "Answer briefly.")
+        member = command(env, "member", "spawn", "analyst", "--harness", "xk", "--model", "xk-model")
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            shown = command(env, "member", "show", member["id"])
+            assert shown["status"] != "failed", (shown, [e for e in command(env, "events") if e["type"] == "member.failed"])
+            if shown["status"] == "idle" and shown["native_session_ref"]:
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError(shown)
+        opened = command(env, "member", "open", member["id"])
+        assert shown["native_session_ref"] in opened["command"] and "--remote" in opened["command"]
+        command(env, "member", "stop", member["id"], "--yes")
+    finally:
+        server.terminate()
+        model.shutdown()

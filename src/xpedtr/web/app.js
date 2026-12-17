@@ -1,0 +1,528 @@
+"use strict";
+
+const state = { factories: [], factory: null, tab: "Board", inbox: [], tasks: [], members: [], repos: [], events: [], filters: {}, initialized: false, refreshing: false };
+const tabs = ["Board", "Inbox", "Team", "Activity", "Roles & pipeline", "Policy", "Retro", "Configuration"];
+const $ = selector => document.querySelector(selector);
+const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+const list = value => Array.isArray(value) ? value : [];
+const comma = value => value.split(",").map(item => item.trim()).filter(Boolean);
+let eventStream = null;
+let streamFactory = null;
+let streamDirty = false;
+
+function connectEvents(factoryId) {
+  if (streamFactory === factoryId) return;
+  if (eventStream) eventStream.close();
+  eventStream = null;
+  streamFactory = factoryId;
+  if (!factoryId) return;
+  eventStream = new EventSource(`/api/factories/${encodeURIComponent(factoryId)}/events`);
+  eventStream.addEventListener("changed", () => { streamDirty = true; poll(); });
+}
+
+async function startSession() {
+  const response = await fetch("/api/session", { method: "POST" });
+  if (!response.ok) throw new Error((await response.json()).error || "Could not start UI session");
+}
+
+async function api(operation, params = {}, factory = state.factory, retried = false) {
+  let response;
+  try {
+    response = await fetch("/api/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ operation, params, factory_id: factory?.id || null })
+    });
+  } catch {
+    throw new Error("Cannot reach the Xpedtr daemon (it may be restarting). Retrying automatically.");
+  }
+  if (response.status === 401 && !retried) {
+    // The daemon restarted and forgot this browser session; start a new one and retry once.
+    await startSession();
+    streamFactory = null;
+    return api(operation, params, factory, true);
+  }
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || `Request failed (${response.status})`);
+  return result;
+}
+
+function notice(error, kind = "error") {
+  const element = $("#notice");
+  element.textContent = error instanceof Error ? error.message : error;
+  element.dataset.kind = kind;
+}
+const info = message => notice(message, "info");
+function button(label, action, attrs = "") { return `<button type="button" class="secondary" data-action="${esc(action)}" ${attrs}>${esc(label)}</button>`; }
+function select(label, key, values) {
+  return `<label>${esc(label)}<select data-filter="${key}"><option value="">All</option>${values.map(value => `<option value="${esc(value)}" ${state.filters[key] === value ? "selected" : ""}>${esc(value)}</option>`).join("")}</select></label>`;
+}
+function openDialog(title, fields, submit, label = "Save") {
+  $("#dialog-content").innerHTML = `<h2>${esc(title)}</h2><p id="dialog-error" role="alert"></p>${fields}`;
+  $("#dialog-submit").textContent = label;
+  const dialog = $("#dialog");
+  $("#dialog-form").onsubmit = async event => {
+    if (event.submitter?.value === "cancel") return;
+    event.preventDefault();
+    try { await submit(new FormData(event.currentTarget)); dialog.close(); await refresh(); }
+    catch (error) { $("#dialog-error").textContent = error instanceof Error ? error.message : String(error); }
+  };
+  dialog.showModal();
+}
+const field = (label, name, value = "", type = "text", required = false) => `<label>${esc(label)}<input name="${esc(name)}" type="${type}" value="${esc(value)}" ${required ? "required" : ""}></label>`;
+function checks(legend, name, options, selected) {
+  const known = new Set(options.map(([value]) => value));
+  const all = [...options, ...selected.filter(value => !known.has(value)).map(value => [value, value])];
+  return `<fieldset class="checks"><legend>${esc(legend)}</legend>${all.map(([value, label]) => `<label class="check"><input type="checkbox" name="${esc(name)}" value="${esc(value)}" ${selected.includes(value) ? "checked" : ""}>${esc(label)}</label>`).join("")}</fieldset>`;
+}
+function stageRow(stage = { name: "", gates: {} }) {
+  const gates = stage.gates || {};
+  const gate = (key, label) => `<label class="check"><input type="checkbox" data-gate="${key}" ${gates[key] ? "checked" : ""}>${label}</label>`;
+  return `<div class="stage-row"><input class="stage-name" placeholder="Stage name" value="${esc(stage.name)}" required>${gate("requires_acceptance", "Needs acceptance criteria")}${gate("independent_member", "Different member than implementer")}<select data-gate="requires_permission"><option value="">Anyone may move it in</option><option value="integrate" ${gates.requires_permission === "integrate" ? "selected" : ""}>Needs integrate permission</option></select><span class="actions">${button("↑", "stage-up")}${button("↓", "stage-down")}${button("Remove", "stage-remove")}</span></div>`;
+}
+const stageEditor = stages => `<div id="stage-rows">${stages.map(stageRow).join("")}</div>${button("Add stage", "stage-add")}`;
+function readStages() {
+  return [...document.querySelectorAll("#stage-rows .stage-row")].map(row => {
+    const gates = {};
+    row.querySelectorAll("input[data-gate]").forEach(box => { if (box.checked) gates[box.dataset.gate] = true; });
+    const permission = row.querySelector("select[data-gate]").value;
+    if (permission) gates.requires_permission = permission;
+    return { name: row.querySelector(".stage-name").value.trim(), gates };
+  });
+}
+const folderField = (label, name, value = "", required = false) => `<div class="field"><span>${esc(label)}</span><div class="folder"><input name="${esc(name)}" value="${esc(value)}" readonly ${required ? "required" : ""} placeholder="No folder chosen">${button("Choose folder…", "browse-folder", `data-name="${esc(name)}"`)}${required ? "" : button("Clear", "folder-clear", `data-name="${esc(name)}"`)}</div><div class="folder-browser" data-for="${esc(name)}" hidden></div></div>`;
+const numberSelect = (label, name, value, max) => `<label>${esc(label)}<select name="${esc(name)}">${Array.from({ length: max }, (_, index) => index + 1).map(n => `<option ${Number(value) === n ? "selected" : ""}>${n}</option>`).join("")}</select></label>`;
+async function showFolders(name, path) {
+  const box = document.querySelector(`.folder-browser[data-for="${name}"]`);
+  const result = await api("fs.browse", { path }, null);
+  state.browse = { name, result };
+  box.hidden = false;
+  box.innerHTML = `<div class="folder-path mono">${esc(result.path)}</div><div class="actions">${result.parent ? button("↑ Up", "folder-go", `data-path="${esc(result.parent)}" data-name="${esc(name)}"`) : ""}${button("Home", "folder-go", `data-path="${esc(result.home)}" data-name="${esc(name)}"`)}${button(result.git ? "Use this repository" : "Use this folder", "folder-use", `data-name="${esc(name)}"`)}</div><div class="folder-list">${result.dirs.map(dir => `<button type="button" class="folder-item" data-action="folder-go" data-path="${esc(dir.path)}" data-name="${esc(name)}"><span>📁 ${esc(dir.name)}</span>${dir.git ? `<span class="chip ok">git</span>` : ""}</button>`).join("") || `<p class="muted">No sub-folders.</p>`}</div>`;
+}
+const textField = (label, name, value = "") => `<label>${esc(label)}<textarea name="${esc(name)}">${esc(value)}</textarea></label>`;
+
+async function refresh() {
+  notice("");
+  const selected = state.factory?.id || (!state.initialized ? (await api("status", {}, null)).selected_factory?.id : null);
+  state.factories = await api("factory.list", {}, null);
+  state.factory = state.factories.find(factory => factory.id === selected) || state.factories.find(factory => factory.status !== "archived") || null;
+  connectEvents(state.factory?.id || null);
+  if (state.factory) {
+    const previous = new Set(state.inbox.map(item => item.id));
+    [state.tasks, state.inbox, state.members, state.repos, state.events] = await Promise.all(
+      ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation))
+    );
+    if (state.initialized && "Notification" in window && Notification.permission === "granted") {
+      for (const item of state.inbox.filter(item => !previous.has(item.id))) new Notification(item.summary, { body: item.why });
+    }
+  } else {
+    Object.assign(state, { tasks: [], inbox: [], members: [], repos: [], events: [] });
+  }
+  renderShell();
+  await renderView();
+  state.initialized = true;
+}
+
+async function poll() {
+  if (state.refreshing || $("#dialog").open || ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  state.refreshing = true;
+  try {
+    const old = JSON.stringify([state.factories, state.tasks, state.inbox, state.members, state.repos, state.events]);
+    const factories = await api("factory.list", {}, null);
+    const factory = factories.find(item => item.id === state.factory?.id);
+    if (!factory) { if (JSON.stringify(factories) !== JSON.stringify(state.factories)) await refresh(); return; }
+    const [tasks, inbox, members, repos, events] = await Promise.all(
+      ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation, {}, factory))
+    );
+    if (streamDirty || JSON.stringify([factories, tasks, inbox, members, repos, events]) !== old) {
+      streamDirty = false;
+      await refresh();
+    }
+  } catch (error) { notice(error); }
+  finally { state.refreshing = false; }
+}
+
+function renderShell() {
+  $("#factories").innerHTML = state.factories.map(factory => `<button class="factory ${factory.id === state.factory?.id && state.tab !== "Installation" ? "active" : ""}" data-factory="${esc(factory.id)}"><span class="dot" style="background:${esc(factory.color)}"></span><span>${esc(factory.name)}</span><small>${esc(factory.status)}</small></button>`).join("");
+  $("#factory-name").textContent = state.tab === "Installation" ? "Installation" : state.factory?.name || "Your factories";
+  $(".eyebrow").textContent = state.tab === "Installation" || !state.factory ? "WORKSPACE" : "FACTORIES / WORKSPACE";
+  $("#installation").classList.toggle("active", state.tab === "Installation");
+  const bootstrap = state.factory?.bootstrap;
+  $("#factory-actions").innerHTML = state.factory && state.tab !== "Installation" ? (bootstrap && ["pending", "failed_prelaunch", "failed_ambiguous"].includes(bootstrap.status) ? `<span class="muted">Supervisor ${esc(bootstrap.status)}: ${esc(bootstrap.reason)}</span>${state.factory.status === "active" && bootstrap.status !== "failed_ambiguous" ? button("Retry supervisor", "retry-bootstrap") : ""}` : "") + (state.factory.bootstrap ? button("Restart supervisor", "restart-supervisor") : "") + button(state.factory.status === "paused" ? "Resume" : "Pause", "pause") : "";
+  $("#tabs").innerHTML = state.tab === "Installation" || !state.factory ? "" : tabs.map(tab => `<button class="${state.tab === tab ? "active" : ""}" aria-current="${state.tab === tab ? "page" : "false"}" data-tab="${esc(tab)}">${esc(tab)}${tab === "Inbox" && state.inbox.length ? `<span class="badge">${state.inbox.length}</span>` : ""}</button>`).join("");
+}
+
+const columnIcons = { "New": "✦", "Ready": "◎", "WIP": "◐", "Blocked / waiting": "⏸", "Done": "✔" };
+function taskColumn(task) {
+  if (["blocked", "waiting_user"].includes(task.state)) return "Blocked / waiting";
+  if (task.state === "done") return "Done";
+  if (task.state === "new") return "New";
+  if (task.state === "ready") return "Ready";
+  return "WIP";
+}
+function board() {
+  const repos = Object.fromEntries(state.repos.map(repo => [repo.id, repo.path.split("/").filter(Boolean).pop() || repo.path]));
+  const members = Object.fromEntries(state.members.map(member => [member.id, member.handle]));
+  const labels = [...new Set(state.tasks.flatMap(task => list(task.labels)))].sort();
+  const stages = [...new Set(state.tasks.map(task => task.stage))].sort();
+  const filtered = state.tasks.filter(task =>
+    (!state.filters.repo || task.repo_ids.includes(state.filters.repo)) &&
+    (!state.filters.label || task.labels.includes(state.filters.label)) &&
+    (!state.filters.member || task.assignee_id === state.filters.member) &&
+    (!state.filters.stage || task.stage === state.filters.stage));
+  const repoOptions = state.repos.map(repo => `<option value="${esc(repo.id)}" ${state.filters.repo === repo.id ? "selected" : ""}>${esc(repos[repo.id])}</option>`).join("");
+  const memberOptions = state.members.map(member => `<option value="${esc(member.id)}" ${state.filters.member === member.id ? "selected" : ""}>${esc(member.handle)}</option>`).join("");
+  const filters = `<label>Repository<select data-filter="repo"><option value="">All</option>${repoOptions}</select></label>${select("Label", "label", labels)}<label>Member<select data-filter="member"><option value="">All</option>${memberOptions}</select></label>${select("Stage", "stage", stages)}`;
+  const columns = ["New", "Ready", "WIP", "Blocked / waiting", "Done"].map(column => {
+    const tasks = filtered.filter(task => taskColumn(task) === column);
+    return `<section class="column" data-col="${esc(column)}"><div class="column-head" data-icon="${columnIcons[column]}">${esc(column)} <span>${tasks.length}</span></div>${tasks.map(task => `<article class="card"><h3>${esc(task.title)}</h3><div class="mono muted">${esc(task.id)}</div><div class="chips"><span class="chip stage">${esc(task.stage)}</span>${task.repo_ids.map(id => `<span class="chip">${esc(repos[id] || id)}</span>`).join("")}${task.assignee_id ? `<span class="chip">@${esc(members[task.assignee_id] || task.assignee_id)}</span>` : ""}${task.reopen_count ? `<span class="chip">Reopened ${task.reopen_count}</span>` : ""}</div>${task.blocked_reason ? `<p class="chip blocked">${esc(task.blocked_reason)}</p>` : ""}</article>`).join("")}</section>`;
+  }).join("");
+  return `<div class="row board-heading"><h2>Task board <small>${filtered.length === state.tasks.length ? state.tasks.length : `${filtered.length} of ${state.tasks.length}`} ${state.tasks.length === 1 ? "task" : "tasks"}</small></h2><button data-action="new-task">＋ New task</button></div><div class="toolbar">${filters}</div><div class="board">${columns}</div>`;
+}
+const viewMarks = {
+  inbox: "M3 13l3-8h12l3 8v6H3z M3 13h5l2 3h4l2-3h5",
+  team: "M4 20v-2a5 5 0 0 1 10 0v2 M13 5a4 4 0 0 1 0 8 M17 15a4 4 0 0 1 4 4 M12 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  activity: "M2 12h5l3-8 4 16 3-8h5", roles: "M4 4h6v6H4z M14 14h6v6h-6z M7 10v7h7",
+  settings: "M3 7h6m4 0h8M3 17h10m4 0h4 M9 4v6m4 4v6", retro: "M4 3v17h17 M8 16v-5m5 5V6m5 10v-8",
+  repo: "M3 6h7l2 2h9v11H3z", harness: "M4 4h16v16H4z M7 9l3 3-3 3m6 0h4"
+};
+function mark(name) {
+  return `<span class="view-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${viewMarks[name]}"></path></svg></span>`;
+}
+function heading(icon, title, action = "", count = null) {
+  return `<header class="view-head"><div>${mark(icon)}<h2>${esc(title)}</h2>${count === null ? "" : `<small class="badge">${count}</small>`}</div>${action}</header>`;
+}
+function facts(entries) {
+  return `<dl class="facts">${entries.map(([key, value]) => `<div><dt>${esc(key)}</dt><dd>${esc(value ?? "Not set")}</dd></div>`).join("")}</dl>`;
+}
+function rawDetails(label, value, key = label) {
+  return `<details class="payload" data-detail="${esc(key)}"><summary>${esc(label)}</summary><pre>${esc(JSON.stringify(value, null, 2))}</pre></details>`;
+}
+function pipelineStrip(names) {
+  return `<ol class="pipeline-strip">${names.map((name, i) => `<li><small>${String(i + 1).padStart(2, "0")}</small>${esc(name)}</li>`).join("")}</ol>`;
+}
+function inbox() {
+  return `${heading("inbox", "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", state.inbox.length)}<div class="queue">${state.inbox.length ? state.inbox.map(item => `<article class="card"><div class="row"><h3>${esc(item.summary)}</h3><span class="chip">${esc(item.kind)}</span></div><p>${esc(item.why)}</p>${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}<div class="actions">${list(item.options).map((option, index) => button(option, "answer", `data-id="${esc(item.id)}" data-index="${index}"`)).join("")}${item.kind !== "user.ask" ? button("Approve", "approve", `data-id="${esc(item.id)}"`) + button("Reject", "reject", `data-id="${esc(item.id)}"`) : ""}${button("Reply…", "reply", `data-id="${esc(item.id)}"`)}</div></article>`).join("") : `<p class="empty">Your inbox is clear.</p>`}</div>`;
+}
+function team() {
+  const inactive = member => ["failed", "stopped"].includes(member.status);
+  const shown = state.showInactive ? state.members : state.members.filter(member => !inactive(member));
+  const hidden = state.members.filter(inactive).length;
+  const toggle = hidden ? button(state.showInactive ? "Hide stopped and failed" : `Show stopped and failed (${hidden})`, "toggle-inactive") : "";
+  return `${heading("team", "Team roster", toggle, shown.length)}<div class="catalog roster">${shown.length ? shown.map(member => {
+    const last = state.events.find(event => event.member_id === member.id);
+    return `<article class="card"><div class="row"><h3><span class="avatar" aria-hidden="true">${esc(member.handle.slice(0, 2).toUpperCase())}</span>@${esc(member.handle)}</h3><span class="chip status ${esc(member.status)}">${esc(member.status)}</span></div>${facts([["Role", `${member.role_name}@${member.role_version}`], ["Harness", member.harness_id || "Not assigned"], ["Model", member.model_id || "Harness default"], ["Current task", member.current_task_id || "None"], ["Last event", last?.type || "None"]])}<div class="actions">${member.native_session_ref ? button("Open session", "launch-member", `data-id="${esc(member.id)}"`) + button("Terminal", "terminal-member", `data-id="${esc(member.id)}"`) + button("Resume command", "open-member", `data-id="${esc(member.id)}"`) : ""}${!inactive(member) ? button("Stop", "stop-member", `data-id="${esc(member.id)}"`) : ""}</div></article>`;
+  }).join("") : `<p class="empty">No active members.</p>`}</div>`;
+}
+function activity() {
+  const types = [...new Set(state.events.map(event => event.type))].sort();
+  return `${heading("activity", "Activity log", select("Event type", "event", types))}<div class="timeline">${state.events.filter(event => !state.filters.event || state.filters.event === event.type).map(event => `<article class="card"><div class="row"><strong>${esc(event.type)}</strong><small>${esc(event.ts)}</small></div><p class="muted">${esc(event.actor)}${event.task_id ? ` · ${esc(event.task_id)}` : ""}${event.member_id ? ` · ${esc(event.member_id)}` : ""}</p>${rawDetails("Event data", event.data, event.id)}</article>`).join("") || `<p class="empty">No activity yet.</p>`}</div>`;
+}
+function harnessModelPickers(role, harnesses, models, prefix = "") {
+  const harness = role.selected_harness || "";
+  const harnessOptions = `<option value="">default${state.defaultHarness ? ` (${esc(state.defaultHarness)})` : " (auto)"}</option>` + harnesses.filter(item => item.installed).map(item => `<option value="${esc(item.id)}" ${harness === item.id ? "selected" : ""}>${esc(item.id)}</option>`).join("");
+  const modelOptions = `<option value="">harness default model</option>` + harnesses.filter(item => item.installed && (!harness || item.id === harness)).map(item => {
+    const own = models.filter(model => model.harness_id === item.id);
+    return own.length ? `<optgroup label="${esc(item.id)}">${own.map(model => `<option value="${esc(model.id)}" ${role.selected_model === model.id ? "selected" : ""}>${esc(model.provider ? `${model.provider}/${model.provider_model}` : model.provider_model)}</option>`).join("")}</optgroup>` : "";
+  }).join("");
+  const selected = models.find(model => model.id === role.selected_model);
+  const levels = selected ? selected.efforts : [...new Set(models.filter(model => !harness || model.harness_id === harness).flatMap(model => model.efforts))];
+  const effortOptions = `<option value="">harness default effort</option>` + levels.map(level => `<option value="${esc(level)}" ${role.selected_effort === level ? "selected" : ""}>${esc(level)}</option>`).join("");
+  return `<label class="picker">Harness<select name="${prefix}harness" data-role-harness>${harnessOptions}</select></label><label class="picker">Model<select name="${prefix}model">${modelOptions}</select></label><label class="picker">Effort<select name="${prefix}effort" ${levels.length ? "" : "disabled"}>${effortOptions}</select></label>`;
+}
+async function roles() {
+  const [roles, pipeline, harnesses, models, defaultHarness] = await Promise.all([api("role.list"), api("pipeline.show"), api("harness.list", {}, null), api("model.list", {}, null), api("harness.default", {}, null)]);
+  state.defaultHarness = defaultHarness.default_harness;
+  return `${heading("roles", "Pipeline", button("Edit pipeline", "edit-pipeline"))}${pipelineStrip(pipeline.map(stage => stage.name))}${heading("team", "Role library", button("New role", "new-role"), roles.length)}<div class="catalog role-library">${roles.map(role => `<article class="card"><div class="row"><h3>${esc(role.name)} <span class="muted">v${role.version}</span></h3><div class="actions">${button("History", "role-history", `data-name="${esc(role.name)}" data-scope="factory"`)}${button("Edit", "edit-role", `data-name="${esc(role.name)}"`)}</div></div><details class="instructions" data-detail="${esc(role.name)}"><summary>${esc(role.instructions.split("\n").filter(line => line.startsWith("You are")).pop() || role.instructions.split("\n")[0])}</summary><div>${esc(role.instructions)}</div></details><form class="grid2" data-role-form="${esc(role.name)}">${harnessModelPickers(role, harnesses, models)}</form></article>`).join("")}</div>`;
+}
+async function policy() {
+  const policy = await api("policy.show");
+  const fields = [
+    ["Permission mode", "permission_mode", policy.permission_mode],
+    ["Budget (USD)", "budget_usd", policy.budget_usd],
+    ["Model allowlist", "model_allowlist", list(policy.model_allowlist).join(", ") || "All models"],
+    ["Allow push", "integration.allow_push", policy.integration?.allow_push],
+    ["Allow merge", "integration.allow_merge", policy.integration?.allow_merge],
+    ["Network", "network", policy.network]
+  ];
+  return `${heading("settings", "Factory policy")}<div class="setting-list">${fields.map(([label, key, value]) => `<div class="setting-row"><strong>${esc(label)}</strong><span>${esc(typeof value === "boolean" ? (value ? "Allowed" : "Not allowed") : value ?? "Not set")}</span>${button("Edit", "edit-policy", `data-key="${esc(key)}" aria-label="Edit ${esc(label)}"`)}</div>`).join("")}</div>`;
+}
+async function configuration() {
+  return `${heading("repo", "Repositories", button("Add repository", "add-repo"), state.repos.length)}<div class="queue">${state.repos.map(repo => `<article class="card"><div class="row"><div><strong>${esc(repo.path)}</strong><p class="muted">${esc(repo.default_branch)}</p></div>${button("Remove", "remove-repo", `data-id="${esc(repo.id)}"`)}</div></article>`).join("") || `<p class="empty">No repositories configured.</p>`}</div>${heading("settings", "Factory settings", button("Edit factory", "edit-factory"))}${facts([["Worktree root", state.factory.worktree_root], ["Concurrency cap", state.factory.concurrency_cap]])}`;
+}
+async function installation() {
+  const [settings, harnesses, models, defaults] = await Promise.all([api("installation.show", {}, null), api("harness.list", {}, null), api("model.list", {}, null), api("role.defaults", {}, null)]);
+  const defaultHarness = (await api("harness.default", {}, null)).default_harness;
+  state.defaultHarness = defaultHarness;
+  const defaultPicker = `<div class="default-picker"><label class="picker">Default harness<select data-default-harness><option value="">auto: highest-priority verified harness</option>${harnesses.filter(h => h.installed).map(h => `<option value="${esc(h.id)}" ${defaultHarness === h.id ? "selected" : ""}>${esc(h.id)}</option>`).join("")}</select></label></div>`;
+  return `${heading("harness", "Harness catalog", button("Re-detect", "detect"), harnesses.length)}${defaultPicker}<div class="catalog">${harnesses.map((harness, index) => `<article class="card"><div class="row"><strong>${esc(harness.id)}</strong><span class="chip ${harness.installed ? "ok" : "warn"}">${harness.installed ? "Installed" : "Not found"}</span></div><p class="mono">${esc(harness.command)}</p><p class="muted">Priority ${harness.priority} · ${harness.healthy ? "Healthy" : "Not verified (run Test launch)"}</p>${harness.supports.last_test ? `<p class="note ${harness.supports.last_test.ok ? "ok" : "bad"}">Last test ${esc(harness.supports.last_test.at.slice(0, 16).replace("T", " "))}: ${harness.supports.last_test.ok ? "passed" : esc(harness.supports.last_test.error)}</p>` : ""}<div class="actions">${button("Test launch", "test-harness", `data-id="${esc(harness.id)}"`)}${index > 0 ? button("Move up", "priority-up", `data-id="${esc(harness.id)}"`) : ""}${index < harnesses.length - 1 ? button("Move down", "priority-down", `data-id="${esc(harness.id)}"`) : ""}</div></article>`).join("") || `<p class="empty">No harnesses detected.</p>`}</div>${heading("harness", "Models")}<div class="catalog">${harnesses.filter(h => h.installed).map(h => `<article class="card"><div class="row"><strong>${esc(h.id)}</strong>${button("Refresh models", "refresh-models", `data-id="${esc(h.id)}"`)}</div><div class="chips">${models.filter(m => m.harness_id === h.id).map(m => `<span class="chip">${esc(m.provider ? `${m.provider}/${m.provider_model}` : m.provider_model)}</span>`).join("") || `<span class="muted">The harness reports no model list; it picks its own.</span>`}</div></article>`).join("")}</div>${heading("settings", "Installation settings", button("Edit settings", "edit-installation"))}${facts([["Permission mode", settings.permission_mode], ["Host concurrency", settings.host_concurrency_cap], ["Default theme", settings.ui_theme]])}${rawDetails("All settings", settings)}${heading("team", "Default roles", "", defaults.length)}<div class="queue">${defaults.map(role => `<article class="card"><div class="row"><strong>${esc(role.name)} v${role.version}</strong>${button("History", "role-history", `data-name="${esc(role.name)}" data-scope="installation"`)}</div></article>`).join("")}</div>`;
+}
+async function renderView() {
+  const view = `${state.factory?.id}/${state.tab}`;
+  let html;
+  if (state.tab === "Installation") html = await installation();
+  else if (!state.factory) html = `${heading("repo", "Factories", `<button data-action="new-factory">Create factory</button>`)}<p class="empty">No factories yet.</p>`;
+  else if (state.tab === "Board") html = board();
+  else if (state.tab === "Inbox") html = inbox();
+  else if (state.tab === "Team") html = team();
+  else if (state.tab === "Activity") html = activity();
+  else if (state.tab === "Roles & pipeline") html = await roles();
+  else if (state.tab === "Policy") html = await policy();
+  else if (state.tab === "Configuration") html = await configuration();
+  else {
+    html = heading("retro", "Retrospective", button("Generate report", "retro"));
+    try {
+      const report = await api("retro.show");
+      html += `<p class="report-date">Generated ${esc(report.generated_at)} · Since ${esc(report.since)}</p><div class="metrics">${[["Reopens", report.facts.reopen_count], ["User requests", report.facts.user_asks], ["Undelivered messages", report.facts.undelivered_messages]].map(([label, value]) => `<div><small>${label}</small><strong>${esc(value)}</strong></div>`).join("")}</div>${rawDetails("Full report", report, report.id)}`;
+    } catch (error) {
+      if (error.message !== "no retrospective report found") throw error;
+      html += `<p class="empty">No retrospective yet.</p>`;
+    }
+  }
+  if (view !== `${state.factory?.id}/${state.tab}`) return;
+  const content = $("#content");
+  const open = new Set(content.dataset.view === view ? [...content.querySelectorAll("details[open][data-detail]")].map(el => el.dataset.detail) : []);
+  content.dataset.view = view;
+  content.innerHTML = html;
+  for (const el of content.querySelectorAll("details[data-detail]")) el.open = open.has(el.dataset.detail);
+}
+
+async function action(name, element) {
+  const id = element.dataset.id;
+  if (name === "retry-bootstrap") {
+    await api("factory.bootstrap.retry");
+    await refresh();
+  } else if (name === "toggle-inactive") {
+    state.showInactive = !state.showInactive; await renderView();
+  } else if (name === "restart-supervisor") {
+    await api("factory.supervisor.restart"); await refresh();
+  } else if (name === "new-factory") {
+    const [harnesses, models, defaultHarness] = await Promise.all([api("harness.list", {}, null), api("model.list", {}, null), api("harness.default", {}, null)]);
+    state.defaultHarness = defaultHarness.default_harness;
+    openDialog("New factory", field("Name", "name", "", "text", true) + `<div id="repo-rows">${folderField("Repository (optional)", "repo-0")}</div>${button("Add another repository", "repo-row-add")}` + `<p class="muted">Supervisor: the session you talk to. Leave both on default to let the default harness choose.</p><div class="grid2">${harnessModelPickers({}, harnesses, models, "supervisor_")}</div>` + field("Color", "color", "#35d0c0", "color"), async form => {
+      const params = { name: form.get("name"), color: form.get("color"), repos: [...form.entries()].filter(([key, value]) => key.startsWith("repo-") && value).map(([, value]) => value) };
+      if (form.get("supervisor_harness")) params.supervisor_harness = form.get("supervisor_harness");
+      if (form.get("supervisor_model")) params.supervisor_model = form.get("supervisor_model");
+      if (form.get("supervisor_effort")) params.supervisor_effort = form.get("supervisor_effort");
+      state.factory = await api("factory.create", params, null);
+      state.tab = "Board";
+    }, "Create");
+  } else if (name === "new-task") {
+    openDialog("New task", field("Title", "title", "", "text", true) + textField("Description", "body") + textField("Acceptance criteria (one per line)", "acceptance"), form => api("task.create", { title: form.get("title"), body: form.get("body"), acceptance_criteria: form.get("acceptance").split("\n").map(line => line.trim()).filter(Boolean) }), "Create");
+  } else if (name === "pause") {
+    await api(state.factory.status === "paused" ? "factory.resume" : "factory.pause");
+    await refresh();
+  } else if (name === "answer") {
+    const item = state.inbox.find(item => item.id === id);
+    await api("inbox.answer", { id, choice: item.options[Number(element.dataset.index)] }); await refresh();
+  } else if (name === "reply") {
+    openDialog("Reply", textField("Answer", "answer"), form => api("inbox.answer", { id, answer: form.get("answer") }), "Send");
+  } else if (name === "approve" || name === "reject") {
+    await api(`inbox.${name}`, { id }); await refresh();
+  } else if (name === "stop-member") {
+    if (confirm("Stop this member?")) { await api("member.stop", { id }); await refresh(); }
+  } else if (name === "open-member") {
+    const result = await api("member.open", { id });
+    openDialog(`Open in ${result.harness}`, `<label>Resume command<textarea readonly>${esc(result.command)}</textarea></label>`, async () => {}, "Close");
+  } else if (name === "add-repo") {
+    openDialog("Add repository", folderField("Repository", "path", "", true) + `<label>Default branch<select name="default_branch" disabled><option value="">Choose a repository first</option></select></label>`, form => api("repo.add", { path: form.get("path"), default_branch: form.get("default_branch") || undefined }), "Add");
+  } else if (name === "remove-repo") {
+    if (confirm("Remove this repository from the factory?")) { await api("repo.remove", { id }); await refresh(); }
+  } else if (name === "edit-factory") {
+    const factory = state.factory;
+    openDialog("Edit factory", field("Name", "name", factory.name, "text", true) + field("Color", "color", factory.color, "color") + folderField("Worktree folder", "worktree_root", factory.worktree_root, true) + numberSelect("Members running at once", "concurrency_cap", factory.concurrency_cap, 16), form => api("factory.update", { patch: { name: form.get("name"), color: form.get("color"), worktree_root: form.get("worktree_root"), concurrency_cap: Number(form.get("concurrency_cap")) } }));
+  } else if (name === "edit-installation") {
+    const settings = await api("installation.show", {}, null);
+    const stages = settings.default_stages.map(stage => Array.isArray(stage) ? { name: stage[0], gates: stage[1] } : stage);
+    const mode = `<label>Permission mode<select name="permission_mode">${["yolo", "guarded", "ask"].map(option => `<option ${settings.permission_mode === option ? "selected" : ""}>${option}</option>`).join("")}</select></label>`;
+    const theme = `<label>Default theme<select name="ui_theme">${["system", "dark", "light"].map(option => `<option ${settings.ui_theme === option ? "selected" : ""}>${option}</option>`).join("")}</select></label>`;
+    openDialog("Installation settings", mode + numberSelect("Members running at once, all factories", "host_concurrency_cap", settings.host_concurrency_cap, 32) + theme + `<h3>Default pipeline</h3>${stageEditor(stages)}`, form => api("installation.update", { patch: { permission_mode: form.get("permission_mode"), host_concurrency_cap: Number(form.get("host_concurrency_cap")), ui_theme: form.get("ui_theme"), default_stages: readStages() } }, null));
+  } else if (name === "role-history") {
+    const roleName = element.dataset.name, scope = element.dataset.scope;
+    const history = await api("role.history", { name: roleName, scope });
+    const options = history.map(role => `<option value="${role.version}">v${role.version} · ${esc(role.created_at)}</option>`).join("");
+    const details = history.map(role => `<details><summary>v${role.version}${role.active ? " · current" : ""}</summary><pre>${esc(JSON.stringify({ instructions: role.instructions, permissions: role.permissions, stages: role.stages, default_model: role.default_model }, null, 2))}</pre></details>`).join("");
+    openDialog(`${roleName} history`, `${details}<label>From<select name="from_version">${options}</select></label><label>To<select name="to_version">${options}</select></label><pre id="role-diff"></pre>`, async form => {
+      const diff = await api("role.diff", { name: roleName, scope, from_version: Number(form.get("from_version")), to_version: Number(form.get("to_version")) });
+      setTimeout(() => openDialog(`${roleName} changes`, `<pre>${esc(JSON.stringify(diff.changes, null, 2))}</pre>`, async () => {}, "Close"), 0);
+    }, "Compare");
+    const to = $("#dialog-content select[name=to_version]");
+    to.value = String(history[history.length - 1].version);
+  } else if (name === "new-role" || name === "edit-role") {
+    const role = name === "edit-role" ? await api("role.show", { name: element.dataset.name }) : null;
+    const labels = { yolo: "Works on its own, no prompts", guarded: "Guarded: asks only for risky actions", ask: "Asks before every action" };
+    const mode = `<label>How independently it works<select name="permission_mode"><option value="">Same as the factory</option>${["yolo", "guarded", "ask"].map(option => `<option value="${option}" ${role?.permission_mode === option ? "selected" : ""}>${labels[option]}</option>`).join("")}</select></label>`;
+    const templates = role ? "" : `<label>Start from<select name="template">${(await api("role.list")).map(item => `<option value="${esc(item.name)}">${esc(item.name)}: ${esc(item.instructions.split(".")[0])}</option>`).join("")}</select></label>`;
+    const fields = (role ? "" : field("Name", "name", "", "text", true) + templates) + textField("Instructions", "instructions", role?.instructions || "") + mode + (role ? `<label>Save to<select name="scope"><option value="factory">This factory</option><option value="installation">All new factories</option></select></label>` : "");
+    openDialog(role ? `Edit ${role.name}` : "New role", fields, async form => {
+      const patch = { instructions: form.get("instructions"), permission_mode: form.get("permission_mode") || null };
+      if (role) return api("role.update", { name: role.name, scope: form.get("scope"), patch });
+      const base = await api("role.show", { name: form.get("template") });
+      return api("role.create", { name: form.get("name"), permissions: base.permissions, stages: base.stages, ...patch });
+    });
+  } else if (name === "edit-pipeline") {
+    const pipeline = await api("pipeline.show");
+    const stages = pipeline.map(stage => ({ name: stage.name, gates: stage.gates }));
+    openDialog("Edit pipeline", stageEditor(stages), () => api("pipeline.set", { stages: readStages() }));
+  } else if (name === "edit-policy") {
+    const current = await api("policy.show");
+    const key = element.dataset.key;
+    const value = key.startsWith("integration.") ? current.integration?.[key.split(".")[1]] : current[key];
+    let input;
+    if (key === "permission_mode" || key === "network") {
+      const options = key === "permission_mode" ? ["yolo", "guarded", "ask"] : ["allow", "deny", "ask"];
+      input = `<label>Value<select name="value">${options.map(option => `<option ${value === option ? "selected" : ""}>${option}</option>`).join("")}</select></label>`;
+    } else if (key.startsWith("integration.")) {
+      input = `<label>Value<select name="value"><option value="false" ${!value ? "selected" : ""}>No</option><option value="true" ${value ? "selected" : ""}>Yes</option></select></label>`;
+    } else if (key === "budget_usd") {
+      input = `<label>Budget in USD (empty for none)<input name="value" type="number" min="0" step="any" value="${esc(value ?? "")}"></label>`;
+    } else {
+      const models = await api("model.list", {}, null);
+      input = checks("Allowed models (none checked allows all)", "value", models.map(m => [m.id, m.id]), list(value));
+    }
+    openDialog(`Edit ${key}`, input, form => {
+      const raw = form.get("value");
+      const updated = key.startsWith("integration.") ? raw === "true" : key === "budget_usd" ? (raw === "" ? null : Number(raw)) : key === "model_allowlist" ? form.getAll("value") : raw;
+      return api("policy.set", { key, value: updated });
+    });
+  } else if (name === "browse-folder") {
+    const input = document.querySelector(`#dialog-content input[name="${element.dataset.name}"]`);
+    await showFolders(element.dataset.name, input.value || null);
+  } else if (name === "folder-go") {
+    await showFolders(element.dataset.name, element.dataset.path);
+  } else if (name === "repo-row-add") {
+    const rows = $("#repo-rows");
+    rows.insertAdjacentHTML("beforeend", folderField("Repository", `repo-${Date.now()}`));
+    const row = rows.lastElementChild;
+    row.querySelector('[data-action=folder-clear]').outerHTML = button("Remove", "repo-row-remove");
+  } else if (name === "repo-row-remove") {
+    element.closest(".field").remove();
+  } else if (name === "folder-clear") {
+    document.querySelector(`#dialog-content input[name="${element.dataset.name}"]`).value = "";
+  } else if (name === "folder-use") {
+    const { result } = state.browse;
+    document.querySelector(`#dialog-content input[name="${element.dataset.name}"]`).value = result.path;
+    document.querySelector(`.folder-browser[data-for="${element.dataset.name}"]`).hidden = true;
+    const branch = document.querySelector("#dialog-content select[name=default_branch]");
+    if (branch) {
+      branch.disabled = !result.git;
+      branch.innerHTML = result.git ? result.branches.map(b => `<option ${b === (result.branch || "main") ? "selected" : ""}>${esc(b)}</option>`).join("") : `<option value="">Not a git repository</option>`;
+    }
+    const title = document.querySelector("#dialog-content input[name=name]");
+    if (title && !title.value && result.git) title.value = result.path.split("/").pop();
+  } else if (name === "stage-add") {
+    $("#stage-rows").insertAdjacentHTML("beforeend", stageRow());
+  } else if (name === "stage-remove") {
+    element.closest(".stage-row").remove();
+  } else if (name === "stage-up" || name === "stage-down") {
+    const row = element.closest(".stage-row");
+    if (name === "stage-up" && row.previousElementSibling) row.previousElementSibling.before(row);
+    if (name === "stage-down" && row.nextElementSibling) row.nextElementSibling.after(row);
+  } else if (name === "refresh-models") {
+    const report = await api("harness.refresh_models", { id }, null);
+    if (report[id]?.error) notice(report[id].error);
+    await refresh();
+  } else if (name === "detect") {
+    await api("harness.detect", {}, null); await refresh();
+  } else if (name === "priority-up" || name === "priority-down") {
+    const harnesses = await api("harness.list", {}, null);
+    const order = harnesses.map(harness => harness.id);
+    const index = order.indexOf(id);
+    const target = index + (name === "priority-up" ? -1 : 1);
+    if (index >= 0 && target >= 0 && target < order.length) {
+      [order[index], order[target]] = [order[target], order[index]];
+      await api("harness.priority", { order }, null); await refresh();
+    }
+  } else if (name === "test-harness") {
+    info("Testing… this starts a real session and can take a minute.");
+    const result = await api("harness.test", { id }, null);
+    await refresh();
+    if (result.healthy && result.native_resumability_verified) info(`${id}: verified`);
+    else notice(`${id}: ${result.error || "not verified"}`);
+  } else if (name === "launch-member") {
+    const result = await api("member.launch", { id });
+    if (result.mode === "desktop") { if (!result.note) info(`Opened in ${result.app}.`); }
+    else await openTerminal(result);
+  } else if (name === "terminal-member") {
+    await openTerminal(await api("member.open", { id }));
+  } else if (name === "retro") {
+    await api("retro.generate"); await refresh();
+  } else if (name === "notifications") {
+    await Notification.requestPermission(); await renderView();
+  }
+}
+
+document.addEventListener("click", async event => {
+  const element = event.target.closest("button");
+  if (!element) return;
+  try {
+    if (element.id === "theme") {
+      const current = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+      document.documentElement.dataset.theme = current === "light" ? "dark" : "light";
+      localStorage.setItem("xpedtr-theme", document.documentElement.dataset.theme);
+    } else if (element.id === "new-factory") await action("new-factory", element);
+    else if (element.id === "installation") { state.tab = "Installation"; renderShell(); await renderView(); }
+    else if (element.dataset.factory) {
+      state.factory = state.factories.find(factory => factory.id === element.dataset.factory);
+      state.inbox = [];
+      state.initialized = false;
+      state.filters = {}; state.tab = "Board";
+      await api("factory.select", { id: state.factory.id }, state.factory); await refresh();
+    } else if (element.dataset.tab) { state.tab = element.dataset.tab; renderShell(); await renderView(); }
+    else if (element.dataset.action) await action(element.dataset.action, element);
+  } catch (error) { notice(error); }
+});
+async function openTerminal(target) {
+  if (!window.Terminal) throw new Error("Terminal assets are missing");
+  const dialog = $("#dialog");
+  $("#dialog-content").innerHTML = `<h2>Session ${esc(target.session_id || target.member_id)}</h2><p class="muted mono">${esc(target.command)}${target.cwd ? ` · ${esc(target.cwd)}` : ""}</p><div id="term"></div>`;
+  $("#dialog-submit").textContent = "Close";
+  dialog.classList.add("wide");
+  $("#dialog-form").onsubmit = () => {};
+  const term = new Terminal({ cursorBlink: true, fontSize: 13, theme: { background: "#000000" } });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  dialog.showModal();
+  term.open($("#term"));
+  fit.fit();
+  const socket = new WebSocket(`ws://${location.host}/api/terminal/${encodeURIComponent(target.factory_id)}/${encodeURIComponent(target.member_id)}`);
+  socket.binaryType = "arraybuffer";
+  const send = message => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
+  socket.onopen = () => { fit.fit(); send({ type: "resize", rows: term.rows, cols: term.cols }); term.focus(); };
+  socket.onmessage = event => term.write(typeof event.data === "string" ? event.data : new Uint8Array(event.data));
+  socket.onclose = () => term.write("\r\n[session closed]\r\n");
+  term.onData(data => send({ type: "input", data }));
+  const resize = () => { fit.fit(); send({ type: "resize", rows: term.rows, cols: term.cols }); };
+  addEventListener("resize", resize);
+  dialog.addEventListener("close", () => { removeEventListener("resize", resize); socket.close(); term.dispose(); dialog.classList.remove("wide"); }, { once: true });
+}
+document.addEventListener("change", async event => {
+  if (event.target.dataset.defaultHarness !== undefined) {
+    try { await api("harness.default", { id: event.target.value || "auto" }, null); await refresh(); } catch (error) { notice(error); }
+    return;
+  }
+  const form = event.target.closest("[data-role-form]");
+  if (form) {
+    const values = new FormData(form);
+    try {
+      const params = { name: form.dataset.roleForm };
+      if (event.target.name === "harness") { params.harness = values.get("harness") || "default"; params.model = "default"; }
+      else if (event.target.name === "effort") params.effort = values.get("effort") || "default";
+      else params.model = values.get("model") || "default";
+      await api("role.configure", params); await refresh();
+    } catch (error) { notice(error); await refresh(); }
+    return;
+  }
+  if (event.target.dataset.filter) {
+    state.filters[event.target.dataset.filter] = event.target.value;
+    try { await renderView(); } catch (error) { notice(error); }
+  }
+});
+const savedTheme = localStorage.getItem("xpedtr-theme");
+if (savedTheme === "light" || savedTheme === "dark") document.documentElement.dataset.theme = savedTheme;
+async function start() {
+  await startSession();
+  await refresh();
+  setInterval(poll, 5000);
+}
+start().catch(notice);

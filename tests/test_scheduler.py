@@ -1,0 +1,330 @@
+import asyncio
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from xpedtr.db import Database
+from xpedtr.service import Service
+from xpedtr.scheduler import Scheduler
+import xpedtr.scheduler as scheduler_module
+
+
+FIXTURE = Path(__file__).parent / "fixtures" / "mock_xkodr_acp.py"
+
+
+async def eventually(predicate):
+    async with asyncio.timeout(15):
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+
+def make_repository(path):
+    path.mkdir()
+    def git(*args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+    git("init", "-b", "main")
+    git("config", "user.name", "Xpedtr test")
+    git("config", "user.email", "test@example.invalid")
+    (path / "file.txt").write_text("original")
+    git("add", "file.txt")
+    git("-c", "commit.gpgsign=false", "commit", "-m", "initial")
+    return path
+
+
+def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
+    log = tmp_path / "acp.log"
+    prompt_log = tmp_path / "prompts.log"
+    monkeypatch.setenv("MOCK_ACP_LOG", str(log))
+    monkeypatch.setenv("MOCK_ACP_PROMPT_LOG", str(prompt_log))
+    sources = [make_repository(tmp_path / "source-a"), make_repository(tmp_path / "source-b")]
+    model_fixture = tmp_path / "model_fixture.py"
+    session_result = '{"sessionId": session} if method == "session/new" else {}'
+    options = '[{"id": "model", "category": "model", "type": "select", "currentValue": "fixture-model", "options": [{"value": "fixture-model"}]}]'
+    model_fixture.write_text(FIXTURE.read_text().replace(
+        session_result,
+        f'{{"sessionId": session, "configOptions": {options}}} if method == "session/new" else {{"configOptions": {options}}}',
+    ))
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        root = tmp_path / "worktrees"
+        factory = service.factory_create({"name": "alpha", "worktree_root": str(root), "repos": [str(path) for path in sources], "budget_usd": 1})
+        with service.db.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                    VALUES ('fixture', 'acp', ?, ?, '["MOCK_ACP_LOG","MOCK_ACP_PROMPT_LOG"]', ?, '{}', 0, 1, 1, 'now', 'now')
+                """,
+                (sys.executable, json.dumps([str(model_fixture)]), json.dumps({"native_resume_verified": True})),
+            )
+            connection.execute(
+                "INSERT INTO models(id, harness_id, provider_model, cost_class) VALUES ('fixture-model', 'fixture', 'fixture-model', 'metered')"
+            )
+        member = service.member_spawn({"role": "implementer", "harness": "fixture", "model": "fixture-model"}, factory_id=factory["id"])
+        member_id = member["id"]
+        permission_count = 0
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        stop_entered = asyncio.Event()
+
+        async def permission(member, request):
+            nonlocal permission_count
+            permission_count += 1
+            if permission_count == 2:
+                entered.set()
+                await release.wait()
+            if permission_count == 4:
+                stop_entered.set()
+                await asyncio.Event().wait()
+            return "yes"
+
+        scheduler = Scheduler(
+            service.db, mcp_command="xpedtr", permission=permission, poll_interval=0.01,
+        )
+        await scheduler.start()
+        await eventually(lambda: service.member_show({"id": member_id}, factory_id=factory["id"])["status"] == "idle")
+        with service.db.connect() as connection:
+            original_hash = connection.execute("SELECT token_hash FROM members WHERE id = ?", (member_id,)).fetchone()[0]
+            assert original_hash and connection.execute(
+                "SELECT COUNT(*) FROM events WHERE type = 'scheduler.prompt_completed' AND member_id = ?", (member_id,)
+            ).fetchone()[0] == 1
+        initial_prompt = json.loads(prompt_log.read_text().splitlines()[0])
+        assert "Repository worktrees" in initial_prompt
+        for repo in factory["repos"]:
+            worktree = root / member_id / repo["id"]
+            assert str(worktree) in initial_prompt
+            assert (worktree / "file.txt").read_text() == "original"
+        changed = root / member_id / factory["repos"][0]["id"] / "file.txt"
+        changed.write_text("uncommitted")
+        assert (sources[0] / "file.txt").read_text() == "original"
+
+        first = service.message_send({"to": member_id, "body": "first"}, factory_id=factory["id"])
+        await asyncio.wait_for(entered.wait(), 4)
+        second = service.message_send({"to": member_id, "body": "second"}, factory_id=factory["id"])
+        service.factory_pause({}, factory_id=factory["id"])
+        release.set()
+        await eventually(lambda: service.message_list({}, factory_id=factory["id"])[1]["delivered_at"] is not None)
+        assert service.message_list({}, factory_id=factory["id"])[0]["delivered_at"] is None
+        service.factory_resume({}, factory_id=factory["id"])
+        await eventually(lambda: service.message_list({}, factory_id=factory["id"])[0]["delivered_at"] is not None)
+        service.message_ack({"id": first["id"]}, factory_id=factory["id"], member_id=member_id)
+        messages = {message["id"]: message for message in service.message_list({}, factory_id=factory["id"])}
+        assert messages[first["id"]]["acknowledged_at"]
+        assert messages[second["id"]]["delivered_at"]
+
+        await scheduler.close()
+        with service.db.connect() as connection:
+            row = connection.execute("SELECT status, token_hash, session_ref FROM members WHERE id = ?", (member_id,)).fetchone()
+            assert tuple(row) == ("starting", None, "mock-session")
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", permission=permission, poll_interval=0.01)
+        await scheduler.start()
+        await eventually(lambda: service.member_show({"id": member_id}, factory_id=factory["id"])["status"] == "idle")
+        with service.db.connect() as connection:
+            new_hash = connection.execute("SELECT token_hash FROM members WHERE id = ?", (member_id,)).fetchone()[0]
+            assert new_hash and original_hash != new_hash
+            assert connection.execute("SELECT COUNT(*) FROM runs WHERE member_id = ?", (member_id,)).fetchone()[0] == 2
+        assert log.read_text().splitlines().count("session/new") == 1
+        assert log.read_text().splitlines().count("session/load") == 1
+        assert changed.read_text() == "uncommitted"
+        assert permission_count == 3
+        pending = service.message_send({"to": member_id, "body": "pending"}, factory_id=factory["id"])
+        await asyncio.wait_for(stop_entered.wait(), 4)
+        service.member_stop({"id": member_id}, factory_id=factory["id"])
+        await eventually(lambda: member_id not in scheduler.clients)
+        with service.db.connect() as connection:
+            assert connection.execute("SELECT token_hash FROM members WHERE id = ?", (member_id,)).fetchone()[0] is None
+            assert connection.execute("SELECT delivered_at FROM messages WHERE id = ?", (pending["id"],)).fetchone()[0] is None
+        await scheduler.close()
+
+    asyncio.run(scenario())
+
+
+def test_missing_repositories_fail_closed_and_end_run(tmp_path):
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        factory = service.factory_create({"name": "alpha", "worktree_root": str(tmp_path / "missing")})
+        with service.db.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                VALUES ('fixture', 'acp', ?, ?, '[]', ?, '{}', 0, 1, 1, 'now', 'now')
+                """,
+                (sys.executable, json.dumps([str(FIXTURE)]), json.dumps({"native_resume_verified": True})),
+            )
+        member = service.member_spawn({"role": "supervisor", "harness": "fixture"}, factory_id=factory["id"])
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+        await scheduler.start()
+        await eventually(lambda: service.member_show({"id": member["id"]}, factory_id=factory["id"])["status"] == "failed")
+        with service.db.connect() as connection:
+            assert connection.execute("SELECT token_hash FROM members WHERE id = ?", (member["id"],)).fetchone()[0] is None
+            assert connection.execute("SELECT ended_at FROM runs WHERE member_id = ?", (member["id"],)).fetchone()[0]
+            row = connection.execute(
+                "SELECT data_json FROM events WHERE member_id = ? AND type = 'member.failed'", (member["id"],)
+            ).fetchone()
+            assert json.loads(row[0])["reason"] == "factory has no repositories"
+        await scheduler.close()
+
+    asyncio.run(scenario())
+
+
+def test_configuration_change_during_provisioning_fails_before_launch(tmp_path, monkeypatch):
+    source = make_repository(tmp_path / "source")
+    entered = threading.Event()
+    release = threading.Event()
+    provision = scheduler_module.provision_worktrees
+
+    def delayed_provision(*args):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("test timed out waiting to release provisioning")
+        return provision(*args)
+
+    monkeypatch.setattr(scheduler_module, "provision_worktrees", delayed_provision)
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        factory = service.factory_create({
+            "name": "alpha", "worktree_root": str(tmp_path / "worktrees"), "repos": [str(source)]
+        })
+        with service.db.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                VALUES ('fixture', 'acp', ?, ?, '[]', ?, '{}', 0, 1, 1, 'now', 'now')
+                """,
+                (sys.executable, json.dumps([str(FIXTURE)]), json.dumps({"native_resume_verified": True})),
+            )
+        member = service.member_spawn({"role": "supervisor", "harness": "fixture"}, factory_id=factory["id"])
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+        await scheduler.start()
+        assert await asyncio.to_thread(entered.wait, 10)
+        service.factory_update({"patch": {"worktree_root": str(tmp_path / "changed")}}, factory_id=factory["id"])
+        release.set()
+        await eventually(lambda: service.member_show({"id": member["id"]}, factory_id=factory["id"])["status"] == "failed")
+        with service.db.connect() as connection:
+            row = connection.execute(
+                "SELECT data_json FROM events WHERE member_id = ? AND type = 'member.failed'", (member["id"],)
+            ).fetchone()
+            assert json.loads(row[0])["reason"] == "factory worktree configuration changed during provisioning"
+            assert connection.execute("SELECT session_ref, token_hash FROM members WHERE id = ?", (member["id"],)).fetchone()[:] == (None, None)
+        assert member["id"] not in scheduler.clients
+        await scheduler.close()
+
+    asyncio.run(scenario())
+
+
+def test_unconfirmed_selection_fails_before_prompt(tmp_path, monkeypatch):
+    log = tmp_path / "safety.log"
+    monkeypatch.setenv("MOCK_ACP_LOG", str(log))
+    source = make_repository(tmp_path / "source")
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        with service.db.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                VALUES ('fixture', 'acp', ?, ?, '["MOCK_ACP_LOG"]', ?, '{}', 0, 1, 1, 'now', 'now')
+                """,
+                (sys.executable, json.dumps([str(FIXTURE)]), json.dumps({"native_resume_verified": True})),
+            )
+            connection.executemany(
+                "INSERT INTO models(id, harness_id, provider_model, cost_class) VALUES (?, 'fixture', ?, ?)",
+                [("subscription", "subscription", "subscription"), ("metered", "metered", "metered")],
+            )
+        cases = [
+            ("unconfirmed", "metered", 1, "ACPError"),
+        ]
+        for name, model, budget, reason in cases:
+            factory = service.factory_create({
+                "name": name, "worktree_root": str(tmp_path / f"worktrees-{name}"),
+                "repos": [str(source)], "budget_usd": budget, "bootstrap_supervisor": False,
+            })
+            member = service.member_spawn({"role": "supervisor", "harness": "fixture", "model": model}, factory_id=factory["id"])
+            scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+            await scheduler.start()
+            await eventually(lambda: service.member_show({"id": member["id"]}, factory_id=factory["id"])["status"] == "failed")
+            with service.db.connect() as connection:
+                event = connection.execute(
+                    "SELECT data_json FROM events WHERE member_id = ? AND type = 'member.failed'",
+                    (member["id"],),
+                ).fetchone()
+                assert json.loads(event[0])["reason"].startswith(reason)
+            await scheduler.close()
+        assert log.read_text().splitlines() == ["initialize", "session/new"]
+
+    asyncio.run(scenario())
+
+
+def test_stopped_wake_requires_new_targeted_work_capacity_and_session(tmp_path):
+    service = Service(Database(tmp_path / "factory.db"))
+    service.setup()
+    factory = service.factory_create({"name": "wake", "concurrency_cap": 1, "budget_usd": 1})
+    factory_id = factory["id"]
+    with service.db.transaction() as connection:
+        connection.execute(
+            """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+               supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+               VALUES ('fixture', 'acp', ?, '[]', '[]', ?, '{}', 0, 1, 1, 'now', 'now')""",
+            (sys.executable, json.dumps({"native_resume_verified": True})),
+        )
+        connection.execute(
+            "INSERT INTO models(id, harness_id, provider_model, cost_class) VALUES ('fixture-model', 'fixture', 'model', 'metered')"
+        )
+    member = service.member_spawn({"role": "supervisor", "harness": "fixture", "model": "fixture-model"}, factory_id=factory_id)
+    member_id = member["id"]
+    service.message_send({"to": member_id, "body": "before stop"}, factory_id=factory_id)
+    service.member_stop({"id": member_id}, factory_id=factory_id)
+    scheduler = Scheduler(service.db, mcp_command="xpedtr")
+
+    def status():
+        return service.member_show({"id": member_id}, factory_id=factory_id)["status"]
+
+    scheduler._wake_stopped(member_id)
+    assert status() == "stopped"
+    service.message_send({"to": member_id, "body": "after stop"}, factory_id=factory_id)
+    scheduler._wake_stopped(member_id)
+    assert status() == "stopped"  # No persisted session to load.
+    with service.db.transaction() as connection:
+        connection.execute("UPDATE members SET session_ref = 'saved' WHERE id = ?", (member_id,))
+    other = service.member_spawn({"role": "supervisor", "harness": "fixture", "model": "fixture-model"}, factory_id=factory_id)
+    scheduler._wake_stopped(member_id)
+    assert status() == "stopped"
+    with service.db.transaction() as connection:
+        connection.execute("UPDATE factories SET concurrency_cap = 2 WHERE id = ?", (factory_id,))
+        connection.execute("UPDATE installation_settings SET value_json = '1' WHERE key = 'host_concurrency_cap'")
+    scheduler._wake_stopped(member_id)
+    assert status() == "stopped"
+    service.member_stop({"id": other["id"]}, factory_id=factory_id)
+    with service.db.transaction() as connection:
+        connection.execute("UPDATE harnesses SET healthy = 0 WHERE id = 'fixture'")
+    scheduler._wake_stopped(member_id)
+    assert status() == "stopped"
+    with service.db.transaction() as connection:
+        connection.execute("UPDATE harnesses SET healthy = 1 WHERE id = 'fixture'")
+    scheduler._wake_stopped(member_id)
+    assert status() == "starting"
+
+    service.member_stop({"id": member_id}, factory_id=factory_id)
+    scheduler._wake_stopped(member_id)
+    assert status() == "stopped"
+    task = service.task_create({"title": "assigned", "acceptance_criteria": ["done"]}, factory_id=factory_id)
+    service.task_transition({"id": task["id"], "to": "ready"}, factory_id=factory_id)
+    service.task_claim({"id": task["id"], "member_id": member_id}, factory_id=factory_id)
+    scheduler._wake_stopped(member_id)
+    assert status() == "starting"
+    service.member_stop({"id": member_id}, factory_id=factory_id)
+    service.task_block({"id": task["id"], "on": "external", "reason": "waiting"}, factory_id=factory_id)
+    service.task_unblock({"id": task["id"]}, factory_id=factory_id)
+    scheduler._wake_stopped(member_id)
+    assert status() == "starting"

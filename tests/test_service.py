@@ -1,0 +1,631 @@
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from xpedtr.db import Database
+from xpedtr.service import Service, ServiceError
+
+
+@pytest.fixture
+def service(tmp_path: Path) -> Service:
+    return Service(Database(tmp_path / "factory.db"))
+
+
+def add_harness(
+    service: Service,
+    harness_id: str,
+    *,
+    healthy: bool = True,
+    native_resume_verified: bool = False,
+) -> None:
+    supports = {
+        "mcp_stdio": True,
+        "resume": True,
+        "native_resume": True,
+        "native_resume_verified": native_resume_verified,
+    }
+    with service.db.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO harnesses(
+                id, kind, command, args_json, env_allowlist_json, supports_json,
+                authority_json, priority, installed, healthy, native_resume_template,
+                created_at, updated_at
+            ) VALUES (?, 'acp', '/usr/bin/test-adapter', '[]', '[]', ?, '{}',
+                0, 1, ?, 'test-agent --resume {session_id}', 'now', 'now')
+            """,
+            (
+                harness_id,
+                json.dumps(supports),
+                int(healthy),
+            ),
+        )
+
+
+def test_factories_keep_tasks_and_roles_isolated(service: Service) -> None:
+    first = service.execute("factory.create", {"name": "alpha"})
+    first_task = service.execute("task.create", {"title": "alpha task"})
+    second = service.execute("factory.create", {"name": "beta"})
+    second_task = service.execute(
+        "task.create",
+        {"title": "beta task"},
+        factory_id=second["id"],
+    )
+
+    assert first["id"] != second["id"]
+    assert service.execute("task.list", {}, factory_id=first["id"])[0]["id"] == first_task["id"]
+    assert service.execute("task.list", {}, factory_id=second["id"])[0]["id"] == second_task["id"]
+    with pytest.raises(ServiceError, match="task not found"):
+        service.execute("task.show", {"id": second_task["id"]}, factory_id=first["id"])
+    assert {
+        role["name"] for role in service.execute("role.list", {}, factory_id=first["id"])
+    } == {
+        role["name"] for role in service.execute("role.list", {}, factory_id=second["id"])
+    }
+
+
+def test_factory_uses_installation_permission_default(service: Service) -> None:
+    service.setup("guarded")
+
+    factory = service.execute("factory.create", {"name": "guarded"})
+
+    assert factory["policy"]["permission_mode"] == "guarded"
+
+
+def test_repository_path_must_be_provided(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+
+    with pytest.raises(ServiceError, match="repository path is required"):
+        service.execute("repo.add", {}, factory_id=factory["id"])
+
+
+def test_done_requires_integrate_stage(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    task = service.execute(
+        "task.create",
+        {"title": "must pass gates", "acceptance_criteria": ["passes all gates"]},
+        factory_id=factory["id"],
+    )
+
+    with pytest.raises(ServiceError, match="integrate"):
+        service.execute(
+            "task.transition",
+            {"id": task["id"], "to": "done"},
+            factory_id=factory["id"],
+        )
+
+
+def test_returning_to_implement_requires_a_finding(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    task = service.execute(
+        "task.create",
+        {"title": "reviewed work", "acceptance_criteria": ["reviewed"]},
+        factory_id=factory["id"],
+    )
+    with service.db.transaction() as connection:
+        connection.executemany(
+            """
+            INSERT INTO members(id, factory_id, handle, status, created_at, updated_at)
+            VALUES (?, ?, ?, 'idle', 'now', 'now')
+            """,
+            [
+                ("implementer", factory["id"], "implementer"),
+                ("reviewer", factory["id"], "reviewer"),
+            ],
+        )
+        connection.execute(
+            """
+            UPDATE tasks SET stage = 'review', state = 'in_progress', implementer_id = ?
+            WHERE id = ?
+            """,
+            ("implementer", task["id"]),
+        )
+
+    with pytest.raises(ServiceError, match="finding"):
+        service.execute(
+            "task.transition",
+            {"id": task["id"], "to": "implement"},
+            factory_id=factory["id"],
+            member_id="reviewer",
+        )
+
+
+def test_factory_pipeline_requires_independent_review_and_verify(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    task = service.execute(
+        "task.create",
+        {"title": "gated work", "acceptance_criteria": ["passes all gates"]},
+        factory_id=factory["id"],
+    )
+    with service.db.transaction() as connection:
+        connection.executemany(
+            """
+            INSERT INTO members(id, factory_id, handle, status, created_at, updated_at)
+            VALUES (?, ?, ?, 'idle', 'now', 'now')
+            """,
+            [
+                ("implementer", factory["id"], "implementer"),
+                ("reviewer", factory["id"], "reviewer"),
+                ("verifier", factory["id"], "verifier"),
+            ],
+        )
+
+    for stage in ("ready", "plan", "implement"):
+        service.execute(
+            "task.transition",
+            {"id": task["id"], "to": stage},
+            factory_id=factory["id"],
+        )
+    service.execute(
+        "task.claim",
+        {"id": task["id"], "member_id": "implementer"},
+        factory_id=factory["id"],
+    )
+    service.execute(
+        "task.transition",
+        {"id": task["id"], "to": "review"},
+        factory_id=factory["id"],
+        member_id="implementer",
+    )
+
+    with pytest.raises(ServiceError, match="other than the implementer"):
+        service.execute(
+            "task.transition",
+            {"id": task["id"], "to": "verify"},
+            factory_id=factory["id"],
+            member_id="implementer",
+        )
+
+    service.execute(
+        "task.transition",
+        {"id": task["id"], "to": "verify"},
+        factory_id=factory["id"],
+        member_id="reviewer",
+    )
+    service.execute(
+        "task.transition",
+        {"id": task["id"], "to": "integrate"},
+        factory_id=factory["id"],
+        member_id="verifier",
+    )
+    completed = service.execute(
+        "task.transition",
+        {"id": task["id"], "to": "done"},
+        factory_id=factory["id"],
+    )
+
+    assert completed["stage"] == "done"
+    assert completed["state"] == "done"
+
+
+def test_model_selection_does_not_mutate_role_version(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    with service.db.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO harnesses(
+                id, kind, command, args_json, env_allowlist_json, supports_json,
+                authority_json, priority, installed, healthy, created_at, updated_at
+            ) VALUES ('local', 'acp', '/bin/true', '[]', '[]', '{}', '{}', 0, 1, 1, 'now', 'now')
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO models(id, harness_id, provider_model, cost_class)
+            VALUES ('local-model', 'local', 'test-model', 'free-local')
+            """
+        )
+    role_before = service.execute("role.show", {"name": "supervisor"}, factory_id=factory["id"])
+
+    service.execute(
+        "model.select",
+        {"role": "supervisor", "model": "local-model"},
+        factory_id=factory["id"],
+    )
+    role_after = service.execute("role.show", {"name": "supervisor"}, factory_id=factory["id"])
+
+    assert role_after["id"] == role_before["id"]
+    assert role_after["version"] == role_before["version"]
+    with service.db.connect() as connection:
+        selection = connection.execute(
+            "SELECT model_id FROM factory_models WHERE factory_id = ? AND role_name = 'supervisor'",
+            (factory["id"],),
+        ).fetchone()
+    assert selection["model_id"] == "local-model"
+
+
+def test_member_spawn_uses_factory_model_and_requires_native_resume(
+    service: Service,
+) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    add_harness(service, "claude-test", native_resume_verified=False)
+    add_harness(service, "approved-test", native_resume_verified=True)
+    with service.db.transaction() as connection:
+        connection.executemany(
+            """
+            INSERT INTO models(id, harness_id, provider_model, cost_class)
+            VALUES (?, ?, ?, 'subscription')
+            """,
+            [
+            ("claude-model", "claude-test", "claude-sonnet"),
+            ("approved-model", "approved-test", "local-model"),
+            ],
+        )
+
+    service.execute(
+        "model.select",
+        {"role": "supervisor", "model": "claude-model"},
+        factory_id=factory["id"],
+    )
+    with pytest.raises(ServiceError, match="verified native session continuation"):
+        service.execute("member.spawn", {"role": "supervisor"}, factory_id=factory["id"])
+
+    service.execute(
+        "model.select",
+        {"role": "supervisor", "model": "approved-model"},
+        factory_id=factory["id"],
+    )
+    member = service.execute(
+        "member.spawn",
+        {"role": "supervisor"},
+        factory_id=factory["id"],
+    )
+
+    assert member["harness_id"] == "approved-test"
+    assert member["model_id"] == "approved-model"
+
+
+def test_harness_detection_registers_cli_harness_unverified(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xpedtr import service as service_module
+
+    monkeypatch.setattr(service_module, "CODEX_APP_BINARIES", ())
+    monkeypatch.setattr(
+        service_module.shutil, "which", lambda command: "/usr/bin/claude" if command == "claude" else None
+    )
+
+    detected = service.execute("harness.detect")
+    claude = service.execute("harness.list")[0]
+
+    assert [harness["id"] for harness in detected] == ["claude"]
+    assert claude["kind"] == "cli-claude"
+    assert claude["supports"]["native_resume"] is True
+    assert claude["supports"]["native_resume_verified"] is False
+    assert claude["native_resume_template"] == "/usr/bin/claude --resume {session_id}"
+
+
+def test_user_ask_creates_inbox_item_and_rejects_cross_factory_task(
+    service: Service,
+) -> None:
+    first = service.execute("factory.create", {"name": "alpha"})
+    task = service.execute("task.create", {"title": "choose a direction"})
+    second = service.execute("factory.create", {"name": "beta"})
+
+    with pytest.raises(ServiceError, match="task not found"):
+        service.execute(
+            "user.ask",
+            {
+                "summary": "Choose a direction",
+                "why": "The implementation depends on this choice.",
+                "options": ["A", "B"],
+                "task_id": task["id"],
+            },
+            factory_id=second["id"],
+        )
+
+    ask = service.execute(
+        "user.ask",
+        {
+            "summary": "Choose a direction",
+            "why": "The implementation depends on this choice.",
+            "time_needed": "2 minutes",
+            "options": ["A", "B"],
+            "task_id": task["id"],
+        },
+        factory_id=first["id"],
+    )
+
+    assert ask["kind"] == "user.ask"
+    assert ask["options"] == ["A", "B"]
+    assert ask["details"] == {"task_id": task["id"]}
+    assert service.execute("inbox.list", {}, factory_id=first["id"]) == [ask]
+    assert service.execute("inbox.list", {}, factory_id=second["id"]) == []
+
+
+def test_factory_attach_requires_verified_native_resume_and_returns_one_time_token(
+    service: Service,
+) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    with service.db.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO harnesses(
+                id, kind, command, args_json, env_allowlist_json, supports_json,
+                authority_json, priority, installed, healthy, native_resume_template,
+                created_at, updated_at
+            ) VALUES (
+                'claude-test', 'acp', '/usr/bin/claude-test', '[]', '[]',
+                '{"native_resume":true,"native_resume_verified":false}', '{}',
+                0, 1, 1, 'claude --resume {session_id}', 'now', 'now'
+            )
+            """
+        )
+
+    with pytest.raises(ServiceError, match="verified native session continuation"):
+        service.execute(
+            "factory.attach",
+            {"harness": "claude-test", "session_id": "session-1"},
+            factory_id=factory["id"],
+        )
+
+    with service.db.transaction() as connection:
+        connection.execute(
+            """
+            UPDATE harnesses SET supports_json =
+                '{"native_resume":true,"native_resume_verified":true}'
+            WHERE id = 'claude-test'
+            """
+        )
+
+    member = service.execute(
+        "factory.attach",
+        {"harness": "claude-test", "session_id": "session-1"},
+        factory_id=factory["id"],
+    )
+
+    assert member["role_name"] == "supervisor"
+    assert member["status"] == "busy"
+    assert member["native_session_ref"] == "session-1"
+    assert member["member_token"]
+    assert service.execute(
+        "member.open",
+        {"id": member["id"]},
+        factory_id=factory["id"],
+    ) == {
+        "member_id": member["id"],
+        "harness": "claude-test",
+        "command": "claude --resume session-1",
+        "kind": "acp",
+        "session_id": "session-1",
+        "cwd": None,
+        "factory_id": factory["id"],
+    }
+
+    with service.db.connect() as connection:
+        token_hash = connection.execute(
+            "SELECT token_hash FROM members WHERE id = ?", (member["id"],)
+        ).fetchone()["token_hash"]
+    assert token_hash != member["member_token"]
+    assert len(token_hash) == 64
+
+
+def test_member_open_shell_quotes_native_session_id(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    with service.db.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO harnesses(
+                id, kind, command, args_json, env_allowlist_json, supports_json,
+                authority_json, priority, installed, healthy, native_resume_template,
+                created_at, updated_at
+            ) VALUES (
+                'claude-test', 'acp', '/usr/bin/claude-test', '[]', '[]',
+                '{"native_resume":true,"native_resume_verified":true}', '{}',
+                0, 1, 1, 'claude --resume {session_id}', 'now', 'now'
+            )
+            """
+        )
+    member = service.execute(
+        "factory.attach",
+        {
+            "harness": "claude-test",
+            "session_id": "session-1; touch unsafe",
+        },
+        factory_id=factory["id"],
+    )
+
+    assert service.execute(
+        "member.open",
+        {"id": member["id"]},
+        factory_id=factory["id"],
+    )["command"] == "claude --resume 'session-1; touch unsafe'"
+
+
+def test_factory_attach_rejects_duplicate_session(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    with service.db.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO harnesses(
+                id, kind, command, args_json, env_allowlist_json, supports_json,
+                authority_json, priority, installed, healthy, native_resume_template,
+                created_at, updated_at
+            ) VALUES (
+                'claude-test', 'acp', '/usr/bin/claude-test', '[]', '[]',
+                '{"native_resume":true,"native_resume_verified":true}', '{}',
+                0, 1, 1, 'claude --resume {session_id}', 'now', 'now'
+            )
+            """
+        )
+    service.execute(
+        "factory.attach",
+        {"harness": "claude-test", "session_id": "session-1"},
+        factory_id=factory["id"],
+    )
+
+    with pytest.raises(ServiceError, match="already attached"):
+        service.execute(
+            "factory.attach",
+            {"harness": "claude-test", "session_id": "session-1", "handle": "another"},
+            factory_id=factory["id"],
+        )
+
+
+def test_message_to_idle_member_is_not_marked_delivered_before_prompt_acceptance(
+    service: Service,
+) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    with service.db.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO members(id, factory_id, handle, status, created_at, updated_at)
+            VALUES ('member-1', ?, 'member-1', 'idle', 'now', 'now')
+            """,
+            (factory["id"],),
+        )
+
+    message = service.execute(
+        "message.send",
+        {"to": "member-1", "body": "start the task"},
+        factory_id=factory["id"],
+    )
+
+    assert message["delivered_at"] is None
+
+
+def test_retrospective_reports_stage_cycle_durations(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+    task = service.execute("task.create", {"title": "cycle time"})
+    history = [
+        ("2025-01-01T10:00:00+00:00", "new", "ready"),
+        ("2025-01-01T10:00:30+00:00", "ready", "plan"),
+        ("2025-01-01T11:00:00+00:00", "plan", "implement"),
+    ]
+    with service.db.transaction() as connection:
+        connection.execute(
+            "UPDATE tasks SET created_at = ? WHERE id = ?",
+            ("2025-01-01T09:00:00+00:00", task["id"]),
+        )
+        for timestamp, from_stage, to_stage in history:
+            connection.execute(
+                """
+                INSERT INTO events(factory_id, ts, actor, type, task_id, data_json)
+                VALUES (?, ?, 'test', 'task.transitioned', ?, ?)
+                """,
+                (
+                    factory["id"],
+                    timestamp,
+                    task["id"],
+                    json.dumps({"from": from_stage, "to": to_stage}),
+                ),
+            )
+
+    report = service.execute(
+        "retro.generate",
+        {"since": "2025-01-01"},
+        factory_id=factory["id"],
+    )
+
+    assert report["facts"]["stage_transitions"] == {
+        "implement": 1,
+        "plan": 1,
+        "ready": 1,
+    }
+    assert report["facts"]["stage_cycle_times_seconds"] == {
+        "new": {
+            "count": 1,
+            "average_seconds": 3600.0,
+            "min_seconds": 3600.0,
+            "max_seconds": 3600.0,
+        },
+        "plan": {
+            "count": 1,
+            "average_seconds": 3570.0,
+            "min_seconds": 3570.0,
+            "max_seconds": 3570.0,
+        },
+        "ready": {
+            "count": 1,
+            "average_seconds": 30.0,
+            "min_seconds": 30.0,
+            "max_seconds": 30.0,
+        },
+    }
+
+
+def test_events_are_append_only(service: Service) -> None:
+    factory = service.execute("factory.create", {"name": "alpha"})
+
+    with service.db.transaction() as connection:
+        event_id = connection.execute(
+            "SELECT id FROM events WHERE factory_id = ?", (factory["id"],)
+        ).fetchone()["id"]
+
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        with service.db.transaction() as connection:
+            connection.execute("DELETE FROM events WHERE id = ?", (event_id,))
+
+
+def test_models_come_from_harnesses_and_roles_can_override(service: Service) -> None:
+    add_harness(service, "approved-test", native_resume_verified=True)
+    add_harness(service, "other", native_resume_verified=True)
+    for operation in ("model.create", "model.update", "model.remove"):
+        with pytest.raises(ServiceError):
+            service.execute(operation, {"id": "m"})
+    service.model_register({"harness_id": "approved-test", "provider_model": "m", "cost_class": "subscription"})
+    service.model_register({"harness_id": "other", "provider_model": "o", "cost_class": "subscription"})
+    created = service.execute("factory.create", {"name": "ok", "budget_usd": 1})
+    fid = created["id"]
+    assert service.execute("role.show", {"name": "supervisor"}, factory_id=fid)["selected_harness"] is None
+    assert service.execute("harness.default", {"id": "other"}) == {"default_harness": "other"}
+    configured = service.execute("role.configure", {"name": "supervisor", "model": "approved-test:m"}, factory_id=fid)
+    assert configured["selected_harness"] == "approved-test" and configured["selected_model"] == "approved-test:m"
+    with pytest.raises(ServiceError, match="belongs to harness"):
+        service.execute("role.configure", {"name": "supervisor", "harness": "other", "model": "approved-test:m"}, factory_id=fid)
+    cleared = service.execute("role.configure", {"name": "supervisor", "harness": "default", "model": "default"}, factory_id=fid)
+    assert cleared["selected_harness"] is None and cleared["selected_model"] is None
+    assert service.execute("harness.default", {"id": "auto"}) == {"default_harness": None}
+
+
+def test_role_effort_comes_from_harness_and_is_validated(service: Service) -> None:
+    add_harness(service, "approved-test", native_resume_verified=True)
+    service.model_register({"harness_id": "approved-test", "provider_model": "m", "cost_class": "subscription"})
+    with service.db.transaction() as connection:
+        connection.execute("UPDATE harnesses SET supports_json = ? WHERE id = 'approved-test'",
+                           (json.dumps({"native_resume_verified": True, "native_resume": True, "efforts": {"m": ["low", "high"]}}),))
+    fid = service.execute("factory.create", {"name": "e", "budget_usd": 1})["id"]
+    service.execute("role.configure", {"name": "supervisor", "model": "approved-test:m"}, factory_id=fid)
+    assert service.execute("model.list")[0]["efforts"] == ["low", "high"]
+    assert service.execute("role.configure", {"name": "supervisor", "effort": "high"}, factory_id=fid)["selected_effort"] == "high"
+    with pytest.raises(ServiceError, match="not offered"):
+        service.execute("role.configure", {"name": "supervisor", "effort": "ludicrous"}, factory_id=fid)
+    assert service.execute("role.configure", {"name": "supervisor", "model": "default"}, factory_id=fid)["selected_effort"] is None
+
+
+def test_changing_supervisor_settings_restarts_the_supervisor(service: Service) -> None:
+    add_harness(service, "approved-test", native_resume_verified=True)
+    service.model_register({"harness_id": "approved-test", "provider_model": "m", "cost_class": "subscription"})
+    created = service.execute("factory.create", {"name": "r", "budget_usd": 1})
+    fid, first = created["id"], created["bootstrap"]["member_id"]
+    assert first
+    service.execute("role.configure", {"name": "supervisor", "harness": "approved-test"}, factory_id=fid)
+    members = {m["id"]: m for m in service.execute("member.list", factory_id=fid)}
+    assert members[first]["status"] == "stopped"
+    second = service.execute("factory.show", {"id": fid})["bootstrap"]["member_id"]
+    assert second != first and members[second]["harness_id"] == "approved-test"
+    service.execute("role.configure", {"name": "supervisor", "harness": "approved-test"}, factory_id=fid)
+    assert service.execute("factory.show", {"id": fid})["bootstrap"]["member_id"] == second
+
+
+def test_failed_supervisor_restart_keeps_the_running_one(service: Service) -> None:
+    add_harness(service, "approved-test", native_resume_verified=True)
+    add_harness(service, "unverified", native_resume_verified=False)
+    created = service.execute("factory.create", {"name": "k", "budget_usd": 1})
+    fid, first = created["id"], created["bootstrap"]["member_id"]
+    with pytest.raises(ServiceError, match="keeps running"):
+        service.execute("role.configure", {"name": "supervisor", "harness": "unverified"}, factory_id=fid)
+    members = {m["id"]: m for m in service.execute("member.list", factory_id=fid)}
+    assert len(members) == 1 and members[first]["status"] != "stopped"
+    assert service.execute("factory.show", {"id": fid})["bootstrap"]["member_id"] == first
+    assert service.execute("role.show", {"name": "supervisor"}, factory_id=fid)["selected_harness"] == "unverified"
+
+
+def test_model_registered_without_provider_gets_the_reported_provider(service: Service) -> None:
+    add_harness(service, "approved-test", native_resume_verified=True)
+    first = service.model_register({"harness_id": "approved-test", "provider_model": "m", "cost_class": "subscription"})
+    again = service.model_register({"harness_id": "approved-test", "provider_model": "m", "provider": "openai", "cost_class": "subscription"})
+    assert again["id"] == first["id"] and again["provider"] == "openai"
+    assert len(service.execute("model.list")) == 1

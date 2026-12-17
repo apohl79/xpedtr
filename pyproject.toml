@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xpedtr"
+version = "0.1.0"
+description = "Local-first control plane for AI agent teams"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "mcp>=1.12,<2",
+  "uvicorn>=0.30",
+  "websockets>=13",
+]
+
+[project.scripts]
+xpedtr = "xpedtr.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xpedtr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

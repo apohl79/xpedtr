@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+
+_STRING = {"type": "string"}
+_OBJECT = {"type": "object"}
+_LIST = {"type": "array", "items": _STRING}
+
+# MCP names are stable even where the service uses a different operation name.
+_TOOLS = {
+    "factory.context": ("factory.context", {}, []),
+    "task.list": ("task.list", {"filter": _OBJECT}, []),
+    "task.get": ("task.show", {"id": _STRING}, ["id"]),
+    "task.create": ("task.create", {"title": _STRING, "body": _STRING, "repo_ids": _LIST, "labels": _LIST, "acceptance_criteria": _LIST, "parent_id": _STRING, "depends_on": _LIST}, ["title"]),
+    "task.update": ("task.update", {"id": _STRING, "patch": _OBJECT}, ["id", "patch"]),
+    "task.claim": ("task.claim", {"id": _STRING}, ["id"]),
+    "task.transition": ("task.transition", {"id": _STRING, "to": _STRING, "note": _STRING}, ["id", "to"]),
+    "task.block": ("task.block", {"id": _STRING, "on": _STRING, "reason": _STRING}, ["id", "on", "reason"]),
+    "task.unblock": ("task.unblock", {"id": _STRING}, ["id"]),
+    "finding.add": ("finding.add", {"task": _STRING, "severity": _STRING, "body": _STRING}, ["task", "severity", "body"]),
+    "evidence.add": ("evidence.add", {"task": _STRING, "kind": _STRING, "ref": _STRING, "summary": _STRING}, ["task", "kind", "ref", "summary"]),
+    "member.spawn": ("member.spawn", {"role": _STRING, "model": _STRING, "harness": _STRING, "task": _STRING, "handle": _STRING}, ["role"]),
+    "member.stop": ("member.stop", {"id": _STRING}, ["id"]),
+    "member.list": ("member.list", {}, []),
+    "message.send": ("message.send", {"to": _STRING, "body": _STRING, "task": _STRING}, ["to", "body"]),
+    "message.ack": ("message.ack", {"id": _STRING}, ["id"]),
+    "decision.record": ("decision.record", {"question": _STRING, "answer": _STRING, "scope": _STRING, "task": _STRING, "links": _LIST}, ["question", "answer", "scope"]),
+    "decision.search": ("decision.search", {"query": _STRING}, ["query"]),
+    "user.ask": ("user.ask", {"summary": _STRING, "why": _STRING, "time_needed": _STRING, "options": _LIST, "task": _STRING}, ["summary", "why", "time_needed", "options"]),
+    "role.get": ("role.show", {"name": _STRING}, ["name"]),
+    "role.update": ("role.update", {"name": _STRING, "patch": _OBJECT, "scope": _STRING}, ["name", "patch", "scope"]),
+    "retro.facts": ("retro.facts", {"since": _STRING}, ["since"]),
+}
+
+
+def create_mcp(service: Any) -> tuple[StreamableHTTPSessionManager, Any]:
+    """Return a session manager and mountable ASGI endpoint.
+
+    The host must run ``manager.run()`` for its lifespan. Member operations
+    require the service's atomic ``execute_member`` authorization boundary.
+    """
+    server = Server("Xpedtr")
+
+    @server.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        return [
+            types.Tool(
+                name=name,
+                description=f"Xpedtr {name}",
+                inputSchema={
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                    "additionalProperties": False,
+                },
+            )
+            for name, (_, properties, required) in _TOOLS.items()
+        ]
+
+    @server.call_tool()
+    async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
+        request = server.request_context.request
+        header = request.headers.get("authorization", "") if request else ""
+        scheme, separator, token = header.partition(" ")
+        if not separator or scheme.lower() != "bearer" or not token or " " in token:
+            raise ValueError("A member bearer token is required")
+        execute = getattr(service, "execute_member", None)
+        if not callable(execute):
+            raise ValueError("Member authorization is unavailable")
+        operation = _TOOLS[name][0]
+        payload = dict(arguments)
+        if name == "task.list":
+            payload = payload.get("filter", {})
+        if "task" in payload and name != "member.spawn":
+            payload["task_id"] = payload.pop("task")
+        result = execute(token, operation, payload)
+        if name == "member.spawn" and isinstance(result, dict):
+            result = {key: value for key, value in result.items() if key != "member_token"}
+        return [types.TextContent(type="text", text=json.dumps(result))]
+
+    manager = StreamableHTTPSessionManager(app=server, stateless=True, json_response=True)
+
+    async def endpoint(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        request = Request(scope, receive=receive)
+        header = request.headers.get("authorization", "")
+        scheme, separator, token = header.partition(" ")
+        if not separator or scheme.lower() != "bearer" or not token or " " in token:
+            await JSONResponse({"error": "A member bearer token is required"}, status_code=401)(scope, receive, send)
+            return
+        await manager.handle_request(scope, receive, send)
+
+    return manager, endpoint
