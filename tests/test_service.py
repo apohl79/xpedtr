@@ -66,6 +66,27 @@ def test_factories_keep_tasks_and_roles_isolated(service: Service) -> None:
     }
 
 
+def test_factory_delete_only_removes_target_records(service: Service, tmp_path: Path) -> None:
+    keep = service.execute("factory.create", {"name": "keep"})
+    root = tmp_path / "worktrees"
+    root.mkdir()
+    uncommitted = root / "uncommitted.txt"
+    uncommitted.write_text("keep this")
+    target = service.execute("factory.create", {"name": "target", "worktree_root": str(root)})
+    service.execute("task.create", {"title": "discard"}, factory_id=target["id"])
+    with pytest.raises(ServiceError, match="explicit factory ID"):
+        service.execute("factory.delete", {}, factory_id=target["id"])
+    service.execute("factory.delete", {"id": target["id"]})
+    assert service.execute("status")["selected_factory"]["id"] is None
+    assert [row["id"] for row in service.execute("factory.list")] == [keep["id"]]
+    assert service.execute("events", factory_id=keep["id"])
+    with service.db.connect() as connection:
+        for table in ("events", "tasks", "roles", "factory_bootstrap"):
+            assert not connection.execute(f"SELECT 1 FROM {table} WHERE factory_id = ?", (target["id"],)).fetchone()
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+    assert uncommitted.read_text() == "keep this"
+
+
 def test_factory_uses_installation_permission_default(service: Service) -> None:
     service.setup("guarded")
 

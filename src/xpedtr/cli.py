@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from collections.abc import Callable, Sequence
 from importlib import import_module
+from textwrap import indent
 from typing import Any
 
 from .client import Client
@@ -184,6 +186,11 @@ def create_parser() -> argparse.ArgumentParser:
         confirmation="archive this factory",
     )
     archive.add_argument("id", nargs="?")
+    delete = _add_operation(
+        factory, "delete", "factory.delete", ("id",), factory_scoped=False,
+        confirmation="permanently delete this factory and its history (keep repositories and worktrees)",
+    )
+    delete.add_argument("id", help="exact factory ID")
 
     attach = _add_operation(
         factory,
@@ -544,7 +551,8 @@ def _confirm(args: argparse.Namespace) -> None:
     if not sys.stdin.isatty():
         raise CLIError(f"{action} requires confirmation; rerun with --yes")
     try:
-        answer = input(f"{action.capitalize()}? [y/N] ")
+        print(f"{action.capitalize()}? [y/N] ", end="", file=sys.stderr, flush=True)
+        answer = input()
     except EOFError as error:
         raise CLIError(f"{action} cancelled") from error
     if answer.casefold() not in {"y", "yes"}:
@@ -579,24 +587,93 @@ def _execute(args: argparse.Namespace) -> Any:
     )
 
 
-def _human_text(value: Any) -> str:
-    if value is None:
-        return "ok"
-    if isinstance(value, list):
-        if not value:
-            return "No results."
-        if all(isinstance(item, dict) for item in value):
-            return "\n".join(
-                "  ".join(f"{key}: {item[key]}" for key in item)
-                for item in value
-            )
-        return "\n".join(str(item) for item in value)
+_TERMINAL_ESCAPES = {code: f"\\x{code:02x}" for code in (*range(32), *range(127, 160)) if code != 10}
+
+
+_LIST_COLUMNS = {
+    "factory.list": ("name", "status", "id"),
+    "task.list": ("title", "state", "stage", "id"),
+    "member.list": ("handle", "role_name", "status", "id"),
+    "repo.list": ("path", "default_branch", "id"),
+    "role.list": ("name", "version", "selected_harness", "selected_model"),
+    "role.defaults": ("name", "version"),
+    "model.list": ("provider_model", "harness_id", "cost_class", "id"),
+    "harness.list": ("id", "kind", "installed", "healthy"),
+    "decision.list": ("question", "answer", "id"),
+}
+
+
+def _label(key: str) -> str:
+    if not key.islower() or not key.isidentifier():
+        return key
+    words = key.replace("_", " ").split(" ")
+    return " ".join(w.upper() if w in {"id", "url", "usd"} else w.capitalize() if i == 0 else w
+                    for i, w in enumerate(words))
+
+
+def _readable(value: Any) -> str:
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
     if isinstance(value, dict):
-        return "\n".join(
-            f"{key}: {json.dumps(item, ensure_ascii=False, sort_keys=True) if isinstance(item, (dict, list)) else item}"
-            for key, item in value.items()
-        )
+        lines = []
+        for key, item in value.items():
+            if key.endswith("_json") and key[:-5] in value and isinstance(item, str):
+                try:
+                    if json.loads(item) == value[key[:-5]]:
+                        continue
+                except ValueError:
+                    pass
+            text = _readable(item)
+            if "\n" in text or (item and isinstance(item, (list, dict))):
+                lines.append(f"{_label(key)}:\n{indent(text, '  ')}")
+            else:
+                lines.append(f"{_label(key)}: {text}")
+        return "\n".join(lines) or "None"
+    if isinstance(value, list):
+        return "\n".join("- " + indent(_readable(item), "  ").lstrip(" ") for item in value) or "None"
     return str(value)
+
+
+def _human_text(operation: str, value: Any) -> str:
+    if value is None:
+        return "Done."
+    if operation == "status":
+        selected = value.get("selected_factory") or {}
+        return _readable({
+            "selected_factory": f"{selected['name']} ({selected['status']})" if selected.get("id") else "None",
+            "factories": value["factories"], "active_members": value["members"],
+            "database": value["database"], "integrity": value["integrity"],
+        })
+    verbs = {"factory.create": "Created", "factory.select": "Selected", "factory.archive": "Archived",
+             "factory.pause": "Paused", "factory.resume": "Resumed"}
+    if operation in verbs:
+        text = f"{verbs[operation]} factory {value['name']} ({value['id']})."
+        if operation == "factory.create" and value.get("bootstrap"):
+            bootstrap = value["bootstrap"]
+            text += f"\nSupervisor: {bootstrap['status']}"
+            if bootstrap.get("reason"):
+                text += f" — {bootstrap['reason']}"
+        return text
+    if operation == "factory.delete":
+        return f"Deleted factory {value['id']}. Repositories and worktrees were kept."
+    if operation == "task.create":
+        return f"Created task {value['id']}: {value['title']}"
+    if operation == "service.logs":
+        return "\n".join(value["lines"]) or "No log entries."
+    if isinstance(value, list) and not value:
+        return "No results."
+    columns = _LIST_COLUMNS.get(operation)
+    if columns and isinstance(value, list):
+        headers = [_label(key) for key in columns]
+        rows = [[" ".join(_readable(item.get(key)).splitlines()) for key in columns] for item in value]
+        widths = [max(map(len, cells)) for cells in zip(headers, *rows)]
+        if sum(widths) + 2 * (len(columns) - 1) > shutil.get_terminal_size().columns:
+            return "\n\n".join("\n".join(f"{label}: {cell}" for label, cell in zip(headers, row)) for row in rows)
+        return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+                         for row in [headers, *rows])
+    return _readable(value)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -621,7 +698,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         else:
-            print(_human_text(result))
+            operation = getattr(args, "_operation", "")
+            if getattr(args, "_runner", None) == "service":
+                operation = f"service.{args._service_action}"
+            print(_human_text(operation, result).translate(_TERMINAL_ESCAPES))
         return 0
     except CLIParseError as error:
         if "--json" in raw_argv:
@@ -633,7 +713,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if "--json" in raw_argv:
             print(json.dumps({"error": str(error)}, ensure_ascii=False, sort_keys=True))
         else:
-            print(f"xpedtr: {error}", file=sys.stderr)
+            print(f"xpedtr: {error}".translate(_TERMINAL_ESCAPES), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

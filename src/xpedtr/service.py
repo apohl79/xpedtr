@@ -241,6 +241,7 @@ class Service:
             "factory.pause": self.factory_pause,
             "factory.resume": self.factory_resume,
             "factory.archive": self.factory_archive,
+            "factory.delete": self.factory_delete,
             "factory.attach": self.factory_attach,
             "fs.browse": self.fs_browse,
             "repo.list": self.repo_list,
@@ -988,6 +989,15 @@ class Service:
 
     def factory_archive(self, data: dict[str, Any], *, factory_id: str | None = None, actor: str = "user", **_: Any) -> dict[str, Any]:
         return self._factory_status("archived", data, factory_id=factory_id, actor=actor)
+
+    def factory_delete(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
+        target = data.get("id")
+        if not isinstance(target, str) or not target:
+            raise ServiceError("an explicit factory ID is required")
+        with self.db.transaction() as connection:
+            if not connection.execute("DELETE FROM factories WHERE id = ?", (target,)).rowcount:
+                raise ServiceError(f"factory not found: {target}")
+        return {"id": target, "deleted": True}
 
     def _repo_add(
         self,

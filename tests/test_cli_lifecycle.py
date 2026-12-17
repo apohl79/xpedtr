@@ -65,6 +65,10 @@ def test_factory_lifecycle_through_cli(tmp_path: Path) -> None:
         assert run("role", "show", "analyst")["instructions"] == "Review"
         assert len(run("repo", "list")) == 1
         assert run("factory", "archive", "--yes")["status"] == "archived"
+        assert "confirmation" in run("factory", "delete", factory_id, expected=1)["error"]
+        assert run("factory", "delete", factory_id, "--yes") == {"id": factory_id, "deleted": True}
+        assert run("factory", "list") == []
+        assert (repo / ".git").is_dir()
     finally:
         for process in processes:
             if process.poll() is None:

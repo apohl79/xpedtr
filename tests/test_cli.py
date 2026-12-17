@@ -159,3 +159,32 @@ def test_subprocess_text_parse_error_and_help_remain_unchanged() -> None:
     assert help_result.returncode == 0
     assert "usage: xpedtr task create" in help_result.stdout
     assert help_result.stderr == ""
+
+
+def test_factory_list_has_readable_columns_and_complete_json(service, capsys, monkeypatch):
+    service.result = [{"name": "Release", "id": "fac_example", "status": "active", "policy": {"network": "ask"}}]
+    monkeypatch.setenv("COLUMNS", "80")
+    assert cli.main(["factory", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split() == ["Name", "Status", "ID"]
+    assert lines[1].split() == ["Release", "active", "fac_example"]
+    monkeypatch.setenv("COLUMNS", "15")
+    assert cli.main(["factory", "list"]) == 0
+    assert "ID: fac_example" in capsys.readouterr().out
+    assert cli.main(["factory", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == service.result
+
+
+def test_nested_output_uses_sections(service, capsys):
+    service.result = {"integration": {"allow_push": False}, "model_allowlist": ["mock-a", "mock-b"]}
+    assert cli.main(["policy", "show"]) == 0
+    assert capsys.readouterr().out == "Integration:\n  Allow push: No\nModel allowlist:\n  - mock-a\n  - mock-b\n"
+
+
+def test_event_data_is_rendered_once_and_terminal_controls_are_escaped(service, capsys):
+    data = {"title": "\x1b[2Jexample"}
+    service.result = [{"data": data, "data_json": json.dumps(data)}]
+    assert cli.main(["events"]) == 0
+    assert capsys.readouterr().out == "- Data:\n    Title: \\x1b[2Jexample\n"
+    assert cli.main(["events", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == service.result

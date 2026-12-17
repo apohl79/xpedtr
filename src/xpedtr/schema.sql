@@ -224,8 +224,9 @@ BEGIN
     SELECT RAISE(ABORT, 'events are append-only');
 END;
 
-CREATE TRIGGER IF NOT EXISTS events_no_delete
+CREATE TRIGGER IF NOT EXISTS events_no_direct_delete
 BEFORE DELETE ON events
+WHEN EXISTS (SELECT 1 FROM factories WHERE id = OLD.factory_id)
 BEGIN
     SELECT RAISE(ABORT, 'events are append-only');
 END;

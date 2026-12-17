@@ -105,9 +105,10 @@ async function refresh() {
   notice("");
   const selected = state.factory?.id || (!state.initialized ? (await api("status", {}, null)).selected_factory?.id : null);
   state.factories = await api("factory.list", {}, null);
-  state.factory = state.factories.find(factory => factory.id === selected) || state.factories.find(factory => factory.status !== "archived") || null;
-  connectEvents(state.factory?.id || null);
-  if (state.factory) {
+  state.factory = state.factories.find(factory => factory.id === selected) || state.factories.find(factory => factory.status !== "archived") || state.factories[0] || null;
+  const live = state.factory && state.factory.status !== "archived";
+  connectEvents(live ? state.factory.id : null);
+  if (live) {
     const previous = new Set(state.inbox.map(item => item.id));
     [state.tasks, state.inbox, state.members, state.repos, state.events] = await Promise.all(
       ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation))
@@ -130,7 +131,7 @@ async function poll() {
     const old = JSON.stringify([state.factories, state.tasks, state.inbox, state.members, state.repos, state.events]);
     const factories = await api("factory.list", {}, null);
     const factory = factories.find(item => item.id === state.factory?.id);
-    if (!factory) { if (JSON.stringify(factories) !== JSON.stringify(state.factories)) await refresh(); return; }
+    if (!factory || factory.status === "archived") { if (JSON.stringify(factories) !== JSON.stringify(state.factories)) await refresh(); return; }
     const [tasks, inbox, members, repos, events] = await Promise.all(
       ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation, {}, factory))
     );
@@ -148,8 +149,8 @@ function renderShell() {
   $(".eyebrow").textContent = state.tab === "Installation" || !state.factory ? "WORKSPACE" : "FACTORIES / WORKSPACE";
   $("#installation").classList.toggle("active", state.tab === "Installation");
   const bootstrap = state.factory?.bootstrap;
-  $("#factory-actions").innerHTML = state.factory && state.tab !== "Installation" ? (bootstrap && ["pending", "failed_prelaunch", "failed_ambiguous"].includes(bootstrap.status) ? `<span class="muted">Supervisor ${esc(bootstrap.status)}: ${esc(bootstrap.reason)}</span>${state.factory.status === "active" && bootstrap.status !== "failed_ambiguous" ? button("Retry supervisor", "retry-bootstrap") : ""}` : "") + (state.factory.bootstrap ? button("Restart supervisor", "restart-supervisor") : "") + button(state.factory.status === "paused" ? "Resume" : "Pause", "pause") : "";
-  $("#tabs").innerHTML = state.tab === "Installation" || !state.factory ? "" : tabs.map(tab => `<button class="${state.tab === tab ? "active" : ""}" aria-current="${state.tab === tab ? "page" : "false"}" data-tab="${esc(tab)}">${esc(tab)}${tab === "Inbox" && state.inbox.length ? `<span class="badge">${state.inbox.length}</span>` : ""}</button>`).join("");
+  $("#factory-actions").innerHTML = state.factory && state.factory.status !== "archived" && state.tab !== "Installation" ? (bootstrap && ["pending", "failed_prelaunch", "failed_ambiguous"].includes(bootstrap.status) ? `<span class="muted">Supervisor ${esc(bootstrap.status)}: ${esc(bootstrap.reason)}</span>${state.factory.status === "active" && bootstrap.status !== "failed_ambiguous" ? button("Retry supervisor", "retry-bootstrap") : ""}` : "") + (state.factory.bootstrap ? button("Restart supervisor", "restart-supervisor") : "") + button(state.factory.status === "paused" ? "Resume" : "Pause", "pause") : "";
+  $("#tabs").innerHTML = state.tab === "Installation" || !state.factory || state.factory.status === "archived" ? "" : tabs.map(tab => `<button class="${state.tab === tab ? "active" : ""}" aria-current="${state.tab === tab ? "page" : "false"}" data-tab="${esc(tab)}">${esc(tab)}${tab === "Inbox" && state.inbox.length ? `<span class="badge">${state.inbox.length}</span>` : ""}</button>`).join("");
 }
 
 const columnIcons = { "New": "✦", "Ready": "◎", "WIP": "◐", "Blocked / waiting": "⏸", "Done": "✔" };
@@ -247,8 +248,9 @@ async function policy() {
   ];
   return `${heading("settings", "Factory policy")}<div class="setting-list">${fields.map(([label, key, value]) => `<div class="setting-row"><strong>${esc(label)}</strong><span>${esc(typeof value === "boolean" ? (value ? "Allowed" : "Not allowed") : value ?? "Not set")}</span>${button("Edit", "edit-policy", `data-key="${esc(key)}" aria-label="Edit ${esc(label)}"`)}</div>`).join("")}</div>`;
 }
+const deleteFactoryButton = `<button type="button" class="danger" data-action="delete-factory">Delete factory…</button>`;
 async function configuration() {
-  return `${heading("repo", "Repositories", button("Add repository", "add-repo"), state.repos.length)}<div class="queue">${state.repos.map(repo => `<article class="card"><div class="row"><div><strong>${esc(repo.path)}</strong><p class="muted">${esc(repo.default_branch)}</p></div>${button("Remove", "remove-repo", `data-id="${esc(repo.id)}"`)}</div></article>`).join("") || `<p class="empty">No repositories configured.</p>`}</div>${heading("settings", "Factory settings", button("Edit factory", "edit-factory"))}${facts([["Worktree root", state.factory.worktree_root], ["Concurrency cap", state.factory.concurrency_cap]])}`;
+  return `${heading("repo", "Repositories", button("Add repository", "add-repo"), state.repos.length)}<div class="queue">${state.repos.map(repo => `<article class="card"><div class="row"><div><strong>${esc(repo.path)}</strong><p class="muted">${esc(repo.default_branch)}</p></div>${button("Remove", "remove-repo", `data-id="${esc(repo.id)}"`)}</div></article>`).join("") || `<p class="empty">No repositories configured.</p>`}</div>${heading("settings", "Factory settings", button("Edit factory", "edit-factory"))}${facts([["Worktree root", state.factory.worktree_root], ["Concurrency cap", state.factory.concurrency_cap]])}<div class="actions">${deleteFactoryButton}</div>`;
 }
 async function installation() {
   const [settings, harnesses, models, defaults] = await Promise.all([api("installation.show", {}, null), api("harness.list", {}, null), api("model.list", {}, null), api("role.defaults", {}, null)]);
@@ -262,6 +264,7 @@ async function renderView() {
   let html;
   if (state.tab === "Installation") html = await installation();
   else if (!state.factory) html = `${heading("repo", "Factories", `<button data-action="new-factory">Create factory</button>`)}<p class="empty">No factories yet.</p>`;
+  else if (state.factory.status === "archived") html = heading("repo", "Archived factory", deleteFactoryButton);
   else if (state.tab === "Board") html = board();
   else if (state.tab === "Inbox") html = inbox();
   else if (state.tab === "Team") html = team();
@@ -307,6 +310,14 @@ async function action(name, element) {
       state.factory = await api("factory.create", params, null);
       state.tab = "Board";
     }, "Create");
+  } else if (name === "delete-factory") {
+    const factory = state.factory;
+    openDialog(`Delete ${factory.name}?`, `<p>This permanently deletes the factory, tasks, members, and history. Repositories, worktrees, and native session files are kept.</p>` + field(`Type ${factory.id} to confirm`, "id", "", "text", true), async form => {
+      if (form.get("id") !== factory.id) throw new Error("Factory ID does not match.");
+      await api("factory.delete", { id: factory.id }, null);
+      state.factory = null;
+      state.filters = {}; state.tab = "Board"; state.initialized = false;
+    }, "Delete permanently");
   } else if (name === "new-task") {
     openDialog("New task", field("Title", "title", "", "text", true) + textField("Description", "body") + textField("Acceptance criteria (one per line)", "acceptance"), form => api("task.create", { title: form.get("title"), body: form.get("body"), acceptance_criteria: form.get("acceptance").split("\n").map(line => line.trim()).filter(Boolean) }), "Create");
   } else if (name === "pause") {
@@ -467,7 +478,8 @@ document.addEventListener("click", async event => {
       state.inbox = [];
       state.initialized = false;
       state.filters = {}; state.tab = "Board";
-      await api("factory.select", { id: state.factory.id }, state.factory); await refresh();
+      if (state.factory.status !== "archived") await api("factory.select", { id: state.factory.id }, state.factory);
+      await refresh();
     } else if (element.dataset.tab) { state.tab = element.dataset.tab; renderShell(); await renderView(); }
     else if (element.dataset.action) await action(element.dataset.action, element);
   } catch (error) { notice(error); }

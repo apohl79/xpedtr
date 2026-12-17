@@ -39,7 +39,9 @@ xpedtr ui                   # opens the web UI in your browser
 
 Models always come from the harnesses; there is no manual model configuration.
 Roles without their own harness use the default harness, and the harness picks
-its model. Everything is also available from the CLI (`--json` for scripts).
+its model. The CLI shows summaries, tables, and labeled details by default.
+For example, `xpedtr factory list` shows names, statuses, and IDs. Agents and
+scripts can use `xpedtr factory list --json` for the complete, stable JSON result.
 
 ## Project status
 

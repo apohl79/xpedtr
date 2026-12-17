@@ -110,7 +110,7 @@ def test_schema_v1_migrates_existing_roles(tmp_path):
                VALUES ('old', NULL, 'legacy', 1, 'legacy instructions', '[]', NULL, '[]', 'old', 1, 'old')"""
         )
     service = Service(Database(path))
-    assert service.db.health()["schema_version"] == 5
+    assert service.db.health()["schema_version"] == 6
     role = next(role for role in service.execute("role.defaults") if role["name"] == "legacy")
     assert role["instructions"] == "legacy instructions" and role["permission_mode"] is None
 
