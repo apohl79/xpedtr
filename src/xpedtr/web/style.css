@@ -273,12 +273,11 @@ dialog { border-radius:8px; padding:0; }
 }
 
 .board .task-tile { position:relative; max-height:15rem; overflow:hidden; cursor:pointer; }
+.activity-outline { position:absolute; top:3px; left:3px; width:calc(100% - 6px); height:calc(100% - 6px); overflow:visible; pointer-events:none; }
+.activity-outline rect { fill:none; stroke:var(--wip); stroke-opacity:.58; stroke-width:1.5; stroke-linecap:round; stroke-dasharray:0 7; }
 @media (prefers-reduced-motion: no-preference) {
-  .task-tile[data-state="in_progress"] { animation:wip-pulse 4s ease-in-out infinite; }
-  @keyframes wip-pulse {
-    0%,100% { box-shadow:var(--shadow),0 0 0 0 transparent; }
-    50% { box-shadow:var(--shadow),0 0 4px 2px color-mix(in srgb,var(--wip) 28%,transparent); }
-  }
+  .activity-outline rect { animation:wip-trace 1.8s linear infinite; }
+  @keyframes wip-trace { to { stroke-dashoffset:-7; } }
 }
 .task-open { all:unset; cursor:pointer; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
 .task-open::after { content:""; position:absolute; inset:0; }
