@@ -225,13 +225,17 @@ async function selectConversation(id) {
   conversation.pages = [];
   await renderConversations();
 }
-function conversationEntry(entry) {
+function conversationEntry(entry, previous, thread) {
   const kind = { question: "Question", answer: "Reply" }[entry.kind];
   const context = entry.kind === "answer" ? `<blockquote><small>In reply to</small>${esc(entry.reply_to || entry.inbox_id)}</blockquote>` : "";
   const open = entry.inbox_id && state.inbox.some(item => item.id === entry.inbox_id);
   const date = new Date(entry.ts);
-  const stamp = Number.isFinite(date.valueOf()) ? date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : entry.ts;
-  return `<li class="conversation-entry"><header><strong>${esc(entry.speaker)}</strong>${kind ? `<small class="conversation-kind">${kind}</small>` : ""}<time datetime="${esc(entry.ts)}" title="${esc(entry.ts)}">${esc(stamp)}</time></header>${context}<p>${esc(entry.body)}</p>${open && entry.kind !== "answer" ? button("Reply…", "reply", `data-id="${esc(entry.inbox_id)}"`) : ""}</li>`;
+  const valid = Number.isFinite(date.valueOf());
+  const day = valid && (!previous || new Date(previous.ts).toDateString() !== date.toDateString()) ? `<li class="conversation-day">${esc(date.toLocaleDateString(undefined, { dateStyle: "medium" }))}</li>` : "";
+  const stamp = valid ? date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : entry.ts;
+  const right = thread.kind === "harness" ? entry.speaker === "Session input"
+    : thread.id.endsWith(`:${entry.member_id || (entry.speaker === "You" ? "you" : "factory")}`);
+  return `${day}<li class="conversation-entry${right ? " conversation-right" : ""}"><header><strong>${esc(entry.speaker)}</strong>${kind ? `<small class="conversation-kind">${kind}</small>` : ""}</header>${context}<p>${esc(entry.body)}</p><footer>${open && entry.kind !== "answer" ? button("Reply…", "reply", `data-id="${esc(entry.inbox_id)}"`) : ""}<time datetime="${esc(entry.ts)}" title="${esc(entry.ts)}">${esc(stamp)}</time></footer></li>`;
 }
 async function renderConversations() {
   const factory = state.factory;
@@ -260,7 +264,7 @@ async function renderConversations() {
   const native = harness && state.members.find(m => m.id === selected.member_id && m.native_session_ref && (m.session_ref === selected.session_id || m.native_session_ref === selected.session_id));
   const actions = selected?.can_compose ? button("Message supervisor", "conversation-compose", `data-id="${esc(selected.id)}"`) : native ? button("Open session", "launch-member", `data-id="${esc(native.id)}"`) : "";
   const paging = page.next_before || before ? `<div class="conversation-pages">${page.next_before ? button("← Older", "conversation-older") : ""}${before ? button("Newer →", "conversation-newer") : ""}</div>` : "";
-  const panel = selected ? `${picker}<div class="conversation-layout">${sidebar}<section class="conversation-thread" aria-label="Selected conversation"><header class="conversation-header"><div><small>${harness ? "Harness session" : "Factory messages"}</small><h3>${esc(selected.title)}</h3></div>${actions}</header>${harness ? `<p class="conversation-source">Public session text, ordered by when Xpedtr received it. Messages sent directly in the harness may appear only after a session replay.</p>` : ""}${paging}<div class="conversation-scroll" tabindex="0" aria-label="Message history">${page.entries.length ? `<ol>${page.entries.map(conversationEntry).join("")}</ol>` : `<p class="empty">${harness ? "No session text captured yet." : "No messages yet."}</p>`}</div></section></div>` : `<p class="empty">No conversations yet.</p>`;
+  const panel = selected ? `${picker}<div class="conversation-layout">${sidebar}<section class="conversation-thread" aria-label="Selected conversation"><header class="conversation-header"><div><small>${harness ? "Harness session" : "Factory messages"}</small><h3>${esc(selected.title)}</h3></div>${actions}</header>${harness ? `<p class="conversation-source">Public session text, ordered by when Xpedtr received it. Messages sent directly in the harness may appear only after a session replay.</p>` : ""}${paging}<div class="conversation-scroll" tabindex="0" aria-label="Message history">${page.entries.length ? `<ol>${page.entries.map((entry, i) => conversationEntry(entry, page.entries[i - 1], selected)).join("")}</ol>` : `<p class="empty">${harness ? "No session text captured yet." : "No messages yet."}</p>`}</div></section></div>` : `<p class="empty">No conversations yet.</p>`;
   const html = heading("conversations", "Conversations") + panel;
   if (conversation.html === html && content.querySelector(".conversation-layout, .empty")) return;
   const history = content.querySelector(".conversation-scroll");
