@@ -16,6 +16,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
+from .conversations import conversations
 from .db import Database, utc_now
 from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
 from .harness_probe import probe_initialize
@@ -293,6 +294,7 @@ class Service:
             "member.spawn": self.member_spawn,
             "member.stop": self.member_stop,
             "member.open": self.member_open,
+            "conversation.list": self.conversation_list,
             "message.list": self.message_list,
             "message.send": self.message_send,
             "message.ack": self.message_ack,
@@ -2440,20 +2442,20 @@ class Service:
                 (state, blocked_on, reason, utc_now(), task_id),
             )
             if blocked_on == "user":
-                inbox_id = _id("ask")
+                inbox_id, msg_id = _id("ask"), _id("msg")
                 connection.execute(
                     """
                     INSERT INTO inbox_items(id, factory_id, kind, summary, why, options_json, details_json, created_at)
                     VALUES (?, ?, 'user.ask', ?, ?, ?, ?, ?)
                     """,
-                    (inbox_id, factory["id"], data.get("summary", reason), reason, _dump(options), _dump({"task_id": task_id}), utc_now()),
+                    (inbox_id, factory["id"], data.get("summary", reason), reason, _dump(options), _dump({"task_id": task_id, "message_id": msg_id}), utc_now()),
                 )
                 connection.execute(
                     """
                     INSERT INTO messages(id, factory_id, from_member_id, to_user, task_id, body, created_at)
                     VALUES (?, ?, ?, 1, ?, ?, ?)
                     """,
-                    (_id("msg"), factory["id"], member_id, task_id, reason, utc_now()),
+                    (msg_id, factory["id"], member_id, task_id, reason, utc_now()),
                 )
             self._event(
                 connection,
@@ -2946,6 +2948,10 @@ class Service:
                 raise ServiceError("no desktop app is available for this harness; use the terminal")
         return result
 
+    def conversation_list(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, Any]:
+        with self.db.connect() as connection:
+            return conversations(connection, self._factory(connection, factory_id)["id"], data)
+
     def message_list(
         self,
         data: dict[str, Any],
@@ -3278,10 +3284,14 @@ class Service:
         if not recipient:
             return None
         if recipient["id"] != woken_member:
-            self.message_send(
+            sent = self.message_send(
                 {"to": recipient["id"], "task_id": task_id,
                  "body": f"User reply to {row['id']} ({row['summary']}):\n{answer}"},
                 factory_id=factory_id, actor=actor,
+            )
+            connection.execute(
+                "UPDATE inbox_items SET details_json = json_set(details_json, '$.reply_message_id', ?) WHERE id = ?",
+                (sent["id"], row["id"]),
             )
         return recipient["handle"]
 

@@ -305,3 +305,16 @@ CREATE TABLE IF NOT EXISTS selected_factory (
 );
 
 INSERT OR IGNORE INTO selected_factory(singleton, factory_id) VALUES (1, NULL);
+
+CREATE TABLE IF NOT EXISTS acp_messages (
+    id INTEGER PRIMARY KEY,
+    factory_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    message_key TEXT NOT NULL,
+    speaker TEXT NOT NULL CHECK (speaker IN ('user', 'agent')),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (factory_id, member_id, session_id, speaker, message_key),
+    FOREIGN KEY (factory_id, member_id) REFERENCES members(factory_id, id) ON DELETE CASCADE
+);

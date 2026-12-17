@@ -1,7 +1,7 @@
 "use strict";
 
 const state = { factories: [], factory: null, tab: "Board", inbox: [], tasks: [], members: [], repos: [], events: [], filters: {}, initialized: false, refreshing: false };
-const tabs = ["Board", "Inbox", "Team", "Activity", "Roles & pipeline", "Policy", "Retro", "Configuration"];
+const tabs = ["Board", "Inbox", "Conversations", "Team", "Activity", "Roles & pipeline", "Policy", "Retro", "Configuration"];
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const list = value => Array.isArray(value) ? value : [];
@@ -125,7 +125,7 @@ async function refresh(keepInfo = false) {
 }
 
 async function poll() {
-  if (state.refreshing || $("#dialog").open || ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (state.refreshing || $("#dialog").open || (document.activeElement.id !== "conversation-picker" && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName))) return;
   state.refreshing = true;
   try {
     const old = JSON.stringify([state.factories, state.tasks, state.inbox, state.members, state.repos, state.events]);
@@ -138,6 +138,8 @@ async function poll() {
     if (streamDirty || JSON.stringify([factories, tasks, inbox, members, repos, events]) !== old) {
       streamDirty = false;
       await refresh(true);
+    } else if (state.tab === "Conversations") {
+      await renderConversations();
     }
   } catch (error) { notice(error); }
   finally { state.refreshing = false; }
@@ -181,6 +183,7 @@ function board() {
   return `<div class="row board-heading"><h2>Task board <small>${filtered.length === state.tasks.length ? state.tasks.length : `${filtered.length} of ${state.tasks.length}`} ${state.tasks.length === 1 ? "task" : "tasks"}</small></h2><button data-action="new-task">＋ New task</button></div><div class="toolbar">${filters}</div><div class="board">${columns}</div>`;
 }
 const viewMarks = {
+  conversations: "M3 4h16v11H8l-5 4z M11 18h6l4 3V9",
   inbox: "M3 13l3-8h12l3 8v6H3z M3 13h5l2 3h4l2-3h5",
   team: "M4 20v-2a5 5 0 0 1 10 0v2 M13 5a4 4 0 0 1 0 8 M17 15a4 4 0 0 1 4 4 M12 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
   activity: "M2 12h5l3-8 4 16 3-8h5", roles: "M4 4h6v6H4z M14 14h6v6h-6z M7 10v7h7",
@@ -215,6 +218,63 @@ function inbox() {
     </article>`;
   });
   return `${heading("inbox", "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", state.inbox.length)}<div class="queue">${rows.join("") || `<p class="empty">Your inbox is clear.</p>`}</div>`;
+}
+const conversation = { factory: null, id: null, threads: [], pages: [], next: null, request: 0 };
+async function selectConversation(id) {
+  conversation.id = id;
+  conversation.pages = [];
+  await renderConversations();
+}
+function conversationEntry(entry) {
+  const kind = { question: "Question", answer: "Reply" }[entry.kind];
+  const open = entry.inbox_id && state.inbox.some(item => item.id === entry.inbox_id);
+  const date = new Date(entry.ts);
+  const stamp = Number.isFinite(date.valueOf()) ? date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : entry.ts;
+  return `<li class="conversation-entry"><header><strong>${esc(entry.speaker)}</strong>${kind ? `<small class="conversation-kind">${kind}</small>` : ""}<time datetime="${esc(entry.ts)}" title="${esc(entry.ts)}">${esc(stamp)}</time></header><p>${esc(entry.body)}</p>${open && entry.kind !== "answer" ? button("Reply…", "reply", `data-id="${esc(entry.inbox_id)}"`) : ""}</li>`;
+}
+async function renderConversations() {
+  const factory = state.factory;
+  const request = ++conversation.request;
+  const current = () => request === conversation.request && state.tab === "Conversations" && state.factory?.id === factory.id && state.factory.status !== "archived";
+  const view = `${factory.id}/Conversations`;
+  const content = $("#content");
+  if (conversation.factory !== factory.id) Object.assign(conversation, { factory: factory.id, id: null, pages: [] });
+  if (content.dataset.view !== view) {
+    content.dataset.view = view;
+    content.innerHTML = `${heading("conversations", "Conversations")}<p class="muted">Loading conversations…</p>`;
+    delete content.dataset.page;
+  }
+  const { threads } = await api("conversation.list", {}, factory);
+  if (!current()) return;
+  const selected = threads.find(thread => thread.id === conversation.id) || threads.find(thread => thread.can_compose) || threads[0];
+  if (selected?.id !== conversation.id) conversation.pages = [];
+  const before = conversation.pages.at(-1);
+  const page = selected ? await api("conversation.list", { thread_id: selected.id, before }, factory) : { entries: [], next_before: null };
+  if (!current()) return;
+  Object.assign(conversation, { id: selected?.id, threads, next: page.next_before });
+  const groups = [["factory", "Factory messages"], ["harness", "Harness sessions"]].map(([key, title]) => [title, threads.filter(thread => thread.kind === key)]).filter(([, items]) => items.length);
+  const picker = `<label class="conversation-picker">Conversation<select id="conversation-picker">${groups.map(([title, items]) => `<optgroup label="${title}">${items.map(t => `<option value="${esc(t.id)}" ${t.id === selected.id ? "selected" : ""}>${esc(t.title)} (${esc(t.count)})</option>`).join("")}</optgroup>`).join("")}</select></label>`;
+  const sidebar = `<aside class="conversation-directory" aria-label="Conversation directory">${groups.map(([title, items]) => `<h3>${title}</h3>${items.map(t => `<button type="button" data-action="conversation-thread" data-id="${esc(t.id)}" aria-current="${t.id === selected.id}"><span>${esc(t.title)}</span><small>${esc(t.count)}</small></button>`).join("")}`).join("")}</aside>`;
+  const harness = selected?.kind === "harness";
+  const native = harness && state.members.find(m => m.id === selected.member_id && m.native_session_ref && (m.session_ref === selected.session_id || m.native_session_ref === selected.session_id));
+  const actions = selected?.can_compose ? button("Message supervisor", "conversation-compose", `data-id="${esc(selected.id)}"`) : native ? button("Open session", "launch-member", `data-id="${esc(native.id)}"`) : "";
+  const paging = page.next_before || before ? `<div class="conversation-pages">${page.next_before ? button("← Older", "conversation-older") : ""}${before ? button("Newer →", "conversation-newer") : ""}</div>` : "";
+  const panel = selected ? `${picker}<div class="conversation-layout">${sidebar}<section class="conversation-thread" aria-label="Selected conversation"><header class="conversation-header"><div><small>${harness ? "Harness session" : "Factory messages"}</small><h3>${esc(selected.title)}</h3></div>${actions}</header>${harness ? `<p class="conversation-source">Public session text, ordered by when Xpedtr received it. Messages sent directly in the harness may appear only after a session replay.</p>` : ""}${paging}<div class="conversation-scroll" tabindex="0" aria-label="Message history">${page.entries.length ? `<ol>${page.entries.map(conversationEntry).join("")}</ol>` : `<p class="empty">${harness ? "No session text captured yet." : "No messages yet."}</p>`}</div></section></div>` : `<p class="empty">No conversations yet.</p>`;
+  const html = heading("conversations", "Conversations") + panel;
+  if (conversation.html === html && content.querySelector(".conversation-layout, .empty")) return;
+  const history = content.querySelector(".conversation-scroll");
+  const scroll = history?.scrollTop || 0;
+  const bottom = !history || history.scrollHeight - scroll - history.clientHeight < 4;
+  const pageKey = JSON.stringify([selected?.id, before]);
+  const samePage = content.dataset.page === pageKey;
+  const focus = content.contains(document.activeElement) ? document.activeElement : null;
+  content.innerHTML = html;
+  content.dataset.page = pageKey;
+  conversation.html = html;
+  if (focus?.id) document.getElementById(focus.id)?.focus({ preventScroll: true });
+  else if (focus?.dataset.action) [...content.querySelectorAll("button")].find(el => el.dataset.action === focus.dataset.action && el.dataset.id === focus.dataset.id)?.focus({ preventScroll: true });
+  const updated = content.querySelector(".conversation-scroll");
+  if (updated) updated.scrollTop = samePage && !bottom ? scroll : updated.scrollHeight;
 }
 function team() {
   const inactive = member => ["failed", "stopped"].includes(member.status);
@@ -291,6 +351,7 @@ async function renderView() {
   else if (state.factory.status === "archived") html = heading("repo", "Archived factory", deleteFactoryButton);
   else if (state.tab === "Board") html = board();
   else if (state.tab === "Inbox") html = inbox();
+  else if (state.tab === "Conversations") return renderConversations();
   else if (state.tab === "Team") html = team();
   else if (state.tab === "Activity") html = activity();
   else if (state.tab === "Roles & pipeline") html = await roles();
@@ -316,7 +377,18 @@ async function renderView() {
 
 async function action(name, element) {
   const id = element.dataset.id;
-  if (name === "retry-bootstrap") {
+  if (name === "conversation-thread") {
+    await selectConversation(id);
+  } else if (name === "conversation-older" || name === "conversation-newer") {
+    if (name === "conversation-older" && conversation.next && conversation.next !== conversation.pages.at(-1)) conversation.pages.push(conversation.next);
+    if (name === "conversation-newer") conversation.pages.pop();
+    await renderConversations();
+  } else if (name === "conversation-compose") {
+    const recipient = conversation.threads.find(thread => thread.id === id && thread.can_compose);
+    if (!recipient) return;
+    const factory = state.factory;
+    openDialog("Message supervisor", `<label>Message<textarea name="body" required autofocus></textarea></label>`, form => api("message.send", { to: recipient.member_id, body: form.get("body") }, factory), "Send message", () => info("Message queued for the supervisor."));
+  } else if (name === "retry-bootstrap") {
     await api("factory.bootstrap.retry");
     await refresh();
   } else if (name === "toggle-inactive") {
@@ -349,6 +421,7 @@ async function action(name, element) {
     await refresh();
   } else if (name === "reply") {
     const item = state.inbox.find(item => item.id === id);
+    if (!item) throw new Error("This request is no longer open.");
     const decision = item.kind === "approval" || (item.kind === "permission" && !list(item.options).length);
     const options = decision ? ["Approve", "Reject"] : list(item.options);
     const none = "None of those";
@@ -542,6 +615,10 @@ async function openTerminal(target) {
   dialog.addEventListener("close", () => { removeEventListener("resize", resize); socket.close(); term.dispose(); dialog.classList.remove("wide"); }, { once: true });
 }
 document.addEventListener("change", async event => {
+  if (event.target.id === "conversation-picker") {
+    try { await selectConversation(event.target.value); } catch (error) { notice(error); }
+    return;
+  }
   if (event.target.dataset.defaultHarness !== undefined) {
     try { await api("harness.default", { id: event.target.value || "auto" }, null); await refresh(); } catch (error) { notice(error); }
     return;

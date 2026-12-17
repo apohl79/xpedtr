@@ -40,6 +40,7 @@ def test_catalog_cli_against_daemon(tmp_path: Path) -> None:
         run("harness", "remove", "local-test", "--yes")
         assert not any(item["id"] == "local-test" for item in run("harness", "list"))
         run("factory", "create", "roles")
+        assert "threads" in run("conversation", "list")
         assert run(
             "role", "create", "guard", "--instructions", "Review", "--permission-mode", "guarded"
         )["permission_mode"] == "guarded"

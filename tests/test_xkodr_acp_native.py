@@ -15,6 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from websockets.sync.client import unix_connect
+
+from xpedtr.db import Database
 
 from test_daemon import seed_model, command, daemon  # noqa: F401
 
@@ -71,7 +74,7 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
             time.sleep(0.2)
         env, start = daemon
         env.update(xenv)
-        start()
+        process, _ = start()
         command(env, "harness", "create", "xk", "--kind", "acp", "--command", ACP,
                 "--arg=--socket", "--arg", str(sock), "--env-allow", "HOME", "--env-allow", "XKODR_HOME",
                 "--env-allow", "PATH", "--env-allow", "TMPDIR",
@@ -102,6 +105,53 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
             raise AssertionError(shown)
         opened = command(env, "member", "open", member["id"])
         assert shown["native_session_ref"] in opened["command"] and "--remote" in opened["command"]
+        # A second native app-server client, independent of the ACP process that owns the member.
+        sid = shown["session_ref"]
+        database = Database(Path(env["XPEDTR_HOME"]) / "factory.db")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with database.connect() as con:
+                if con.execute("SELECT 1 FROM events WHERE member_id=? AND type='scheduler.prompt_completed'", (member["id"],)).fetchone():
+                    break
+            time.sleep(.1)
+        else:
+            pytest.fail("initial ACP turn did not complete")
+
+        def public_text():
+            with database.connect() as con:
+                return [(r["speaker"], r["text"]) for r in con.execute(
+                    "SELECT speaker,text FROM acp_messages WHERE factory_id=? AND member_id=? AND session_id=? ORDER BY id",
+                    (factory["id"], member["id"], sid),
+                )]
+
+        with unix_connect(str(sock), uri="ws://localhost/rpc", compression=None) as native:
+            def rpc(i, method, params):
+                native.send(json.dumps({"id": i, "method": method, "params": params}))
+                while True:
+                    response = json.loads(native.recv(timeout=20))
+                    if response.get("id") == i:
+                        assert "error" not in response, response
+                        return response["result"]
+            rpc(1, "initialize", {"clientInfo":{"name":"xpedtr-test","version":"1"}, "capabilities":{"experimentalApi":True}})
+            native.send(json.dumps({"method":"initialized"}))
+            rpc(2, "thread/resume", {"threadId":sid})
+            native_turn = rpc(3, "turn/start", {"threadId":sid, "input":[{"type":"text","text":"Native direct question","text_elements":[]}]})["turn"]["id"]
+            while True:
+                event = json.loads(native.recv(timeout=20))
+                if event.get("method") == "turn/completed" and event["params"]["turn"]["id"] == native_turn:
+                    assert event["params"]["turn"]["status"] == "completed"
+                    break
+        assert ("user", "Native direct question") not in public_text()
+        for _ in range(2):
+            process.terminate()
+            process.communicate(timeout=10)
+            process, _ = start()
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                if command(env, "member", "show", member["id"])["status"] == "idle" and ("user", "Native direct question") in public_text():
+                    break
+                time.sleep(.1)
+            assert public_text() == [("agent", "OK"), ("user", "Native direct question"), ("agent", "OK")]
         command(env, "member", "stop", member["id"], "--yes")
     finally:
         server.terminate()

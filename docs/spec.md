@@ -11,7 +11,7 @@ Xpedtr is a standalone, local-first control plane. It runs agent teams across on
 - Agents run in their own harness CLI: Xkodr, Codex, Claude Code, Cursor, and others. Xpedtr starts and drives those agents.
 - **All team management goes through MCP tools** that Xpedtr exposes to its agents. This includes spawning teammates, moving tasks, messaging, asking the user, and editing roles.
 - **Xpedtr is the source of truth** for tasks, decisions, and events. Transcripts and repository ledgers are not.
-- **Xpedtr does not replicate harness UIs.** The user refines new work by talking to the supervisor in the supervisor's own harness (for example the Xkodr app). The web UI only links into that session.
+- **Xpedtr does not replicate harness UIs.** The user refines new work by talking to the supervisor in the supervisor's own harness (for example the Xkodr app). The web UI shows factory exchanges and public text reported by ACP, and links into the native session for full harness interaction.
 - **Xpedtr runs unattended forever.** Members are woken by events; there is no schedule. Pausing is a manual action.
 
 ### Design stance
@@ -21,7 +21,7 @@ Model the factory as a **pipeline with gates, not a simulated office**. Roles ar
 ### Non-goals (v1)
 
 - Diff review UI, PR authoring UI, embedded browser, terminal, or dev-server preview. Harnesses and Git hosting already cover these.
-- Chat UI. Conversations with agents happen in the harness.
+- A general-purpose harness chat client. In the factory Conversations tab, the operator can message the supervisor and answer Inbox questions, but cannot speak as another member.
 - Multiple users, accounts, cloud hosting, or remote hosts. Xpedtr binds only to localhost.
 - Two-way Jira sync. Each factory has one source of truth.
 - Storing provider credentials. Each harness keeps its own authentication.
@@ -220,6 +220,7 @@ xpedtr serve [--host 127.0.0.1] [--port auto]
 xpedtr setup [--permission-mode yolo|guarded|ask]
 xpedtr status [--json]
 xpedtr factory list|create|show|select|pause|resume|archive|delete
+xpedtr conversation list [--thread THREAD] [--before CURSOR]
 xpedtr repo list|add|remove
 xpedtr role list|show|create|update|retire|defaults
 xpedtr harness detect|list|priority|test|refresh-models|default
@@ -283,6 +284,7 @@ The UI should be simple, colorful, and fast.
 - **Left sidebar:** a factory switcher where each factory has its color dot and status, a "new factory" action, and installation settings.
 - **Factory view (default):** (one view per factory instance)
   - **Board:** grouped columns from section 4. Cards show stage chip, repository chips, assignee handle, blocked reason, and reopen count. Filters cover repository, label, member, and stage.
+  - **Conversations:** Factory messages are grouped by participant pair, including supervisor–team-lead and agent–agent exchanges. Inbox requests and decisions appear with the corresponding exchange. Public ACP text is separate session history, not a factory message or a decision. A native window may not broadcast its turns to the connected ACP client; supported agents can replay them on session load. CLI-only harnesses do not supply this ACP stream. History is local to the factory and available only through the operator interface.
   - **Inbox:** "Waiting for you" items, including `user.ask`, approvals, and permission prompts. Each item shows the summary, why it matters, time needed, a reply dialog with a single selection (free text only for open-ended questions), and an "Open supervisor in <harness>" link for longer discussion. The inbox has a count badge.
   - **Notifications:** browser Notification API only (the inbox also updates live over SSE). The daemon sends no OS-level notifications. Optional phone push through a pluggable notifier (for example ntfy) in M2.
   - **Team:** members, role@version, model and harness, status, current task, the last event, an "Open session" action, and stop/restart actions.

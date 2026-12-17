@@ -15,6 +15,7 @@ from typing import Any
 from .acp import ACPClient, ACPError
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
+from .transcript import Transcript
 from .policy import evaluate_model
 from .worktrees import Workspace, WorktreeError, provision_worktrees
 
@@ -470,6 +471,7 @@ class Scheduler:
         member: dict[str, Any] | None = None
         client: ACPClient | CLIHarness | None = None
         failure: str | None = None
+        transcript: Transcript | None = None
         try:
             config = self._workspace_config(member_id)
             if config is None:
@@ -545,10 +547,14 @@ class Scheduler:
                 if _native_instructions(member) and not member["session_ref"]:
                     # Developer instructions are stored with the new thread and kept when it is resumed.
                     launch_args += ["-c", f"developer_instructions={json.dumps(member['instructions'])}"]
+                transcript = Transcript(
+                    self.db, member["factory_id"], member_id, member["run_id"],
+                    hashlib.sha256(token.encode()).hexdigest(), member["session_ref"],
+                )
                 client = ACPClient(
                     member["command"], launch_args, cwd=member["cwd"],
                     env_allowlist=json.loads(member["env_allowlist_json"]),
-                    permission=permission, update=update,
+                    permission=permission, update=update, observe=transcript.observe,
                 )
             self.clients[member_id] = client
             with self.db.transaction() as connection:
@@ -586,6 +592,8 @@ class Scheduler:
                 )
                 self._event(connection, member, "member.started", {"session_ref": session})
             active_session = session
+            if transcript is not None:
+                transcript.activate(session)
             if session in pending_usage:
                 save_usage(session, pending_usage[session])
             pending_usage.clear()
@@ -604,8 +612,13 @@ class Scheduler:
                 if row["factory_status"] == "active" and row["status"] == "idle":
                     item = self._next(member)
                     if item and self._set_status(member_id, "busy", ("idle",)):
+                        if transcript is not None:
+                            transcript.boundary()
                         if not await self._prompt(client, member_id, item[2]):
                             return
+                        if transcript is not None:
+                            transcript.boundary()
+                            transcript.flush()
                         self._finish_item(member, item[0], item[1])
                         self._set_status(member_id, "idle", ("busy",))
                         continue
@@ -623,6 +636,8 @@ class Scheduler:
         finally:
             if client is not None:
                 await client.close()
+            if transcript is not None and transcript.active:
+                transcript.flush()
             self.clients.pop(member_id, None)
             if member is not None:
                 with self.db.transaction() as connection:

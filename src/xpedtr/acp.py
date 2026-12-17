@@ -40,6 +40,7 @@ class ACPClient:
         env_allowlist: Sequence[str],
         permission: PermissionHandler,
         update: UpdateHandler,
+        observe: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.command = command
         self.args = list(args)
@@ -47,6 +48,7 @@ class ACPClient:
         self.env = {name: os.environ[name] for name in env_allowlist if name in os.environ}
         self.permission = permission
         self.update = update
+        self.observe = observe
         self.process: asyncio.subprocess.Process | None = None
         self.reader: asyncio.Task[None] | None = None
         self.usage_worker: asyncio.Task[None] | None = None
@@ -345,6 +347,9 @@ class ACPClient:
                                 if self.process is not None and self.process.returncode is None:
                                     self.process.terminate()
                     params = message.get("params")
+                    if (self.observe is not None and message["method"] == "session/update"
+                            and "id" not in message and isinstance(params, dict)):
+                        self.observe(params)
                     if (
                         message["method"] == "session/update"
                         and "id" not in message

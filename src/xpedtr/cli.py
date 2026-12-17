@@ -400,6 +400,11 @@ def create_parser() -> argparse.ArgumentParser:
     member_launch.add_argument("id")
     member_launch.add_argument("--mode", choices=("auto", "desktop", "terminal"), default="auto")
 
+    conversation = _family(commands, "conversation")
+    history = _add_operation(conversation, "list", "conversation.list", ("thread_id", "before"))
+    history.add_argument("--thread", dest="thread_id", help="show messages in this thread")
+    history.add_argument("--before", help="load the page before this cursor")
+
     message = _family(commands, "message")
     message_list = _add_operation(message, "list", "message.list", ("limit",))
     message_list.add_argument("--limit", type=int, default=100)
