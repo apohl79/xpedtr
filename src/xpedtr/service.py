@@ -83,7 +83,7 @@ MEMBER_INPUTS = {
     "task.update": {"id", "patch"},
     "task.claim": {"id"},
     "task.transition": {"id", "to", "note"},
-    "task.block": {"id", "on", "reason"},
+    "task.block": {"id", "on", "reason", "options"},
     "task.unblock": {"id"},
     "finding.add": {"task_id", "severity", "body"},
     "evidence.add": {"task_id", "kind", "ref", "summary"},
@@ -140,6 +140,13 @@ class ServiceError(ValueError):
 
 def _id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def _reply_options(data: dict[str, Any]) -> list[str]:
+    options = data.get("options", [])
+    if not isinstance(options, list) or any(not isinstance(option, str) or not option.strip() for option in options):
+        raise ServiceError("reply options must be a list of non-empty strings")
+    return options
 
 
 def _dump(value: Any) -> str:
@@ -2417,6 +2424,9 @@ class Service:
         task_id, blocked_on, reason = data.get("id"), data.get("on"), str(data.get("reason", "")).strip()
         if not task_id or blocked_on not in {"user", "task", "member", "external"} or not reason:
             raise ServiceError("task id, block condition (user|task|member|external), and reason are required")
+        options = _reply_options(data)
+        if options and blocked_on != "user":
+            raise ServiceError("reply options require a user blocker")
         with self.db.transaction() as connection:
             factory = self._factory(connection, factory_id)
             task = connection.execute(
@@ -2433,10 +2443,10 @@ class Service:
                 inbox_id = _id("ask")
                 connection.execute(
                     """
-                    INSERT INTO inbox_items(id, factory_id, kind, summary, why, details_json, created_at)
-                    VALUES (?, ?, 'user.ask', ?, ?, ?, ?)
+                    INSERT INTO inbox_items(id, factory_id, kind, summary, why, options_json, details_json, created_at)
+                    VALUES (?, ?, 'user.ask', ?, ?, ?, ?, ?)
                     """,
-                    (inbox_id, factory["id"], data.get("summary", reason), reason, _dump({"task_id": task_id}), utc_now()),
+                    (inbox_id, factory["id"], data.get("summary", reason), reason, _dump(options), _dump({"task_id": task_id}), utc_now()),
                 )
                 connection.execute(
                     """
@@ -3058,14 +3068,10 @@ class Service:
         summary = str(data.get("summary") or "").strip()
         why = str(data.get("why") or "").strip()
         time_needed = str(data.get("time_needed") or "").strip()
-        options = data.get("options", [])
+        options = _reply_options(data)
         task_id = data.get("task_id")
         if not summary or not why:
             raise ServiceError("user ask summary and why are required")
-        if not isinstance(options, list) or any(
-            not isinstance(option, str) or not option.strip() for option in options
-        ):
-            raise ServiceError("user ask options must be a list of non-empty strings")
 
         with self.db.transaction() as connection:
             factory = self._factory(connection, factory_id)

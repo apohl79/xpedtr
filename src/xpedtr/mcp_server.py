@@ -23,7 +23,7 @@ _TOOLS = {
     "task.update": ("task.update", {"id": _STRING, "patch": _OBJECT}, ["id", "patch"]),
     "task.claim": ("task.claim", {"id": _STRING}, ["id"]),
     "task.transition": ("task.transition", {"id": _STRING, "to": _STRING, "note": _STRING}, ["id", "to"]),
-    "task.block": ("task.block", {"id": _STRING, "on": _STRING, "reason": _STRING}, ["id", "on", "reason"]),
+    "task.block": ("task.block", {"id": _STRING, "on": _STRING, "reason": _STRING, "options": _LIST}, ["id", "on", "reason"]),
     "task.unblock": ("task.unblock", {"id": _STRING}, ["id"]),
     "finding.add": ("finding.add", {"task": _STRING, "severity": _STRING, "body": _STRING}, ["task", "severity", "body"]),
     "evidence.add": ("evidence.add", {"task": _STRING, "kind": _STRING, "ref": _STRING, "summary": _STRING}, ["task", "kind", "ref", "summary"]),

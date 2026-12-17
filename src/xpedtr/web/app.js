@@ -211,7 +211,7 @@ function inbox() {
         ${why && why !== item.summary.trim() ? `<p>${esc(why)}</p>` : ""}
         ${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}
       </div>
-      <div class="actions">${list(item.options).map((option, index) => button(option, "answer", `data-id="${esc(item.id)}" data-index="${index}"`)).join("")}${item.kind !== "user.ask" ? button("Approve", "approve", `data-id="${esc(item.id)}"`) + button("Reject", "reject", `data-id="${esc(item.id)}"`) : ""}${button("Reply…", "reply", `data-id="${esc(item.id)}"`)}</div>
+      <div class="actions">${button("Reply…", "reply", `data-id="${esc(item.id)}"`)}</div>
     </article>`;
   });
   return `${heading("inbox", "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", state.inbox.length)}<div class="queue">${rows.join("") || `<p class="empty">Your inbox is clear.</p>`}</div>`;
@@ -347,13 +347,16 @@ async function action(name, element) {
   } else if (name === "pause") {
     await api(state.factory.status === "paused" ? "factory.resume" : "factory.pause");
     await refresh();
-  } else if (name === "answer") {
-    const item = state.inbox.find(item => item.id === id);
-    await api("inbox.answer", { id, choice: item.options[Number(element.dataset.index)] }); await refresh();
   } else if (name === "reply") {
-    openDialog("Reply", textField("Answer", "answer"), form => api("inbox.answer", { id, answer: form.get("answer") }), "Send");
-  } else if (name === "approve" || name === "reject") {
-    await api(`inbox.${name}`, { id }); await refresh();
+    const item = state.inbox.find(item => item.id === id);
+    const decision = item.kind === "approval" || (item.kind === "permission" && !list(item.options).length);
+    const options = decision ? ["Approve", "Reject"] : list(item.options);
+    const fields = options.length ? `<fieldset class="checks reply-choices"><legend>Choose one</legend>${options.map(option => `<label class="check"><input type="radio" name="choice" value="${esc(option)}" required>${esc(option)}</label>`).join("")}</fieldset>` : `<label>Answer<textarea name="answer" required></textarea></label>`;
+    openDialog("Reply", `<p><strong>${esc(item.summary)}</strong></p>${item.why && item.why !== item.summary ? `<p>${esc(item.why)}</p>` : ""}${fields}`, form => {
+      const choice = form.get("choice");
+      if (decision) return api(choice === "Approve" ? "inbox.approve" : "inbox.reject", { id });
+      return api("inbox.answer", options.length ? { id, choice } : { id, answer: form.get("answer") });
+    }, "Send reply");
   } else if (name === "stop-member") {
     if (confirm("Stop this member?")) { await api("member.stop", { id }); await refresh(); }
   } else if (name === "open-member") {

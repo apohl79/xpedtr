@@ -135,6 +135,8 @@ dialog form,#dialog-content { display:grid; gap:14px; }
 .checks { border:1px solid var(--line, #26334d); border-radius:6px; padding:10px 12px; display:grid; gap:6px; margin:0; }
 .checks legend { color:var(--muted); font-size:12px; font-weight:650; padding:0 6px; }
 label.check { display:flex; align-items:center; gap:8px; color:var(--text, inherit); font-weight:500; font-size:13px; }
+.reply-choices .check { padding:9px 12px; border:1px solid var(--line); border-radius:6px; cursor:pointer; overflow-wrap:anywhere; }
+.reply-choices .check:has(:checked) { border-color:var(--accent); background:var(--raised); }
 label.check input { width:auto; margin:0; }
 .stage-row { display:grid; gap:6px; padding:10px 0; border-bottom:1px solid var(--line, #26334d); }
 

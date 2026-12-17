@@ -358,11 +358,12 @@ def create_parser() -> argparse.ArgumentParser:
     transition.add_argument("id")
     transition.add_argument("--to", required=True)
     transition.add_argument("--note", default="")
-    block = _add_operation(task, "block", "task.block", ("id", "on", "reason", "summary"))
+    block = _add_operation(task, "block", "task.block", ("id", "on", "reason", "summary", "options"))
     block.add_argument("id")
     block.add_argument("--on", choices=("user", "task", "member", "external"), required=True)
     block.add_argument("--reason", required=True)
     block.add_argument("--summary")
+    block.add_argument("--option", dest="options", action="append", help="reply choice for a user blocker (repeatable)")
     unblock = _add_operation(task, "unblock", "task.unblock", ("id",))
     unblock.add_argument("id")
 

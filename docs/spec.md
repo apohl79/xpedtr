@@ -201,7 +201,7 @@ Calls are authenticated by a member token. Xpedtr derives the caller's factory a
 - `member.spawn(role, model?, harness?, task?, handle?)`, `member.stop(id)`, `member.list()`
 - `message.send(to, body, task?)` and `message.ack(id)`
 - `decision.record(question, answer, scope)` and `decision.search(query)`
-- `user.ask(summary, why, time_needed, options[])`. The UI shows these questions in the inbox. They should be short.
+- `user.ask(summary, why, time_needed, options[])`. For a user blocker, `task.block` also accepts `options[]` (CLI: repeated `--option`). Supply selectable alternatives when the decision is bounded. The UI shows these questions in the inbox. They should be short.
 - `role.get(name)` and `role.update(name, patch, scope)`. An installation-scope update proposed by an agent creates an approval item.
 - `retro.facts(since)`
 
@@ -283,7 +283,7 @@ The UI should be simple, colorful, and fast.
 - **Left sidebar:** a factory switcher where each factory has its color dot and status, a "new factory" action, and installation settings.
 - **Factory view (default):** (one view per factory instance)
   - **Board:** grouped columns from section 4. Cards show stage chip, repository chips, assignee handle, blocked reason, and reopen count. Filters cover repository, label, member, and stage.
-  - **Inbox:** "Waiting for you" items, including `user.ask`, approvals, and permission prompts. Each item shows the summary, why it matters, time needed, option buttons, and an "Open supervisor in <harness>" link for longer discussion. The inbox has a count badge.
+  - **Inbox:** "Waiting for you" items, including `user.ask`, approvals, and permission prompts. Each item shows the summary, why it matters, time needed, a reply dialog with a single selection (free text only for open-ended questions), and an "Open supervisor in <harness>" link for longer discussion. The inbox has a count badge.
   - **Notifications:** browser Notification API only (the inbox also updates live over SSE). The daemon sends no OS-level notifications. Optional phone push through a pluggable notifier (for example ntfy) in M2.
   - **Team:** members, role@version, model and harness, status, current task, the last event, an "Open session" action, and stop/restart actions.
   - **Activity:** a live event stream over SSE with filters.
