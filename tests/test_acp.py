@@ -181,7 +181,7 @@ def test_xkodr_role_metadata_on_new_and_load(tmp_path):
             async def update(params):
                 seen.append(params["update"]["setup"])
             client = ACPClient(sys.executable, [str(fixture)], cwd=str(tmp_path), env_allowlist=[],
-                               permission=unused, update=update, xkodr_role=role)
+                               permission=unused, update=update, xkodr_role=role, xkodr_session_name="@team-lead-1288")
             try:
                 if version == "2.10.2":
                     with pytest.raises(ACPError, match="2.11.0"):
@@ -190,7 +190,7 @@ def test_xkodr_role_metadata_on_new_and_load(tmp_path):
                 await client.start()
                 await client.open_session(mcp_stdio_command=None, session_id=sid)
                 await client.usage_updates.join()
-                assert seen[0]["_meta"] == {"xkodr/roleInstructions": role}
+                assert seen[0]["_meta"] == {"xkodr/roleInstructions": role, "xkodr/sessionName": "@team-lead-1288"}
             finally:
                 await client.close()
 

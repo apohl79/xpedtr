@@ -64,6 +64,7 @@ class CLIHarness:
         update: UpdateHandler | None = None,
         turn_timeout: float = 3600,
         instructions: str | None = None,
+        session_name: str | None = None,
     ) -> None:
         if kind not in CLI_KINDS:
             raise CLIHarnessError(f"unsupported CLI harness kind: {kind}")
@@ -77,6 +78,7 @@ class CLIHarness:
         self.permission_mode = permission_mode
         self.mcp_env = dict(mcp_env or {})
         self.instructions = instructions
+        self.session_name = session_name
         self.update = update
         self.turn_timeout = turn_timeout
         self.process: asyncio.subprocess.Process | None = None
@@ -89,6 +91,17 @@ class CLIHarness:
         self.closed = False
 
     async def start(self) -> dict[str, Any]:
+        if self.kind == "cli-claude" and self.session_name:
+            # Older Claude CLIs must still be able to run unnamed sessions.
+            try:
+                help_text = await asyncio.to_thread(
+                    subprocess.check_output, [self.command, *self.args, "--help"], env=self.env,
+                    cwd=self.cwd, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                help_text = b""
+            if b"--name <name>" not in help_text:
+                self.session_name = None
         return {}
 
     async def open_session(
@@ -125,6 +138,7 @@ class CLIHarness:
             servers = {"xpedtr": {"command": mcp_command, "args": mcp_args, "env": self.mcp_env}} if mcp_command else {}
             config = json.dumps({"mcpServers": servers})
             argv = [self.command, *self.args, "-p", "--output-format", "stream-json", "--verbose",
+                    *(["--name", self.session_name] if self.session_name else []),
                     *(["--model", self.model] if self.model else []),
                     *(["--effort", self.effort] if self.effort else []), "--mcp-config", config, "--strict-mcp-config",
                     "--permission-mode", _CLAUDE_MODES[self.permission_mode], "--allowedTools", "mcp__xpedtr",

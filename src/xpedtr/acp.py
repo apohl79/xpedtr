@@ -43,9 +43,11 @@ class ACPClient:
         update: UpdateHandler,
         observe: Callable[[dict[str, Any]], None] | None = None,
         xkodr_role: str | None = None,
+        xkodr_session_name: str | None = None,
     ) -> None:
         if xkodr_role is not None and (not isinstance(xkodr_role, str) or len(xkodr_role.encode("utf-8")) > 10_000):
             raise ACPError("Xkodr role instructions must be text of at most 10,000 UTF-8 bytes")
+        self.xkodr_session_name = xkodr_session_name
         self.xkodr_role = xkodr_role
         self.command = command
         self.args = list(args)
@@ -148,6 +150,8 @@ class ACPClient:
         params: dict[str, Any] = {"cwd": self.cwd, "mcpServers": [server] if server else []}
         if self.xkodr_role is not None:
             params["_meta"] = {"xkodr/roleInstructions": self.xkodr_role}
+        if self.xkodr_session_name is not None:
+            params.setdefault("_meta", {})["xkodr/sessionName"] = self.xkodr_session_name
         if session_id is not None:
             if not self.capabilities.get("loadSession"):
                 raise ACPError("agent does not support session/load")

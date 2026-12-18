@@ -29,10 +29,23 @@ def test_claude_argv_creates_then_resumes_with_scoped_mcp():
     assert "--resume" in harness._argv("hi") and "--session-id" not in harness._argv("hi")
 
 
+@pytest.mark.parametrize("help_text,supported", [(b"-n, --name <name>", True), (b"--model <model>", False)])
+def test_claude_session_name_on_new_and_resume(monkeypatch, help_text, supported):
+    monkeypatch.setattr("subprocess.check_output", lambda *a, **kw: help_text)
+    harness = make("cli-claude", session_name="@team-lead-1288")
+    asyncio.run(harness.start())
+    for harness.turn_started in (False, True):
+        argv = harness._argv("hi")
+        assert ("--name" in argv) == supported
+        if supported:
+            assert argv[argv.index("--name") + 1] == "@team-lead-1288"
+
+
 def test_codex_argv_maps_mode_and_resumes_by_native_thread():
-    harness = make("cli-codex", "ask")
+    harness = make("cli-codex", "ask", session_name="@team-lead-1288")
     harness.turn_started = True
     argv = harness._argv("hi")
+    assert "--name" not in argv
     assert argv[1:3] == ["exec", "resume"] and argv.index("sid") < argv.index("--")
     assert 'sandbox_mode="read-only"' in argv
     assert 'mcp_servers.xpedtr.default_tools_approval_mode="approve"' in argv

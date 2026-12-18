@@ -774,12 +774,14 @@ class Scheduler:
                 elif session_id == active_session:
                     save_usage(session_id, snapshot)
 
+            session_name = "@" + member["handle"].lstrip("@")
             if member["harness_kind"] in CLI_KINDS:
                 mode = member["role_mode"] or json.loads(member["policy_json"]).get("permission_mode", "ask")
                 client = CLIHarness(
                     member["harness_kind"], member["command"], json.loads(member["args_json"]),
                     cwd=member["cwd"], env_allowlist=json.loads(member["env_allowlist_json"]),
                     permission_mode=mode, mcp_env=self.mcp_env, instructions=member["instructions"],
+                    session_name=session_name,
                 )
             else:
                 launch_args = json.loads(member["args_json"])
@@ -802,6 +804,7 @@ class Scheduler:
                     env_allowlist=json.loads(member["env_allowlist_json"]),
                     permission=permission, update=update, observe=transcript.observe,
                     xkodr_role=member["instructions"] if is_xkodr else None,
+                    xkodr_session_name=session_name if is_xkodr else None,
                 )
             opening_status = "starting"
             if isinstance(client, CLIHarness) and not member["session_ref"]:
