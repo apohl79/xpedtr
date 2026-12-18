@@ -295,3 +295,8 @@ dialog { border-radius:8px; padding:0; }
 #task-detail-body p,#task-detail-body li { white-space:pre-wrap; }
 #task-detail-body ul { padding-left:1.25rem; }
 #task-detail-body li + li { margin-top:.4rem; }
+
+.archive-entry { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 16px; width:100%; padding:12px 4px; background:transparent; color:var(--text); text-align:left; border:0; border-bottom:1px solid var(--line); border-radius:0; overflow-wrap:anywhere; }
+.archive-entry small { margin-left:auto; }
+.archive-entry:hover { background:var(--raised); transform:none; }
+.archive-entry[hidden] { display:none; }

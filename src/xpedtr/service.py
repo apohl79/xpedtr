@@ -2193,6 +2193,24 @@ class Service:
                 if data.get(key):
                     clauses.append(f"{key} = ?")
                     values.append(data[key])
+            view = data.get("view")
+            if view is not None:
+                if view not in ("board", "archive"):
+                    raise ServiceError("task list view must be board or archive")
+                archived = """(state = 'done' AND COALESCE((
+                    SELECT julianday(e.ts) <= julianday(?, '-7 days') FROM events e
+                    WHERE e.factory_id=tasks.factory_id AND e.task_id=tasks.id
+                      AND e.type='task.transitioned' AND json_extract(e.data_json,'$.to')='done'
+                    ORDER BY e.id DESC LIMIT 1
+                ), 0) AND NOT EXISTS (
+                    SELECT 1 FROM events r WHERE r.factory_id=tasks.factory_id AND r.task_id=tasks.id
+                      AND r.type='task.delivery_requested' AND NOT EXISTS (
+                        SELECT 1 FROM events d WHERE d.factory_id=r.factory_id AND d.task_id=r.task_id
+                          AND d.type='task.delivered'
+                      )
+                ))"""
+                clauses.append(archived if view == "archive" else f"NOT {archived}")
+                values.append(utc_now())
             rows = connection.execute(
                 f"SELECT * FROM tasks WHERE {' AND '.join(clauses)} ORDER BY created_at, id",
                 values,

@@ -1,7 +1,7 @@
 "use strict";
 
 const state = { factories: [], factory: null, tab: "Board", inbox: [], tasks: [], members: [], repos: [], events: [], filters: {}, initialized: false, refreshing: false };
-const tabs = ["Board", "Inbox", "Conversations", "Team", "Activity", "Roles & pipeline", "Policy", "Retro", "Configuration"];
+const tabs = ["Board", "Inbox", "Conversations", "Team", "Activity", "Roles & pipeline", "Policy", "Retro", "Configuration", "Archive"];
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const list = value => Array.isArray(value) ? value : [];
@@ -111,7 +111,7 @@ async function refresh(keepInfo = false) {
   if (live) {
     const previous = new Set(state.inbox.map(item => item.id));
     [state.tasks, state.inbox, state.members, state.repos, state.events] = await Promise.all(
-      ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation))
+      ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation, operation === "task.list" ? { view: "board" } : {}))
     );
     if (state.initialized && "Notification" in window && Notification.permission === "granted") {
       for (const item of state.inbox.filter(item => !previous.has(item.id))) new Notification(item.summary, { body: item.why });
@@ -133,7 +133,7 @@ async function poll() {
     const factory = factories.find(item => item.id === state.factory?.id);
     if (!factory || factory.status === "archived") { if (JSON.stringify(factories) !== JSON.stringify(state.factories)) await refresh(); return; }
     const [tasks, inbox, members, repos, events] = await Promise.all(
-      ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation, {}, factory))
+      ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation, operation === "task.list" ? { view: "board" } : {}, factory))
     );
     if (streamDirty || JSON.stringify([factories, tasks, inbox, members, repos, events]) !== old) {
       streamDirty = false;
@@ -182,7 +182,23 @@ function board() {
     const tasks = filtered.filter(task => taskColumn(task) === column);
     return `<section class="column" data-col="${esc(column)}"><div class="column-head" data-icon="${columnIcons[column]}">${esc(column)} <span>${tasks.length}</span></div>${tasks.map(task => `<article class="card task-tile">${task.state === "in_progress" ? activityOutline : ""}<h3><button type="button" class="task-open" aria-haspopup="dialog" data-action="task-detail" data-id="${esc(task.id)}">${esc(task.title)}</button></h3><div class="mono muted">${esc(task.id)}</div><div class="chips"><span class="chip stage">${esc(task.stage)}</span>${task.repo_ids.map(id => `<span class="chip">${esc(repos[id] || id)}</span>`).join("")}${task.assignee_id ? `<span class="chip">@${esc(members[task.assignee_id] || task.assignee_id)}</span>` : ""}${task.reopen_count ? `<span class="chip">Reopened ${task.reopen_count}</span>` : ""}</div>${task.blocked_reason ? `<p class="note bad"><span>${esc(task.blocked_reason)}</span></p>` : ""}</article>`).join("")}</section>`;
   }).join("");
-  return `<div class="row board-heading"><h2>Task board <small>${filtered.length === state.tasks.length ? state.tasks.length : `${filtered.length} of ${state.tasks.length}`} ${state.tasks.length === 1 ? "task" : "tasks"}</small></h2><button data-action="new-task">＋ New task</button></div><div class="toolbar">${filters}</div><div class="board">${columns}</div>`;
+  return `<div class="row board-heading"><h2>Task board <small>${filtered.length === state.tasks.length ? state.tasks.length : `${filtered.length} of ${state.tasks.length}`} ${state.tasks.length === 1 ? "task" : "tasks"}</small></h2><div class="actions"><button class="secondary" data-tab="Archive">View archive</button><button data-action="new-task">＋ New task</button></div></div><div class="toolbar">${filters}</div><div class="board">${columns}</div>`;
+}
+async function taskArchive() {
+  const tasks = await api("task.list", { view: "archive" });
+  const header = `<div class="row board-heading"><h2>Archived tasks <small>${tasks.length}</small></h2><button class="secondary" data-tab="Board">Back to board</button></div>`;
+  if (!tasks.length) return header + `<p class="empty">No archived tasks yet.</p>`;
+  return header + `<div class="toolbar"><label>Search archived tasks<input id="archive-search" type="search" placeholder="Title or task ID" value="${esc(state.archiveSearch)}"></label></div><div id="archive-list">${tasks.map(task => `<button class="archive-entry" data-action="task-detail" data-id="${esc(task.id)}" aria-haspopup="dialog"><strong>${esc(task.title)}</strong><small class="mono muted">${esc(task.id)}</small></button>`).join("")}</div><p id="archive-empty" class="empty" hidden>No matching tasks.</p>`;
+}
+function filterArchive() {
+  const entries = document.querySelectorAll(".archive-entry");
+  const query = (state.archiveSearch || "").trim().toLowerCase();
+  let matches = 0;
+  for (const entry of entries) {
+    entry.hidden = !entry.textContent.toLowerCase().includes(query);
+    if (!entry.hidden) matches++;
+  }
+  if ($("#archive-empty")) $("#archive-empty").hidden = matches > 0;
 }
 async function openTask(id) {
   const dialog = $("#task-detail");
@@ -406,6 +422,7 @@ async function renderView() {
   else if (!state.factory) html = `${heading("repo", "Factories", `<button data-action="new-factory">Create factory</button>`)}<p class="empty">No factories yet.</p>`;
   else if (state.factory.status === "archived") html = heading("repo", "Archived factory", deleteFactoryButton);
   else if (state.tab === "Board") html = board();
+  else if (state.tab === "Archive") html = await taskArchive();
   else if (state.tab === "Inbox") html = inbox();
   else if (state.tab === "Conversations") return renderConversations();
   else if (state.tab === "Team") html = team();
@@ -428,6 +445,7 @@ async function renderView() {
   const open = new Set(content.dataset.view === view ? [...content.querySelectorAll("details[open][data-detail]")].map(el => el.dataset.detail) : []);
   content.dataset.view = view;
   content.innerHTML = html;
+  if (state.tab === "Archive") filterArchive();
   for (const el of content.querySelectorAll("details[data-detail]")) el.open = open.has(el.dataset.detail);
 }
 
@@ -465,7 +483,7 @@ async function action(name, element) {
       if (form.get("id") !== factory.id) throw new Error("Factory ID does not match.");
       await api("factory.delete", { id: factory.id }, null);
       state.factory = null;
-      state.filters = {}; state.tab = "Board"; state.initialized = false;
+      state.filters = {}; state.archiveSearch = ""; state.tab = "Board"; state.initialized = false;
     }, "Delete permanently");
   } else if (name === "task-detail") {
     await openTask(id);
@@ -676,7 +694,7 @@ document.addEventListener("click", async event => {
       state.factory = state.factories.find(factory => factory.id === element.dataset.factory);
       state.inbox = [];
       state.initialized = false;
-      state.filters = {}; state.tab = "Board";
+      state.filters = {}; state.archiveSearch = ""; state.tab = "Board";
       if (state.factory.status !== "archived") await api("factory.select", { id: state.factory.id }, state.factory);
       await refresh();
     } else if (element.dataset.tab) { state.tab = element.dataset.tab; renderShell(); await renderView(); }
@@ -708,6 +726,7 @@ async function openTerminal(target) {
   dialog.addEventListener("close", () => { removeEventListener("resize", resize); socket.close(); term.dispose(); dialog.classList.remove("wide"); }, { once: true });
 }
 document.addEventListener("input", event => {
+  if (event.target.id === "archive-search") { state.archiveSearch = event.target.value; filterArchive(); return; }
   if (event.target.id !== "conversation-body") return;
   const key = event.target.form.dataset.key;
   if (event.target.value) conversation.drafts.set(key, event.target.value);

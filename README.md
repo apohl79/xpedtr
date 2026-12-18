@@ -93,3 +93,7 @@ Most completions are internal. Use the `user-delivery` label only for a result
 owed to the user. On Done, this requests a supervisor handoff. The handoff stays
 pending until the supervisor sends the result to the user with a task-linked
 `message.send` and `completion=true`. Receiving a result doesn't require a reply.
+
+Done tasks leave the board seven days after completion, unless a user delivery
+is still pending. Open **Board → View archive** to search them by title or task
+ID and open their details. Archiving does not delete tasks or change their state.
