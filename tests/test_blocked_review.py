@@ -1,4 +1,7 @@
+import json
 from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from test_daemon import daemon
 from test_dispatch import events, factory, ready
@@ -6,6 +9,7 @@ from test_factory_dispatch_acceptance import dispatch
 from test_scheduler import make_repository
 from xpedtr.dispatch import dispatch_ready
 from xpedtr.scheduler import Scheduler
+from xpedtr.service import ServiceError
 
 
 def test_blocked_only_factory_gets_one_batched_review_across_restart(dispatch, tmp_path):
@@ -41,27 +45,107 @@ def test_blocked_only_factory_gets_one_batched_review_across_restart(dispatch, t
     assert not cli('events', '--type', 'scheduler.ready_work')
 
 
-def test_cadence_uses_successful_completion_and_is_factory_wide(factory, monkeypatch):
+def test_only_changed_conditions_wake_and_escalate_once(factory):
     service, fid = factory
+    supervisor = service.member_spawn({'role': 'supervisor'}, factory_id=fid)['id']
     task = service.task_create({'title': 'Blocked'}, factory_id=fid)['id']
+    other = service.task_create({'title': 'Other'}, factory_id=fid)['id']
     service.task_block({'id': task, 'on': 'external', 'reason': 'Awaiting delivery'}, factory_id=fid)
     dispatch_ready(service)
     wake, = events(service, 'scheduler.blocker_review')
-    member = {'factory_id': fid, 'id': wake['member_id']}
+    lead = {'factory_id': fid, 'id': wake['member_id']}
     service.member_spawn({'role': 'team-lead'}, factory_id=fid)
     dispatch_ready(service)
     assert events(service, 'scheduler.blocker_review') == [wake]
     scheduler = Scheduler(service.db, mcp_command='unused')
-    past = (datetime.now(UTC) - timedelta(minutes=16)).isoformat()
-    with monkeypatch.context() as mp:
-        mp.setattr('xpedtr.scheduler.utc_now', lambda: past)
-        scheduler._finish_item(member, 'blocker_review', str(wake['id']))
-    dispatch_ready(service)
+
+    def observe(tid, actor='user'):
+        service.decision_record({'task_id': tid, 'scope': 'task', 'question': 'Arrived?', 'answer': 'Not yet'},
+                                factory_id=fid, actor=actor)
+
+    observe(task, lead['id'])  # Writing a note cannot hide the lack of an actual commitment.
+    scheduler._finish_item(lead, 'blocker_review', str(wake['id']))
+    escalation, = events(service, 'scheduler.blocker_escalated')
+    msg, = service.message_list({}, factory_id=fid)
+    assert task in msg['body'] and msg['to_member_id'] == supervisor
+    assert json.loads(escalation['data_json'])['message_id'] == msg['id']
+    observe(other)
+    for _ in range(10):
+        dispatch_ready(service)
+    assert events(service, 'scheduler.blocker_review') == [wake]
+    observe(task)
     dispatch_ready(service)
     _, again = events(service, 'scheduler.blocker_review')
-    scheduler._finish_item({**member, 'id': again['member_id']}, 'blocker_review', str(again['id']))
+    member = {**lead, 'id': again['member_id']}
+    future = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    plan = {'id': task, 'on': 'external', 'reason': 'Supplier will send manifest', 'follow_up_at': future}
+    service.task_block(plan, factory_id=fid, actor=member['id'])
+    scheduler._finish_item(member, 'blocker_review', str(again['id']))
+    service.task_block(plan, factory_id=fid, actor=member['id'])
     dispatch_ready(service)
     assert len(events(service, 'scheduler.blocker_review')) == 2
+    assert events(service, 'scheduler.blocker_escalated') == [escalation]
+
+
+def test_prerequisite_owner_and_deadline_via_daemon(dispatch, tmp_path):
+    cli, mcp, _, wait, _, process, start = dispatch
+    source = make_repository(tmp_path / 'source')
+    factory = cli('factory', 'create', 'changes', '--repo', str(source), '--worktree-root', str(tmp_path / 'trees'))
+    supervisor = factory['bootstrap']['member_id']
+    cli('factory', 'pause')
+    dep, task = (cli('task', 'create', '--title', name)['id'] for name in ('Prerequisite', 'Await delivery'))
+    plan = cli('task', 'block', task, '--on', 'task', '--reason', 'Waiting on prerequisite', '--wake-task', dep,
+               '--owner', supervisor)['blocker_plan']
+    assert plan == {'wake_task': dep, 'owner': supervisor, 'follow_up_at': None}
+    cli('factory', 'resume')
+    def review():
+        return cli('events', '--type', 'scheduler.blockers_reviewed')
+
+    wait(lambda: len(review()) == 1)
+    assert not cli('events', '--type', 'scheduler.blocker_escalated')
+    cli('task', 'transition', dep, '--to', 'backlog', '--note', 'No active commitment')
+    event, = wait(lambda: cli('events', '--type', 'scheduler.blocker_escalated'))
+    assert event['data']['tasks'] == [task] and event['data']['supervisor_id'] == supervisor
+    lead = event['member_id']
+    due = (datetime.now(UTC) + timedelta(seconds=5)).isoformat(timespec='milliseconds')
+    result = mcp(lead, 'task.block', id=task, on='external', reason='Owner will confirm delivery',
+                 owner=supervisor, follow_up_at=due)
+    assert result['blocker_plan'] == {'owner': supervisor, 'follow_up_at': due, 'wake_task': None}
+    wait(lambda: len(review()) == 3)
+    assert len(cli('events', '--type', 'scheduler.blocker_escalated')) == 1
+    wait(lambda: len(review()) == 4)
+    assert len(cli('events', '--type', 'scheduler.blocker_escalated')) == 2
+    process.terminate()
+    process.communicate(timeout=10)
+    start()
+    wait(lambda: cli('member', 'show', lead)['status'] == 'idle')
+    assert len(review()) == 4
+    assert mcp(lead, 'task.get', id=task)['state'] == 'blocked'
+
+
+def test_block_plan_rejects_foreign_targets_and_local_timestamps(factory):
+    service, fid = factory
+    task = service.task_create({'title': 'Blocked'}, factory_id=fid)['id']
+    for fields in ({'owner': 'other'}, {'wake_task': task}, {'wake_task': 'other'}, {'follow_up_at': '2030-01-01'}):
+        with pytest.raises(ServiceError):
+            service.task_block({'id': task, 'on': 'task', 'reason': 'Waiting', **fields}, factory_id=fid)
+    assert service.task_show({'id': task}, factory_id=fid)['state'] == 'new'
+
+
+def test_resolved_pending_review_cannot_strand_a_different_blocker(factory):
+    service, fid = factory
+    dep = service.task_create({'title': 'First'}, factory_id=fid)['id']
+    task = service.task_create({'title': 'Second', 'depends_on': [dep]}, factory_id=fid)['id']
+    with pytest.raises(ServiceError, match='circular wait'):
+        service.task_block({'id': dep, 'on': 'task', 'wake_task': task, 'reason': 'Circular'}, factory_id=fid)
+    service.task_block({'id': dep, 'on': 'external', 'reason': 'Await delivery'}, factory_id=fid)
+    dispatch_ready(service)
+    service.task_transition({'id': dep, 'to': 'backlog', 'note': 'Deferred'}, factory_id=fid)
+    service.task_block({'id': task, 'on': 'task', 'wake_task': dep, 'reason': 'Needs delivery'}, factory_id=fid)
+    dispatch_ready(service)
+    first, second = events(service, 'scheduler.blocker_review')
+    assert json.loads(first['data_json'])['tasks'] == [dep]
+    assert json.loads(second['data_json'])['tasks'] == [task]
 
 
 def test_parked_task_does_not_wake_stopped_owner(factory):
@@ -111,15 +195,15 @@ def test_partial_deferral_reaches_supervisor_for_scoped_triage(factory):
     assert service.task_show({'id': task}, factory_id=fid)['state'] == 'new'
 
 
-def test_linked_open_question_needs_no_new_lead_but_running_lead_reviews_it(factory):
+def test_linked_open_question_does_not_consume_a_lead_turn(factory):
     service, fid = factory
     task = service.task_create({'title': 'Human choice'}, factory_id=fid)['id']
     service.task_block({'id': task, 'on': 'user', 'reason': 'Choose direction'}, factory_id=fid)
     dispatch_ready(service)
     assert service.member_list({}, factory_id=fid) == []
-    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    service.member_spawn({'role': 'team-lead'}, factory_id=fid)
     dispatch_ready(service)
-    assert [w['member_id'] for w in events(service, 'scheduler.blocker_review')] == [lead['id']]
+    assert not events(service, 'scheduler.blocker_review')
 
 
 def test_targeted_resume_precedes_new_background_lead_at_capacity(dispatch, tmp_path):

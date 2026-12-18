@@ -20,11 +20,14 @@ from .conversations import conversations, direct_recipients
 from .db import Database, utc_now
 from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
 from .harness_probe import probe_initialize
+from . import investigator
 from .desktop_open import open_in_desktop_app
 from .model_discovery import discover
 from .policy import evaluate_model
 
 from .default_roles import INTEGRATOR, IMPLEMENTER, REVIEWER, SUPERVISOR, TEAM_LEAD, VERIFIER, with_shared
+
+DEFAULT_INVESTIGATOR = {"enabled": False, "harness": "cli-claude", "model": "", "effort": "medium", "source_dir": ""}
 
 DEFAULT_STAGES = (
     ("new", {}),
@@ -84,7 +87,7 @@ MEMBER_INPUTS = {
     "task.update": {"id", "patch"},
     "task.claim": {"id", "assignee"},
     "task.transition": {"id", "to", "note"},
-    "task.block": {"id", "on", "reason", "options"},
+    "task.block": {"id", "on", "reason", "options", "owner", "wake_task", "follow_up_at"},
     "task.unblock": {"id"},
     "finding.add": {"task_id", "severity", "body"},
     "evidence.add": {"task_id", "kind", "ref", "summary"},
@@ -204,6 +207,7 @@ class Service:
         defaults = {
             "permission_mode": permission_mode,
             "host_concurrency_cap": 8,
+            "investigator": DEFAULT_INVESTIGATOR,
             "default_stages": DEFAULT_STAGES,
             "harness_priority": ["xkodr", "codex", "claude", "cursor", "gemini", "other"],
             "ui_theme": "system",
@@ -578,10 +582,52 @@ class Service:
 
     def installation_show(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
         with self.db.connect() as connection:
-            return {
+            settings = {
                 row["key"]: _load(row["value_json"])
                 for row in connection.execute("SELECT key, value_json FROM installation_settings")
             }
+            settings.setdefault("investigator", DEFAULT_INVESTIGATOR.copy())
+            if data.get("investigator_options"):
+                models = connection.execute(
+                    """SELECT DISTINCT m.provider_model FROM models m JOIN harnesses h ON h.id=m.harness_id
+                       WHERE h.installed ORDER BY m.provider_model"""
+                ).fetchall()
+                settings["investigator_options"] = {
+                    "harnesses": {
+                        kind: {"installed": bool(shutil.which(executable)),
+                               "models": [model for (model,) in models if investigator.is_model_supported(kind, model)]}
+                        for kind, executable in investigator.HARNESSES.items()
+                    },
+                    "efforts": list(investigator.EFFORTS),
+                    "source_available": investigator.is_source_available(settings["investigator"]["source_dir"]),
+                }
+            return settings
+
+    def _investigator_settings(self, connection: sqlite3.Connection, patch: Any) -> dict[str, Any]:
+        if not isinstance(patch, dict) or not patch or set(patch) - DEFAULT_INVESTIGATOR.keys():
+            raise ServiceError("invalid investigator settings")
+        row = connection.execute("SELECT value_json FROM installation_settings WHERE key = 'investigator'").fetchone()
+        settings = {**DEFAULT_INVESTIGATOR, **(_load(row[0]) if row else {}), **patch}
+        if patch.get("enabled") is False and len(patch) == 1:
+            return settings
+        if type(settings["enabled"]) is not bool:
+            raise ServiceError("investigator enabled must be a boolean")
+        for field in ("harness", "model", "effort", "source_dir"):
+            if not isinstance(settings[field], str) or "\0" in settings[field]:
+                raise ServiceError(f"invalid investigator {field}")
+        harness, model, path = settings["harness"], settings["model"], settings["source_dir"]
+        if harness not in investigator.HARNESSES or settings["effort"] not in investigator.EFFORTS:
+            raise ServiceError("unsupported investigator harness or effort")
+        if (model or settings["enabled"]) and not investigator.is_model_supported(harness, model):
+            raise ServiceError("choose an explicit model ID supported by the investigator harness")
+        if path and not Path(path).is_absolute():
+            raise ServiceError("investigator source folder must be an absolute path")
+        if settings["enabled"]:
+            if not investigator.is_source_available(path):
+                raise ServiceError("choose an available Xpedtr Git source checkout, or disable the investigator")
+            if not shutil.which(investigator.HARNESSES[harness]):
+                raise ServiceError("investigator harness is not installed on the daemon host")
+        return settings
 
     def _pipeline_items(self, stages: Any) -> list[dict[str, Any]]:
         if not isinstance(stages, (list, tuple)) or not stages:
@@ -626,7 +672,7 @@ class Service:
     def installation_update(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
         patch = data.get("patch")
         if not isinstance(patch, dict) or not patch or set(patch) - {
-            "permission_mode", "host_concurrency_cap", "ui_theme", "default_stages"
+            "permission_mode", "host_concurrency_cap", "ui_theme", "default_stages", "investigator"
         }:
             raise ServiceError("invalid installation settings patch")
         values = dict(patch)
@@ -641,6 +687,8 @@ class Service:
         if "default_stages" in values:
             values["default_stages"] = self._pipeline_items(values["default_stages"])
         with self.db.transaction() as connection:
+            if "investigator" in values:
+                values["investigator"] = self._investigator_settings(connection, values["investigator"])
             for key, value in values.items():
                 connection.execute(
                     """
@@ -2139,6 +2187,14 @@ class Service:
             item[0]
             for item in connection.execute("SELECT repo_id FROM task_repos WHERE task_id = ? ORDER BY repo_id", (row["id"],))
         ]
+        if row["state"] == "blocked":
+            event = connection.execute(
+                "SELECT data_json FROM events WHERE factory_id=? AND task_id=? AND type='task.blocked' ORDER BY id DESC LIMIT 1",
+                (row["factory_id"], row["id"]),
+            ).fetchone()
+            plan = json.loads(event[0]) if event else {}
+            result["blocker_plan"] = {"owner": plan.get("owner") or row["assignee_id"] or "team-lead",
+                                      "wake_task": plan.get("wake_task"), "follow_up_at": plan.get("follow_up_at")}
         result["depends_on"] = [
             item[0]
             for item in connection.execute("SELECT depends_on_id FROM task_dependencies WHERE task_id = ? ORDER BY depends_on_id", (row["id"],))
@@ -2571,7 +2627,48 @@ class Service:
                 raise ServiceError("resolve the existing blocker before replacing it with a user hold")
             if blocked_on != "user" and self._open_task_question(connection, factory["id"], task_id):
                 raise ServiceError("task has an open user question")
+            plan = {}
+            if data.get("owner") is not None:
+                owner = data["owner"]
+                if not isinstance(owner, str) or not connection.execute(
+                    "SELECT 1 FROM members WHERE factory_id=? AND id=?", (factory["id"], owner),
+                ).fetchone():
+                    raise ServiceError("blocker owner must be a member id in this factory")
+                plan["owner"] = owner
+            if data.get("wake_task") is not None:
+                dependency = data["wake_task"]
+                if (blocked_on != "task" or not isinstance(dependency, str) or dependency == task_id or not connection.execute(
+                    "SELECT 1 FROM tasks WHERE factory_id=? AND id=?", (factory["id"], dependency),
+                ).fetchone()):
+                    raise ServiceError("wake_task requires a task blocker and another task id in this factory")
+                if connection.execute(
+                    """WITH RECURSIVE needed(id) AS (VALUES (?) UNION
+                       SELECT d.depends_on_id FROM needed n JOIN task_dependencies d ON d.task_id=n.id UNION
+                       SELECT json_extract(b.data_json,'$.wake_task') FROM needed n JOIN tasks t ON t.id=n.id
+                       JOIN events b ON b.id=(SELECT MAX(e.id) FROM events e WHERE e.factory_id=t.factory_id
+                           AND e.task_id=t.id AND e.type='task.blocked')
+                       WHERE t.state='blocked' AND t.blocked_on='task') SELECT 1 FROM needed WHERE id=? LIMIT 1""",
+                    (dependency, task_id),
+                ).fetchone():
+                    raise ServiceError("wake_task would create a circular wait")
+                plan["wake_task"] = dependency
+            if data.get("follow_up_at") is not None:
+                try:
+                    due = datetime.fromisoformat(data["follow_up_at"])
+                    if due.utcoffset() is None:
+                        raise ValueError
+                    plan["follow_up_at"] = due.astimezone(UTC).isoformat(timespec="milliseconds")
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise ServiceError("follow_up_at must be an ISO 8601 timestamp with timezone") from error
             reason = reason.strip()
+            details = {"on": blocked_on, "reason": reason, **plan}
+            if task["state"] == "blocked" and task["blocked_on"] == blocked_on:
+                latest = connection.execute(
+                    "SELECT data_json FROM events WHERE factory_id=? AND task_id=? AND type='task.blocked' ORDER BY id DESC LIMIT 1",
+                    (factory["id"], task_id),
+                ).fetchone()
+                if latest and json.loads(latest[0]) == details:
+                    return self._task_view(connection, task)
             state = "waiting_user" if blocked_on == "user" else "blocked"
             connection.execute(
                 "UPDATE tasks SET state = ?, blocked_on = ?, blocked_reason = ?, updated_at = ? WHERE id = ?",
@@ -2600,7 +2697,7 @@ class Service:
                 "task.blocked",
                 task_id=task_id,
                 member_id=member_id,
-                data={"on": blocked_on, "reason": reason},
+                data=details,
             )
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
@@ -3244,6 +3341,11 @@ class Service:
                 "UPDATE messages SET acknowledged_at = COALESCE(acknowledged_at, ?) WHERE id = ?",
                 (utc_now(), message_id),
             )
+            if member_id and connection.execute(
+                "UPDATE messages SET delivered_at=acknowledged_at WHERE id=? AND delivered_at IS NULL", (message_id,)
+            ).rowcount:
+                self._event(connection, factory["id"], actor, "message.delivered", member_id=member_id,
+                            data={"message_id": message_id, "confirmed_by": "recipient"})
             self._event(connection, factory["id"], actor, "message.acknowledged", member_id=member_id, data={"message_id": message_id})
             return _dict(connection.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
 
@@ -3515,6 +3617,8 @@ class Service:
                 raise ServiceError(f"inbox item not found: {item_id}")
             if row["status"] != "open":
                 raise ServiceError("inbox item is already resolved")
+            if row["kind"] == "operator.alert" and status != "answered":
+                raise ServiceError("acknowledge the operator alert; it does not grant permission")
             if row["kind"] == "user.ask" and status != "answered":
                 raise ServiceError("use inbox.answer to reply to a user question")
             details = _load(row["details_json"], {})

@@ -101,7 +101,7 @@ def test_unowned_stage_handoffs_through_member_mcp(dispatch, tmp_path):
     source = make_repository(tmp_path / 'source')
     cli('factory', 'create', 'stage-handoffs', '--no-supervisor', '--repo', str(source),
         '--worktree-root', str(tmp_path / 'trees'), '--concurrency-cap', '5')
-    task = cli('task', 'create', '--title', 'Review the fixture patch', '--acceptance', 'The fixture passes')['id']
+    task = cli('task', 'create', '--title', 'Write a fixture design', '--acceptance', 'A written design only; no implementation or merge')['id']
     cli('task', 'transition', task, '--to', 'ready')
     lead = wait(lambda: next((m['id'] for m in cli('member', 'list') if m['role_name'] == 'team-lead'
                               and m['status'] == 'idle'), None))
@@ -122,11 +122,12 @@ def test_unowned_stage_handoffs_through_member_mcp(dispatch, tmp_path):
     for stage in ('plan', 'implement'):
         transition(lead, stage)
     implementer = spawn('implementer')
-    evidence = member_call(implementer, 'evidence.add', task=task, kind='patch', ref='fixture.patch',
-                           summary='Patched fixture and ran the check')
+    evidence = member_call(implementer, 'evidence.add', task=task, kind='design', ref='fixture/design-v1',
+                           summary='Design-only fixture handoff')
     cli('factory', 'pause')
     assert transition(implementer, 'review')['assignee_id'] is None
-    blocked = cli('task', 'create', '--title', 'Waiting patch', '--acceptance', 'Reviewed')['id']
+    blocked = cli('task', 'create', '--title', 'Implement the design', '--acceptance', 'Reviewed',
+                  '--depends-on', task)['id']
     for stage in ('ready', 'plan'):
         cli('task', 'transition', blocked, '--to', stage)
     cli('task', 'block', blocked, '--on', 'external', '--reason', 'Waiting for hardware')
@@ -156,7 +157,13 @@ def test_unowned_stage_handoffs_through_member_mcp(dispatch, tmp_path):
     assert transition(verifier, 'integrate')['assignee_id'] is None
     wait(lambda: wakes('integrate'))
     integrator = spawn('integrator')
-    completed = transition(integrator, 'done')
+    assert any('Role: integrator' in p and 'decision in note' in p and task in p for p in prompts())
+    decision = member_call(lead, 'decision.record', scope='task', task=task,
+                           question='What is accepted?', answer='The verified fixture design only; no execution')
+    assert cli('policy', 'show')['integration'] == {'allow_merge': False, 'allow_push': False}
+    completed = member_call(integrator, 'task.transition', id=task, to='done',
+                            note=f"Accepted design only: {evidence['id']}, {decision['id']}")
+    assert cli('task', 'show', blocked)['state'] == 'blocked'
     assert completed['state'] == 'done'
     assert (completed['reviewer_id'], completed['verifier_id']) == (reviewer, verifier)
     assert len({implementer, reviewer, verifier, integrator}) == 4

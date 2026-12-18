@@ -361,11 +361,14 @@ def create_parser() -> argparse.ArgumentParser:
     transition.add_argument("id")
     transition.add_argument("--to", required=True)
     transition.add_argument("--note", default="")
-    block = _add_operation(task, "block", "task.block", ("id", "on", "reason", "summary", "options"))
+    block = _add_operation(task, "block", "task.block", ("id", "on", "reason", "summary", "options", "owner", "wake_task", "follow_up_at"))
     block.add_argument("id")
     block.add_argument("--on", choices=("user", "task", "member", "external"), required=True)
     block.add_argument("--reason", required=True)
     block.add_argument("--summary")
+    block.add_argument("--owner", help="member id responsible for following up")
+    block.add_argument("--wake-task", help="prerequisite task id for a task blocker")
+    block.add_argument("--follow-up-at", help="follow-up deadline as an ISO timestamp with timezone")
     block.add_argument("--option", dest="options", action="append", help="reply choice for a user blocker (repeatable)")
     unblock = _add_operation(task, "unblock", "task.unblock", ("id",))
     unblock.add_argument("id")
@@ -495,7 +498,8 @@ def create_parser() -> argparse.ArgumentParser:
     set_policy.add_argument("value", type=_json_or_string)
 
     installation = _family(commands, "installation")
-    _add_operation(installation, "show", "installation.show", factory_scoped=False)
+    show_settings = _add_operation(installation, "show", "installation.show", ("investigator_options",), factory_scoped=False)
+    show_settings.add_argument("--investigator-options", action="store_true", help="include supported investigator models, efforts and availability")
     installation_update = _add_operation(
         installation, "update", "installation.update", ("patch",), factory_scoped=False
     )

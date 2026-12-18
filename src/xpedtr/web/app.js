@@ -201,6 +201,11 @@ async function openTask(id) {
       <div class="chips">${[task.stage, task.state.replaceAll("_", " "), owner ? "@" + owner : "Unassigned", ...(task.reopen_count ? [`Reopened ${task.reopen_count}`] : []), ...task.labels].map(v => `<span class="chip">${esc(v)}</span>`).join("")}</div>`
       + (["done", "rejected"].includes(task.state) ? "" : `<div class="task-disposition">${button(task.state === "backlog" ? "Return to intake…" : "Defer to backlog…", task.state === "backlog" ? "task-resume" : "task-defer", `data-id="${esc(id)}"`)}</div>`)
       + section("Blocked on " + task.blocked_on, task.blocked_reason && `<p class="note bad">${esc(task.blocked_reason)}</p>`)
+      + (task.blocker_plan ? section("Follow-up", items([
+          task.blocker_plan.owner && `Owner: ${state.members.find(m => m.id === task.blocker_plan.owner)?.handle || task.blocker_plan.owner}`,
+          task.blocker_plan.wake_task && `Waiting for task: ${task.blocker_plan.wake_task}`,
+          task.blocker_plan.follow_up_at && `Check again: ${new Date(task.blocker_plan.follow_up_at).toLocaleString()}`
+        ].filter(Boolean))) : "")
       + section("Description", task.body && `<p>${esc(task.body)}</p>`)
       + section("Acceptance criteria", items(task.acceptance_criteria))
       + section("Repositories", items(repos)) + section("Parent task", task.parent_id && esc(task.parent_id))
@@ -239,12 +244,14 @@ function inbox() {
   const kinds = { "user.ask": "Question", approval: "Approval request", permission: "Permission request" };
   const rows = state.inbox.map(item => {
     const why = (item.why || "").trim();
+    const alert = item.kind === "operator.alert";
     return `<article class="card inbox-item">
-      <div class="inbox-message"><small>${esc(kinds[item.kind] || item.kind)}</small><h3>${esc(item.summary)}</h3>
+      <div class="inbox-message"><small>${esc(alert ? "Factory health" : kinds[item.kind] || item.kind)}</small><h3>${esc(item.summary)}</h3>
         ${why && why !== item.summary.trim() ? `<p>${esc(why)}</p>` : ""}
+        ${alert && item.details?.advice ? `<details><summary>Investigation · ${esc(item.details.investigation)}</summary><pre>${esc(item.details.advice)}</pre></details>` : ""}
         ${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}
       </div>
-      <div class="actions">${button("Reply…", "reply", `data-id="${esc(item.id)}"`)}</div>
+      <div class="actions">${button(alert ? "Acknowledge" : "Reply…", alert ? "ack-health" : "reply", `data-id="${esc(item.id)}"`)}</div>
     </article>`;
   });
   return `${heading("inbox", "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", state.inbox.length)}<div class="queue">${rows.join("") || `<p class="empty">Your inbox is clear.</p>`}</div>`;
@@ -379,11 +386,16 @@ async function configuration() {
   return `${heading("repo", "Repositories", button("Add repository", "add-repo"), state.repos.length)}<div class="queue">${state.repos.map(repo => `<article class="card"><div class="row"><div><strong>${esc(repo.path)}</strong><p class="muted">${esc(repo.default_branch)}</p></div>${button("Remove", "remove-repo", `data-id="${esc(repo.id)}"`)}</div></article>`).join("") || `<p class="empty">No repositories configured.</p>`}</div>${heading("settings", "Factory settings", button("Edit factory", "edit-factory"))}${facts([["Worktree root", state.factory.worktree_root], ["Concurrency cap", state.factory.concurrency_cap]])}<div class="actions">${deleteFactoryButton}</div>`;
 }
 async function installation() {
-  const [settings, harnesses, models, defaults] = await Promise.all([api("installation.show", {}, null), api("harness.list", {}, null), api("model.list", {}, null), api("role.defaults", {}, null)]);
+  const [settings, harnesses, models, defaults] = await Promise.all([api("installation.show", { investigator_options: true }, null), api("harness.list", {}, null), api("model.list", {}, null), api("role.defaults", {}, null)]);
+  const investigator = settings.investigator, options = settings.investigator_options;
+  const investigatorStatus = !investigator.enabled ? "Off" : !options.source_available ? "Unavailable · source checkout missing" : !options.harnesses[investigator.harness]?.installed ? "Unavailable · harness not installed" : "On";
+  const investigatorSection = heading("settings", "Incident investigator", button("Configure investigator", "edit-investigator")) + facts([
+    ["Automatic investigation", investigatorStatus], ["Harness", investigator.harness], ["Model and effort", investigator.model ? `${investigator.model} · ${investigator.effort}` : "No model selected"], ["Xpedtr source checkout", investigator.source_dir || "Not configured"]
+  ]);
   const defaultHarness = (await api("harness.default", {}, null)).default_harness;
   state.defaultHarness = defaultHarness;
   const defaultPicker = `<div class="default-picker"><label class="picker">Default harness<select data-default-harness><option value="">auto: highest-priority verified harness</option>${harnesses.filter(h => h.installed).map(h => `<option value="${esc(h.id)}" ${defaultHarness === h.id ? "selected" : ""}>${esc(h.id)}</option>`).join("")}</select></label></div>`;
-  return `${heading("harness", "Harness catalog", button("Re-detect", "detect"), harnesses.length)}${defaultPicker}<div class="catalog">${harnesses.map((harness, index) => `<article class="card"><div class="row"><strong>${esc(harness.id)}</strong><span class="chip ${harness.installed ? "ok" : "warn"}">${harness.installed ? "Installed" : "Not found"}</span></div><p class="mono">${esc(harness.command)}</p><p class="muted">Priority ${harness.priority} · ${harness.healthy ? "Healthy" : "Not verified (run Test launch)"}</p>${harness.supports.last_test ? `<p class="note ${harness.supports.last_test.ok ? "ok" : "bad"}">Last test ${esc(harness.supports.last_test.at.slice(0, 16).replace("T", " "))}: ${harness.supports.last_test.ok ? "passed" : esc(harness.supports.last_test.error)}</p>` : ""}<div class="actions">${button("Test launch", "test-harness", `data-id="${esc(harness.id)}"`)}${index > 0 ? button("Move up", "priority-up", `data-id="${esc(harness.id)}"`) : ""}${index < harnesses.length - 1 ? button("Move down", "priority-down", `data-id="${esc(harness.id)}"`) : ""}</div></article>`).join("") || `<p class="empty">No harnesses detected.</p>`}</div>${heading("harness", "Models")}<div class="catalog">${harnesses.filter(h => h.installed).map(h => `<article class="card"><div class="row"><strong>${esc(h.id)}</strong>${button("Refresh models", "refresh-models", `data-id="${esc(h.id)}"`)}</div><div class="chips">${models.filter(m => m.harness_id === h.id).map(m => `<span class="chip">${esc(m.provider ? `${m.provider}/${m.provider_model}` : m.provider_model)}</span>`).join("") || `<span class="muted">The harness reports no model list; it picks its own.</span>`}</div></article>`).join("")}</div>${heading("settings", "Installation settings", button("Edit settings", "edit-installation"))}${facts([["Permission mode", settings.permission_mode], ["Host concurrency", settings.host_concurrency_cap], ["Default theme", settings.ui_theme]])}${rawDetails("All settings", settings)}${heading("team", "Default roles", "", defaults.length)}<div class="queue">${defaults.map(role => `<article class="card"><div class="row"><strong>${esc(role.name)} v${role.version}</strong>${button("History", "role-history", `data-name="${esc(role.name)}" data-scope="installation"`)}</div></article>`).join("")}</div>`;
+  return `${heading("harness", "Harness catalog", button("Re-detect", "detect"), harnesses.length)}${defaultPicker}<div class="catalog">${harnesses.map((harness, index) => `<article class="card"><div class="row"><strong>${esc(harness.id)}</strong><span class="chip ${harness.installed ? "ok" : "warn"}">${harness.installed ? "Installed" : "Not found"}</span></div><p class="mono">${esc(harness.command)}</p><p class="muted">Priority ${harness.priority} · ${harness.healthy ? "Healthy" : "Not verified (run Test launch)"}</p>${harness.supports.last_test ? `<p class="note ${harness.supports.last_test.ok ? "ok" : "bad"}">Last test ${esc(harness.supports.last_test.at.slice(0, 16).replace("T", " "))}: ${harness.supports.last_test.ok ? "passed" : esc(harness.supports.last_test.error)}</p>` : ""}<div class="actions">${button("Test launch", "test-harness", `data-id="${esc(harness.id)}"`)}${index > 0 ? button("Move up", "priority-up", `data-id="${esc(harness.id)}"`) : ""}${index < harnesses.length - 1 ? button("Move down", "priority-down", `data-id="${esc(harness.id)}"`) : ""}</div></article>`).join("") || `<p class="empty">No harnesses detected.</p>`}</div>${heading("harness", "Models")}<div class="catalog">${harnesses.filter(h => h.installed).map(h => `<article class="card"><div class="row"><strong>${esc(h.id)}</strong>${button("Refresh models", "refresh-models", `data-id="${esc(h.id)}"`)}</div><div class="chips">${models.filter(m => m.harness_id === h.id).map(m => `<span class="chip">${esc(m.provider ? `${m.provider}/${m.provider_model}` : m.provider_model)}</span>`).join("") || `<span class="muted">The harness reports no model list; it picks its own.</span>`}</div></article>`).join("")}</div>${heading("settings", "Installation settings", button("Edit settings", "edit-installation"))}${facts([["Permission mode", settings.permission_mode], ["Host concurrency", settings.host_concurrency_cap], ["Default theme", settings.ui_theme]])}${rawDetails("All settings", settings)}${investigatorSection}${heading("team", "Default roles", "", defaults.length)}<div class="queue">${defaults.map(role => `<article class="card"><div class="row"><strong>${esc(role.name)} v${role.version}</strong>${button("History", "role-history", `data-name="${esc(role.name)}" data-scope="installation"`)}</div></article>`).join("")}</div>`;
 }
 async function renderView() {
   const view = `${state.factory?.id}/${state.tab}`;
@@ -425,6 +437,8 @@ async function action(name, element) {
     if (name === "conversation-older" && conversation.next && conversation.next !== conversation.pages.at(-1)) conversation.pages.push(conversation.next);
     if (name === "conversation-newer") conversation.pages.pop();
     await renderConversations();
+  } else if (name === "ack-health") {
+    await api("inbox.answer", { id, answer: "Acknowledged" }); await refresh();
   } else if (name === "retry-bootstrap") {
     await api("factory.bootstrap.retry");
     await refresh();
@@ -508,6 +522,23 @@ async function action(name, element) {
   } else if (name === "edit-factory") {
     const factory = state.factory;
     openDialog("Edit factory", field("Name", "name", factory.name, "text", true) + field("Color", "color", factory.color, "color") + folderField("Worktree folder", "worktree_root", factory.worktree_root, true) + numberSelect("Members running at once", "concurrency_cap", factory.concurrency_cap, 16), form => api("factory.update", { patch: { name: form.get("name"), color: form.get("color"), worktree_root: form.get("worktree_root"), concurrency_cap: Number(form.get("concurrency_cap")) } }));
+  } else if (name === "edit-investigator") {
+    const { investigator: config, investigator_options: options } = await api("installation.show", { investigator_options: true }, null);
+    const choices = { [config.harness]: { installed: false, models: [] }, ...options.harnesses };
+    const harnesses = Object.entries(choices).map(([kind, h]) => `<option value="${esc(kind)}" ${kind === config.harness ? "selected" : ""}>${esc(kind)}${h.installed ? "" : " (not installed)"}</option>`).join("");
+    const efforts = [...new Set([...options.efforts, config.effort])].map(value => `<option ${value === config.effort ? "selected" : ""}>${esc(value)}</option>`).join("");
+    const fields = `<label class="check"><input type="checkbox" name="enabled" ${config.enabled ? "checked" : ""}>Enable automatic investigation</label><p class="muted">Health checks and Inbox alerts stay on when the investigator is off. Enabling it sends selected Xpedtr source and incident information to the chosen model.</p>`
+      + `<label>Investigator harness<select name="harness">${harnesses}</select></label><div class="grid2"><label>Model ID<input name="model" list="investigator-models" value="${esc(config.model)}" placeholder="Choose or enter an explicit model ID"><datalist id="investigator-models"></datalist></label><label>Effort<select name="effort">${efforts}</select></label></div>`
+      + folderField("Xpedtr source checkout (on the daemon host)", "source_dir", config.source_dir);
+    openDialog("Incident investigator", fields, form => {
+      const values = { enabled: form.has("enabled"), harness: form.get("harness"), model: form.get("model").trim(), effort: form.get("effort"), source_dir: form.get("source_dir") };
+      const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== config[key]));
+      if (Object.keys(changes).length) return api("installation.update", { patch: { investigator: changes } }, null);
+    });
+    const harness = $("#dialog-content select[name=harness]");
+    const renderModels = () => { $("#investigator-models").innerHTML = choices[harness.value].models.map(model => `<option value="${esc(model)}"></option>`).join(""); };
+    harness.onchange = () => { $("#dialog-content input[name=model]").value = ""; renderModels(); };
+    renderModels();
   } else if (name === "edit-installation") {
     const settings = await api("installation.show", {}, null);
     const stages = settings.default_stages.map(stage => Array.isArray(stage) ? { name: stage[0], gates: stage[1] } : stage);

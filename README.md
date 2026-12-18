@@ -37,11 +37,44 @@ xpedtr role configure team-lead --harness codex --model default
 xpedtr ui                   # opens the web UI in your browser
 ```
 
-Models always come from the harnesses; there is no manual model configuration.
+Factory role models come from the harnesses.
 Roles without their own harness use the default harness, and the harness picks
 its model. The CLI shows summaries, tables, and labeled details by default.
 For example, `xpedtr factory list` shows names, statuses, and IDs. Agents and
 scripts can use `xpedtr factory list --json` for the complete, stable JSON result.
+
+### Incident investigator
+
+Automatic investigation is off by default. In **Installation → Incident investigator**,
+choose a supported harness, an explicit model ID, an effort level, and the absolute
+path to an Xpedtr Git checkout on the daemon host. Enabling this allows the model to
+receive selected Xpedtr source and incident information. No factory repository is
+required. If the checkout is missing, leave the investigator off: health checks and
+operator alerts still run.
+
+Use `xpedtr installation show --investigator-options` to see the available settings.
+The CLI accepts partial updates; for example, to turn the investigator off without
+losing its configuration:
+
+```sh
+xpedtr installation update --patch '{"investigator":{"enabled":false}}'
+```
+
+The daemon checks factory health every ten seconds. A blocked card wakes the lead
+when its owner, deadline, prerequisite, or evidence changes. If a review leaves
+no next step, the lead’s escalation goes to the supervisor. If the supervisor
+is unavailable or the escalation is still unresolved after 15 minutes, check
+**Inbox → Factory health**. Acknowledging an alert does not grant permission,
+unblock a card, or replay a message.
+
+Xpedtr can repair a missing delivery receipt backed by the recipient’s own
+acknowledgment, and restart a failed scheduler polling loop once. The optional
+investigator can suggest a source fix but cannot apply a patch, replay an
+ambiguous turn, or change an external harness. Investigations are limited to
+one start per installation per hour; disabling them does not disable recovery.
+The Xkodr launcher supports `gpt-6-luna` on verified Xkodr 2.10.2 with a native
+subscription login. It refuses unverified versions, API-key fallback, and factories
+with a hard spend cap.
 
 ## Project status
 

@@ -215,6 +215,7 @@ CREATE TABLE IF NOT EXISTS events (
     data_json TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS events_factory_task_id ON events(factory_id, task_id, id);
 CREATE INDEX IF NOT EXISTS events_factory_ts ON events(factory_id, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS events_factory_type ON events(factory_id, type, ts DESC);
 
@@ -270,7 +271,7 @@ CREATE TABLE IF NOT EXISTS evidence (
 CREATE TABLE IF NOT EXISTS inbox_items (
     id TEXT PRIMARY KEY,
     factory_id TEXT NOT NULL REFERENCES factories(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('user.ask', 'approval', 'permission')),
+    kind TEXT NOT NULL CHECK (kind IN ('user.ask', 'approval', 'permission', 'operator.alert')),
     summary TEXT NOT NULL,
     why TEXT NOT NULL DEFAULT '',
     time_needed TEXT NOT NULL DEFAULT '',

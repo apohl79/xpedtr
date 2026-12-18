@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def utc_now() -> str:
@@ -125,7 +125,10 @@ class Database:
                     raise RuntimeError("schema 8 reserves backlog as a task state: use the previous Xpedtr version "
                                        "to move cards out of the custom backlog stage and remove or rename it "
                                        "in factory pipelines and installation defaults before upgrading")
-                for table, addition in (("tasks", "backlog"), ("inbox_items", "withdrawn")):
+            if version < 9:
+                for table, anchor, addition in (("tasks", "rejected", "backlog"),
+                                                ("inbox_items", "rejected", "withdrawn"),
+                                                ("inbox_items", "permission", "operator.alert")):
                     sql = connection.execute(
                         "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
                     ).fetchone()[0]
@@ -134,11 +137,11 @@ class Database:
                     indexes = connection.execute(
                         "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type='index' AND sql IS NOT NULL", (table,)
                     ).fetchall()
-                    definition = sql[sql.index("("):].replace("'rejected'", f"'rejected', '{addition}'", 1)
-                    connection.execute(f"CREATE TABLE {table}_v8 {definition}")
-                    connection.execute(f"INSERT INTO {table}_v8 SELECT * FROM {table}")
+                    definition = sql[sql.index("("):].replace(f"'{anchor}'", f"'{anchor}', '{addition}'", 1)
+                    connection.execute(f"CREATE TABLE {table}_upgrade {definition}")
+                    connection.execute(f"INSERT INTO {table}_upgrade SELECT * FROM {table}")
                     connection.execute(f"DROP TABLE {table}")
-                    connection.execute(f"ALTER TABLE {table}_v8 RENAME TO {table}")
+                    connection.execute(f"ALTER TABLE {table}_upgrade RENAME TO {table}")
                     for index in indexes:
                         connection.execute(index[0])
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:

@@ -14,9 +14,10 @@ from math import isfinite
 from typing import Any
 
 from .acp import ACPClient, ACPError
+from .blockers import finish_review
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
-from .dispatch import UNOWNED_WORK, dispatch_ready
+from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .service import Service, can_reply_to_chat
 from .transcript import Transcript
 from .policy import evaluate_model
@@ -457,7 +458,7 @@ class Scheduler:
                             WHERE c.task_id=t.id AND c.type='task.claimed' AND c.member_id=t.assignee_id
                             ORDER BY c.id DESC LIMIT 1))
                     OR (e.type='scheduler.blocker_review' AND e.member_id=?
-                        AND EXISTS (SELECT 1 FROM tasks b WHERE b.factory_id=e.factory_id AND b.state IN ('blocked','waiting_user'))
+                        AND {actionable_review('e')}
                         AND NOT EXISTS (SELECT 1 FROM events n WHERE n.factory_id=e.factory_id AND n.id>e.id
                             AND n.type IN ('scheduler.blocker_review','scheduler.blockers_reviewed')))
                     OR (e.type = 'task.unblocked' AND t.state IN ('ready','in_progress') AND t.assignee_id=?
@@ -512,7 +513,12 @@ class Scheduler:
                 prompt = f"Xpedtr event: {event['type']}."
                 if event["type"] == "scheduler.blocker_review":
                     return ("blocker_review", str(event["id"]), prompt +
-                            " Review all currently blocked and waiting_user tasks together using task.list and task.get. "
+                            f" Changed or overdue blockers: {', '.join(json.loads(event['data_json']).get('tasks', []))}. "
+                            "Read these tasks with task.get. Record the responsible member (owner), concrete wake "
+                            "condition (reason), and either a prerequisite id (wake_task) or a real follow_up_at "
+                            "timestamp via task.block. For a reviewed and verified design-only deliverable with "
+                            "documented acceptance, resolve only a merge-permission hold and assign an authorized "
+                            "integrator for board-only handoff. Preserve all downstream execution holds. "
                             "Keep a block only for a concrete outstanding condition. Check dependency status, member "
                             "handoffs and recorded decisions. Unblock resolved waits; coordinate the next authorized action. "
                             "Move deferred work to backlog with task.transition(id, to='backlog', note=reason). Do not "
@@ -542,6 +548,13 @@ class Scheduler:
                 if task:
                     prompt += (f"\nTask {event['task_id']} ({task['stage']}): {task['title']}\n{task['body']}"
                                f"\nAcceptance: {task['acceptance_json']}\nRead the current findings and evidence with task.get.")
+                if task and task["stage"] == "integrate" and member["role_name"] == "integrator":
+                    prompt += ("\nIf the agreed deliverable is a design-only handoff, check the recorded decision, "
+                               "acceptance criteria, independent review and verification of the exact design. When "
+                               "they agree, use task.transition to advance only this card to its configured next stage, "
+                               "citing the artifact and decision in note. No merge or push is needed. This is not "
+                               "permission to implement, execute, or unblock other tasks. If a repository change is "
+                               "required or scope is unclear, do not use a design handoff instead.")
                 if task and member["role_name"] in {"reviewer", "verifier"} and event["type"] in {
                     "member.spawn_requested", "task.claimed", "task.unblocked"
                 }:
@@ -667,13 +680,13 @@ class Scheduler:
         with self.db.transaction() as connection:
             if kind == "message":
                 result = connection.execute(
-                    "UPDATE messages SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND factory_id = ? AND to_member_id = ?",
+                    "UPDATE messages SET delivered_at = ? WHERE id = ? AND factory_id = ? AND to_member_id = ? AND delivered_at IS NULL",
                     (utc_now(), item_id, member["factory_id"], member["id"]),
                 )
                 if result.rowcount:
                     self._event(connection, member, "message.delivered", {"message_id": item_id})
             elif kind == "blocker_review":
-                self._event(connection, member, "scheduler.blockers_reviewed", {"event_id": int(item_id)})
+                finish_review(self.service, connection, member["factory_id"], member["id"], int(item_id))
             elif kind == "assignment":
                 claim, trigger = map(int, item_id.split(":"))
                 self._event(connection, member, "scheduler.assignment_checked", {"claim_id": claim, "trigger_id": trigger})

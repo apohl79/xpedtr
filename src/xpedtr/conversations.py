@@ -25,7 +25,7 @@ WITH people AS (
     FROM inbox_items i
     LEFT JOIN messages m ON m.factory_id = i.factory_id AND m.id = json_extract(i.details_json,'$.message_id')
     LEFT JOIN origins ON origins.ask = i.id
-    WHERE i.factory_id = :factory
+    WHERE i.factory_id = :factory AND i.kind != 'operator.alert'
 ), exchanges(id,kind,ts,src,dst,body,task_id,inbox_id,status,reply_to) AS (
     SELECT 'm:' || m.id,'message',m.created_at,
            COALESCE(m.from_member_id,CASE WHEN m.to_user THEN 'factory' ELSE 'you' END),

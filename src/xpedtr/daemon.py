@@ -26,6 +26,7 @@ from starlette.staticfiles import StaticFiles
 from .service import Service, ServiceError
 from .mcp_server import create_mcp
 from .scheduler import Scheduler
+from .health import monitor, record_failure
 from .event_stream import create_event_stream_route
 from .runtime_policy import RuntimePolicy
 from .terminal import terminal_endpoint
@@ -52,9 +53,12 @@ def create_app(service: Service, token: str, port: int) -> Starlette:
     async def lifespan(app: Starlette):
         async with mcp_manager.run():
             await scheduler.start()
+            health_task = asyncio.create_task(monitor(service, scheduler))
             try:
                 yield
             finally:
+                health_task.cancel()
+                await asyncio.gather(health_task, return_exceptions=True)
                 await scheduler.close()
 
     def valid_origin(request: Request) -> bool:
@@ -77,6 +81,7 @@ def create_app(service: Service, token: str, port: int) -> Starlette:
         browser = request.cookies.get("xpedtr_session") in sessions and valid_origin(request)
         if not admin and not browser:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        factory_id, operation = None, "request"
         try:
             data: Any = await request.json()
             if not isinstance(data, dict):
@@ -103,6 +108,10 @@ def create_app(service: Service, token: str, port: int) -> Starlette:
             return JSONResponse({"error": str(error)}, status_code=400)
         except Exception as error:  # keep the UI's error line readable: always JSON, with the cause
             logging.getLogger("xpedtr").exception("operation failed")
+            try:
+                record_failure(service, factory_id, "operation_failed", f"{operation[:80]}: {type(error).__name__}")
+            except Exception:
+                logging.getLogger("xpedtr").exception("could not persist operation incident")
             return JSONResponse({"error": f"internal error: {type(error).__name__}: {error}"}, status_code=500)
 
     def authorize_events(request: Request, factory_id: str) -> bool:
