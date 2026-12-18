@@ -21,9 +21,10 @@ from .db import Database, utc_now
 from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
 from .harness_probe import probe_initialize
 from . import delivery, investigator
-from .desktop_open import open_in_desktop_app
+from .desktop_open import open_in_desktop_app, reveal_in_finder
 from .model_discovery import discover
 from .policy import evaluate_model
+from .question_markdown import local_file_path, render_question
 
 from .default_roles import INTEGRATOR, IMPLEMENTER, REVIEWER, SUPERVISOR, TEAM_LEAD, VERIFIER, with_shared
 
@@ -327,6 +328,7 @@ class Service:
             "decision.search": self.decision_search,
             "inbox.list": self.inbox_list,
             "inbox.answer": self.inbox_answer,
+            "inbox.reveal": self.inbox_reveal,
             "inbox.approve": self.inbox_approve,
             "inbox.reject": self.inbox_reject,
             "policy.show": self.policy_show,
@@ -3608,6 +3610,38 @@ class Service:
                 }
                 for row in rows
             ]
+
+    def inbox_reveal(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> dict[str, bool]:
+        item_id, url = data.get("id"), data.get("url")
+        if not factory_id or not isinstance(item_id, str) or not isinstance(url, str) or not url:
+            raise ServiceError("factory_id, inbox item id and file URL are required")
+        with self.db.connect() as connection:
+            factory = self._factory(connection, factory_id)
+            item = connection.execute(
+                "SELECT id, kind, summary, why FROM inbox_items WHERE factory_id=? AND id=? AND kind='user.ask'",
+                (factory["id"], item_id),
+            ).fetchone()
+            if item is None:
+                raise ServiceError("question not found in this factory")
+            file_urls: set[str] = set()
+            render_question(item, file_urls=file_urls)
+            if url not in file_urls:
+                raise ServiceError("file link not found in this question")
+            roots = [Path(row[0]) for row in connection.execute(
+                "SELECT path FROM factory_repos WHERE factory_id=?", (factory["id"],)
+            )]
+        path = local_file_path(url)
+        if path is None:
+            raise ServiceError("a local file URL is required")
+        try:
+            target = path.resolve(strict=True)
+            allowed = any(target.is_relative_to(root) for root in roots) and target.is_file()
+        except (OSError, RuntimeError):
+            allowed = False
+        if not allowed:
+            raise ServiceError("file must exist inside a repository registered to this factory")
+        reveal_in_finder(target)
+        return {"revealed": True}
 
     def _queue_inbox_reply(
         self, connection: sqlite3.Connection, row: sqlite3.Row, details: dict[str, Any],

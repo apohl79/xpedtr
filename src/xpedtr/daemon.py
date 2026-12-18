@@ -24,6 +24,7 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 
 from .service import Service, ServiceError
+from .question_markdown import render_question
 from .mcp_server import create_mcp
 from .scheduler import Scheduler
 from .health import monitor, record_failure
@@ -99,10 +100,13 @@ def create_app(service: Service, token: str, port: int) -> Starlette:
                 result = {"url": f"http://{host}/"}
             elif operation == "setup":
                 result = service.setup(**params)
-            elif operation in ("harness.test", "harness.detect", "harness.refresh_models", "member.launch"):
+            elif operation in ("harness.test", "harness.detect", "harness.refresh_models", "member.launch", "inbox.reveal"):
                 result = await asyncio.to_thread(service.execute, operation, params, factory_id=factory_id)
             else:
                 result = service.execute(operation, params, factory_id=factory_id)
+            if browser and not admin and operation == "inbox.list":
+                for item in result:
+                    item["markdown"] = render_question(item)
             return JSONResponse(result)
         except (ServiceError, ValueError, TypeError) as error:
             return JSONResponse({"error": str(error)}, status_code=400)

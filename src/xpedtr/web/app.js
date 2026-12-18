@@ -258,14 +258,17 @@ function rawDetails(label, value, key = label) {
 function pipelineStrip(names) {
   return `<ol class="pipeline-strip">${names.map((name, i) => `<li><small>${String(i + 1).padStart(2, "0")}</small>${esc(name)}</li>`).join("")}</ol>`;
 }
+function questionText(item, field) {
+  return item.markdown?.[field] ?? esc(item[field]);
+}
 function inbox() {
   const kinds = { "user.ask": "Question", approval: "Approval request", permission: "Permission request" };
   const rows = state.inbox.map(item => {
     const why = (item.why || "").trim();
     const alert = item.kind === "operator.alert";
     return `<article class="card inbox-item">
-      <div class="inbox-message"><small>${esc(alert ? "Factory health" : kinds[item.kind] || item.kind)}</small><h3>${esc(item.summary)}</h3>
-        ${why && why !== item.summary.trim() ? `<p>${esc(why)}</p>` : ""}
+      <div class="inbox-message"><small>${esc(alert ? "Factory health" : kinds[item.kind] || item.kind)}</small><h3 class="question-text">${questionText(item, "summary")}</h3>
+        ${why && why !== item.summary.trim() ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}
         ${alert && item.details?.advice ? `<details><summary>Investigation · ${esc(item.details.investigation)}</summary><pre>${esc(item.details.advice)}</pre></details>` : ""}
         ${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}
       </div>
@@ -451,7 +454,13 @@ async function renderView() {
 
 async function action(name, element) {
   const id = element.dataset.id;
-  if (name === "conversation-thread") {
+  if (name === "reveal-inbox-file") {
+    try { await api("inbox.reveal", { id, url: element.dataset.url }); }
+    catch (error) {
+      if (!element.closest("#dialog")) throw error;
+      $("#dialog-error").textContent = error.message;
+    }
+  } else if (name === "conversation-thread") {
     await selectConversation(id);
   } else if (name === "conversation-older" || name === "conversation-newer") {
     if (name === "conversation-older" && conversation.next && conversation.next !== conversation.pages.at(-1)) conversation.pages.push(conversation.next);
@@ -512,7 +521,7 @@ async function action(name, element) {
     if (options.length) choices.push(none);
     const deferOption = linked ? `<label class="check"><input type="radio" name="choice" value="backlog" required><span>${deferLabel}<small class="reply-effect">Board action · moves the entire task</small></span></label>` : "";
     const fields = choices.length ? `<fieldset class="checks reply-choices"><legend>Choose one</legend>${choices.map((option, i) => `<label class="check"><input type="radio" name="choice" value="${i}" required>${esc(option)}</label>`).join("")}${deferOption}</fieldset>${textField("Notes (optional)", "notes")}` : `<label>Answer<textarea name="answer"${linked ? "" : " required"}></textarea></label>${linked ? `<label class="check"><input type="checkbox" name="defer_task">${deferLabel}</label>` : ""}`;
-    openDialog("Reply", `<p><strong>${esc(item.summary)}</strong></p>${item.why && item.why !== item.summary ? `<p>${esc(item.why)}</p>` : ""}${fields}`, form => {
+    openDialog("Reply", `<p class="question-text"><strong>${questionText(item, "summary")}</strong></p>${item.why && item.why !== item.summary ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}${fields}`, form => {
       if (!choices.length) {
         const answer = form.get("answer").trim();
         if (linked && form.has("defer_task")) return api("inbox.answer", { id, answer: answer ? `${deferLabel}\n\nNotes: ${answer}` : deferLabel, defer_task: true });

@@ -1,4 +1,4 @@
-"""Open a native harness session in the harness's own desktop app, when it has one."""
+"""Open native desktop applications on the daemon host."""
 
 from __future__ import annotations
 
@@ -33,3 +33,10 @@ def open_in_desktop_app(kind: str, session_id: str, harness: str) -> str | None:
     if kind == "acp" and harness == "xkodr" and (app := _app("Xkodr")):
         return app if _open([f"xkodr://session/{session}"]) else None
     return None
+
+
+def reveal_in_finder(path: Path) -> None:
+    if sys.platform != "darwin":
+        raise ValueError("Reveal in Finder is available only on macOS")
+    if not _open(["-R", str(path)]):
+        raise ValueError("Finder could not reveal the file")

@@ -197,6 +197,9 @@ details.instructions > div { white-space:pre-wrap; margin-top:10px; padding:12px
 .queue .card,.timeline .card { background:transparent; margin:0; border:0; box-shadow:none; border-radius:0; padding:16px 0; }
 .queue .card + .card,.setting-row + .setting-row { border-top:1px solid var(--line); }
 .inbox-message { overflow-wrap:anywhere; }
+.question-text a,.question-text button[data-action="reveal-inbox-file"] { color:var(--accent); text-decoration:underline; text-underline-offset:.15em; }
+.question-text button[data-action="reveal-inbox-file"] { display:inline; background:none; border:0; padding:0; font:inherit; text-align:inherit; transform:none; }
+.inbox-message .question-text p { white-space:normal; }
 .inbox-message small { display:block; font-size:12px; font-weight:600; color:var(--accent); margin-bottom:4px; }
 .inbox-message h3 { margin:0; font-size:16px; line-height:1.45; font-weight:650; }
 .inbox-message p { margin:6px 0 0; white-space:pre-line; color:light-dark(#5d6572,#a3abb8); }
