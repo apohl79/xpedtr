@@ -85,7 +85,11 @@ See [the product and implementation spec](docs/spec.md).
 The existing supervisor reviews active work about every 15 minutes **if the board
 has changed since its last review**. A supervisor may also set one follow-up with
 `factory.review_later(at, reason)`; a newer request replaces the previous one.
-An unchanged factory does not start a turn just because time passed. The review
+An active factory with unfinished, non-backlog work also gets an hourly supervisor
+review when no task has moved, even without new events. The supervisor works
+through root blockers and asks once for any missing human decision; if every
+action is already taken, it stays quiet. Backlog-only and finished factories
+do not get hourly reviews. The review
 checks ownership, recent completions, downstream blockers, and missing handoffs.
 A completed child task is not permission to unblock or execute its parent.
 

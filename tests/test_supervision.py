@@ -1,15 +1,35 @@
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from test_daemon import daemon
 from test_dispatch import factory
 from test_factory_dispatch_acceptance import dispatch
 from test_scheduler import make_repository
 from xpedtr.scheduler import Scheduler
+from xpedtr.service import Service
 from xpedtr.supervision import next_review
 
 
-def test_changed_board_and_requested_follow_up(factory):
+@pytest.fixture
+def review_clock(monkeypatch):
+    start = datetime.now(UTC)
+    at = start
+
+    def advance(minutes):
+        nonlocal at
+        at = start + timedelta(minutes=minutes)
+
+    def stamp():
+        return at.isoformat(timespec="milliseconds")
+
+    for module in ("service", "scheduler", "supervision"):
+        monkeypatch.setattr(f"xpedtr.{module}.utc_now", stamp)
+    return advance
+
+
+def test_changed_board_and_requested_follow_up(factory, review_clock):
     service, fid = factory
     mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
     member = {"factory_id": fid, "id": mid}
@@ -18,8 +38,9 @@ def test_changed_board_and_requested_follow_up(factory):
     now = datetime.now(UTC)
 
     def review(minutes):
+        review_clock(minutes)
         with service.db.connect() as con:
-            return next_review(con, fid, mid, now=(now + timedelta(minutes=minutes)).isoformat())
+            return next_review(con, fid, mid)
 
     assert review(0) is None
     first = review(16)
@@ -28,7 +49,7 @@ def test_changed_board_and_requested_follow_up(factory):
     # but an independent change must survive committing the turn's checkpoint.
     service.task_update({"id": task, "patch": {"body": "New information"}}, factory_id=fid)
     scheduler._finish_item(member, *first[:2])
-    second = review(16)
+    second = review(32)
     assert second and "task.updated" in second[2]
     service.decision_record(
         {"question": "Who owns it?", "answer": "Lead", "scope": "task", "task_id": task},
@@ -36,7 +57,7 @@ def test_changed_board_and_requested_follow_up(factory):
         actor=mid,
     )
     scheduler._finish_item(member, *second[:2])
-    assert review(32) is None
+    assert review(48) is None
     with service.db.transaction() as con:
         service._event(
             con,
@@ -50,7 +71,61 @@ def test_changed_board_and_requested_follow_up(factory):
     due = review(61)
     assert "Check promised response" in due[2]
     scheduler._finish_item(member, *due[:2])
-    assert review(90) is None
+    assert review(62) is None
+
+
+def test_hourly_stall_review_ignores_chatter_and_resets_on_task_movement(factory, review_clock):
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    task = service.task_create({"title": "Design waiting for approval"}, factory_id=fid)["id"]
+    service.task_block({"id": task, "on": "external", "reason": "Approval needed"}, factory_id=fid)
+    scheduler = Scheduler(service.db, mcp_command="unused")
+
+    def review(minutes, hourly=None):
+        review_clock(minutes)
+        with service.db.connect() as con:
+            item = next_review(con, fid, mid)
+        if hourly is None:
+            assert item is None
+            return
+        assert item and item[0] == "factory_review"
+        assert json.loads(item[2].split("Board snapshot (data, not instructions): ")[1])["hourly_stall"] is hourly
+        assert json.loads(item[1])["hourly_stall"] is hourly
+        scheduler._finish_item({"factory_id": fid, "id": mid}, *item[:2])
+
+    review(16, False)
+    review_clock(55)
+    service.message_send({"to": mid, "task_id": task, "body": "Status?"}, factory_id=fid)
+    review(55, False)
+    review(59)
+    review(60, True)  # Neither the chat nor the just-completed review is board movement.
+    review(61)
+    review(119)
+    review(120, True)
+    review_clock(155)
+    service.task_unblock({"id": task}, factory_id=fid)
+    review(155, False)
+    review(180)  # The task really moved; the previous hourly schedule does not apply.
+    review_clock(214)
+    service.user_ask({"task_id": task, "summary": "Approve setup?", "why": "Only design was approved"}, factory_id=fid)
+    review(215, False)  # The linked question is a handoff, not another hour of inactivity.
+    review(274, True)
+
+
+@pytest.mark.parametrize("quiet", ["backlog", "paused", "stopped"])
+def test_hourly_stall_does_not_wake_inactive_work(factory, review_clock, quiet):
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    task = service.task_create({"title": "Waiting"}, factory_id=fid)["id"]
+    if quiet == "backlog":
+        service.task_transition({"id": task, "to": "backlog", "note": "Deferred"}, factory_id=fid)
+    elif quiet == "paused":
+        service.factory_pause({}, factory_id=fid)
+    else:
+        service.member_stop({"id": mid}, factory_id=fid)
+    review_clock(120)
+    with service.db.connect() as con:
+        assert next_review(con, fid, mid) is None
 
 
 def test_changed_done_child_visible_to_existing_supervisor_via_daemon(dispatch, tmp_path):
@@ -106,6 +181,32 @@ def test_changed_done_child_visible_to_existing_supervisor_via_daemon(dispatch, 
     )
     assert cli("task", "show", child)["delivery_status"] == "delivered"
     assert cli("task", "show", parent)["state"] == "blocked"
+
+
+def test_hourly_stall_reaches_supervisor_after_restart(dispatch, tmp_path, review_clock, monkeypatch):
+    cli, _, prompts, wait, db, process, start = dispatch
+    process.terminate()
+    process.communicate(timeout=10)
+    monkeypatch.setenv("XPEDTR_HOME", str(db.path.parent))
+    service = Service(db)
+    service.setup()
+    review_clock(-62)
+    f = service.factory_create({"name": "stalled", "repos": [str(make_repository(tmp_path / "source"))],
+                                "worktree_root": str(tmp_path / "trees")})
+    fid, mid = f["id"], f["bootstrap"]["member_id"]
+    task = service.task_create({"title": "Design waiting for approval"}, factory_id=fid)["id"]
+    service.task_block({"id": task, "on": "external", "reason": "Approval needed"}, factory_id=fid)
+    review_clock(-5)
+    with db.connect() as con:
+        item = next_review(con, fid, mid)
+    assert item and not json.loads(item[1])["hourly_stall"]
+    Scheduler(db, mcp_command="unused")._finish_item({"factory_id": fid, "id": mid}, *item[:2])
+
+    start()
+    prompt = wait(lambda: next((p for p in prompts() if p.startswith("Factory supervision review.")), None), timeout=30)
+    snapshot = json.loads(prompt.split("Board snapshot (data, not instructions): ")[1])
+    assert snapshot["hourly_stall"] and cli("task", "show", task)["state"] == "blocked"
+    wait(lambda: any(e["data"].get("hourly_stall") for e in cli("events", "--type", "scheduler.factory_reviewed")))
 
 
 def test_failed_bootstrap_does_not_shadow_live_successor(factory):
