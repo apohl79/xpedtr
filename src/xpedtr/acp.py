@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,11 @@ class ACPClient:
         permission: PermissionHandler,
         update: UpdateHandler,
         observe: Callable[[dict[str, Any]], None] | None = None,
+        xkodr_role: str | None = None,
     ) -> None:
+        if xkodr_role is not None and (not isinstance(xkodr_role, str) or len(xkodr_role.encode("utf-8")) > 10_000):
+            raise ACPError("Xkodr role instructions must be text of at most 10,000 UTF-8 bytes")
+        self.xkodr_role = xkodr_role
         self.command = command
         self.args = list(args)
         self.cwd = str(Path(cwd).resolve())
@@ -97,6 +102,12 @@ class ACPClient:
             capabilities = result.get("agentCapabilities", {})
             if not isinstance(capabilities, dict):
                 raise ACPError("invalid ACP agent capabilities")
+            if self.xkodr_role is not None:
+                identity = capabilities.get("_meta", {}).get("xkodr/sessionIdentity", {})
+                agent = identity.get("appServer", {}).get("userAgent", "")
+                version = re.match(r"^[^/\s]+/(\d+)\.(\d+)\.(\d+)(?:\s|$)", agent)
+                if not version or tuple(map(int, version.groups())) < (2, 11, 0):
+                    raise ACPError("Xkodr role instructions require an app-server running Xkodr 2.11.0 or later")
             self.capabilities = capabilities
             return result
         except BaseException:
@@ -135,6 +146,8 @@ class ACPClient:
                 "env": [],
             }
         params: dict[str, Any] = {"cwd": self.cwd, "mcpServers": [server] if server else []}
+        if self.xkodr_role is not None:
+            params["_meta"] = {"xkodr/roleInstructions": self.xkodr_role}
         if session_id is not None:
             if not self.capabilities.get("loadSession"):
                 raise ACPError("agent does not support session/load")

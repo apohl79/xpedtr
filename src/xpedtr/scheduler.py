@@ -783,14 +783,16 @@ class Scheduler:
                 )
             else:
                 launch_args = json.loads(member["args_json"])
-                if member["effort"] and Path(member["command"]).name == "xkodr-acp":
+                is_xkodr = Path(member["command"]).name == "xkodr-acp"
+                if is_xkodr and not any(arg.split("=", 1)[0] in {"--role-instructions", "--role-instructions-file"} for arg in launch_args):
+                    # Old adapters silently ignore the session metadata. Require the matching CLI option,
+                    # but leave the process default empty: the role itself travels only on new/load.
+                    launch_args.append("--role-instructions=")
+                if member["effort"] and is_xkodr:
                     # xkodr-acp has no effort option; it takes thread config overrides, but the app-server rejects them for a thread it already loaded, so only a new session gets one.
                     if not member["session_ref"] and member["effort"]:
                         launch_args += ["-c", f"model_reasoning_effort={json.dumps(member['effort'])}"]
                     member["effort"] = None
-                if _native_instructions(member) and not member["session_ref"]:
-                    # Developer instructions are stored with the new thread and kept when it is resumed.
-                    launch_args += ["-c", f"developer_instructions={json.dumps(member['instructions'])}"]
                 transcript = Transcript(
                     self.db, member["factory_id"], member_id, member["run_id"],
                     hashlib.sha256(token.encode()).hexdigest(), member["session_ref"],
@@ -799,6 +801,7 @@ class Scheduler:
                     member["command"], launch_args, cwd=member["cwd"],
                     env_allowlist=json.loads(member["env_allowlist_json"]),
                     permission=permission, update=update, observe=transcript.observe,
+                    xkodr_role=member["instructions"] if is_xkodr else None,
                 )
             opening_status = "starting"
             if isinstance(client, CLIHarness) and not member["session_ref"]:
@@ -813,9 +816,9 @@ class Scheduler:
                     await asyncio.sleep(self.poll_interval)
                 opening_status = "busy"
             self.clients[member_id] = client
+            await asyncio.wait_for(client.start(), self.startup_timeout)
             with self.db.transaction() as connection:
                 self._event(connection, member, "member.launch_attempted", {})
-            await asyncio.wait_for(client.start(), self.startup_timeout)
             session = await asyncio.wait_for(
                 client.open_session(
                     mcp_stdio_command=self.mcp_command,

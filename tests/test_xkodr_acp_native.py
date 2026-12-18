@@ -28,6 +28,8 @@ XKODR, ACP = shutil.which("xkodr"), shutil.which("xkodr-acp")
 @pytest.mark.skipif(not os.environ.get("XPEDTR_XKODR_ACP") or not XKODR or not ACP, reason="opt-in; requires xkodr and xkodr-acp")
 def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
     requests = []
+    base_text = "Native app-server base developer marker."
+    role_text = "Answer briefly. Analyst-only role marker."
 
     class Model(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -64,6 +66,7 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
     config = ["-c", 'model="local-probe"', "-c", 'model_provider="local"',
               "-c", f'model_providers.local.base_url="http://127.0.0.1:{model.server_port}/v1"',
               "-c", 'model_providers.local.name="local"', "-c", 'model_providers.local.wire_api="responses"',
+              "-c", f'developer_instructions="{base_text}"',
               "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
     xenv = {"HOME": str(home), "XKODR_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(home)}
     server = subprocess.Popen([XKODR, "app-server", "--listen", f"unix://{sock}", *config], env=xenv,
@@ -93,7 +96,7 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
         factory = command(env, "factory", "create", "xk-factory", "--budget-usd", "1", "--no-supervisor")
         command(env, "factory", "select", factory["id"])
         command(env, "repo", "add", str(repo))
-        command(env, "role", "create", "analyst", "--instructions", "Answer briefly.")
+        command(env, "role", "create", "analyst", "--instructions", role_text)
         member = command(env, "member", "spawn", "analyst", "--harness", "xk", "--model", "xk-model")
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
@@ -117,6 +120,25 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
             time.sleep(.1)
         else:
             pytest.fail("initial ACP turn did not complete")
+
+        def assert_analyst_request(request):
+            inputs = request["input"]
+            role_items = [item for item in inputs if role_text in json.dumps(item)]
+            assert len(role_items) == 1 and role_items[0].get("role") == "developer"
+            base_items = [item for item in inputs if base_text in json.dumps(item)]
+            assert any(item.get("role") == "developer" and inputs.index(item) < inputs.index(role_items[0])
+                       for item in base_items)
+            assert role_text not in request.get("instructions", "")
+
+        def analyst_request(user_text):
+            return next((req for req in requests if any(
+                item.get("role") == "user" and any(user_text in chunk.get("text", "")
+                    for chunk in item["content"]) for item in req["input"])
+                and any(item.get("role") == "developer" for item in req["input"])), None)
+
+        initial = analyst_request("Xpedtr event: member.spawn_requested.\nRole: analyst")
+        assert initial is not None
+        assert_analyst_request(initial)
 
         def public_text():
             with database.connect() as con:
@@ -158,6 +180,7 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
                     assert event["params"]["turn"]["status"] == "completed"
                     break
             assert ("user", "Native direct question") not in public_text()
+            rpc(native, 5, "thread/settings/update", {"threadId": sid, "roleInstructions": None})
             for _ in range(2):
                 process.terminate()
                 process.communicate(timeout=10)
@@ -169,6 +192,18 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
                     time.sleep(.1)
                 assert public_text() == [("agent", "OK"), ("user", "Native direct question"), ("agent", "OK")]
                 verify_thread_member(native)
+            # Keep the thread open in its native client while the restarted scheduler delivers a turn.
+            probe = "Check analyst role after scheduler reload"
+            command(env, "message", "send", "--to", member["id"], "--body", probe)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                observed = analyst_request(probe)
+                if observed:
+                    assert_analyst_request(observed)
+                    break
+                time.sleep(.1)
+            else:
+                pytest.fail("No model request after scheduler reload")
         command(env, "member", "stop", member["id"], "--yes")
 
         command(env, "role", "configure", "team-lead", "--harness", "xk", "--model", "xk-model")

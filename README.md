@@ -43,6 +43,11 @@ its model. The CLI shows summaries, tables, and labeled details by default.
 For example, `xpedtr factory list` shows names, statuses, and IDs. Agents and
 scripts can use `xpedtr factory list --json` for the complete, stable JSON result.
 
+Xkodr factory agents require the matching `xkodr-acp` adapter and app-server
+from Xkodr 2.11.0 or later. Xpedtr sends the member’s pinned role as session
+metadata on every new or resumed session (maximum 10,000 UTF-8 bytes), not as
+a process config override. This does not rewrite existing thread history.
+
 ### Incident investigator
 
 Automatic investigation is off by default. In **Installation → Incident investigator**,

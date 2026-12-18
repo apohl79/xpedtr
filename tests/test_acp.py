@@ -137,6 +137,7 @@ def test_real_subprocess_queue_permissions_mcp_and_session_reload(tmp_path, monk
         await agent.close()
 
         setup = updates[0]
+        assert "_meta" not in setup["setup"]
         assert setup["setup"]["cwd"] == str(tmp_path)
         assert setup["setup"]["mcpServers"] == [{
             "name": "xpedtr", "command": "xpedtr",
@@ -163,6 +164,39 @@ def test_real_subprocess_queue_permissions_mcp_and_session_reload(tmp_path, monk
             "headers": [{"name": "Authorization", "value": "Bearer test-token"}],
         }]
 
+    asyncio.run(scenario())
+
+
+def test_xkodr_role_metadata_on_new_and_load(tmp_path):
+    async def unused(_):
+        pass
+
+    async def scenario():
+        for version, role, sid in [("2.10.2", "required", None), ("2.11.0", "é" * 5000, None),
+                                   ("2.12.0", 'Quoted "role"\nNext line', "mock-session"), ("3.0.0", "", "mock-session")]:
+            fixture = tmp_path / "agent.py"
+            fixture.write_text(FIXTURE.read_text().replace('"loadSession": True,',
+                f'"_meta": {{"xkodr/sessionIdentity": {{"appServer": {{"userAgent": "xkodr/{version}"}}}}}}, "loadSession": True,'))
+            seen = []
+            async def update(params):
+                seen.append(params["update"]["setup"])
+            client = ACPClient(sys.executable, [str(fixture)], cwd=str(tmp_path), env_allowlist=[],
+                               permission=unused, update=update, xkodr_role=role)
+            try:
+                if version == "2.10.2":
+                    with pytest.raises(ACPError, match="2.11.0"):
+                        await client.start()
+                    continue
+                await client.start()
+                await client.open_session(mcp_stdio_command=None, session_id=sid)
+                await client.usage_updates.join()
+                assert seen[0]["_meta"] == {"xkodr/roleInstructions": role}
+            finally:
+                await client.close()
+
+    with pytest.raises(ACPError, match="10,000 UTF-8 bytes"):
+        ACPClient(sys.executable, [], cwd=str(tmp_path), env_allowlist=[], permission=unused, update=unused,
+                  xkodr_role="é" * 5000 + "a")
     asyncio.run(scenario())
 
 
