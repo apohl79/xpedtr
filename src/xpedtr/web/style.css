@@ -196,7 +196,7 @@ details.instructions > div { white-space:pre-wrap; margin-top:10px; padding:12px
 .queue,.setting-list { border-block:1px solid var(--line); }
 .queue .card,.timeline .card { background:transparent; margin:0; border:0; box-shadow:none; border-radius:0; padding:16px 0; }
 .queue .card + .card,.setting-row + .setting-row { border-top:1px solid var(--line); }
-.inbox-message { max-width:76ch; overflow-wrap:anywhere; }
+.inbox-message { overflow-wrap:anywhere; }
 .inbox-message small { display:block; font-size:12px; font-weight:600; color:var(--accent); margin-bottom:4px; }
 .inbox-message h3 { margin:0; font-size:16px; line-height:1.45; font-weight:650; }
 .inbox-message p { margin:6px 0 0; white-space:pre-line; color:light-dark(#5d6572,#a3abb8); }
