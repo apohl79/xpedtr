@@ -20,7 +20,7 @@ from .conversations import conversations, direct_recipients
 from .db import Database, utc_now
 from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
 from .harness_probe import probe_initialize
-from . import investigator
+from . import delivery, investigator
 from .desktop_open import open_in_desktop_app
 from .model_discovery import discover
 from .policy import evaluate_model
@@ -81,6 +81,7 @@ DEFAULT_ROLES = (
 
 MEMBER_INPUTS = {
     "factory.context": set(),
+    "factory.review_later": {"at", "reason"},
     "task.list": {"stage", "state", "assignee_id"},
     "task.show": {"id"},
     "task.create": {"title", "body", "repo_ids", "labels", "acceptance_criteria", "parent_id", "depends_on"},
@@ -94,7 +95,7 @@ MEMBER_INPUTS = {
     "member.spawn": {"role", "model", "harness", "task", "handle"},
     "member.stop": {"id"},
     "member.list": set(),
-    "message.send": {"to", "body", "task_id", "in_reply_to"},
+    "message.send": {"to", "body", "task_id", "in_reply_to", "completion"},
     "message.ack": {"id"},
     "decision.record": {"question", "answer", "scope", "task_id", "links"},
     "decision.search": {"query"},
@@ -412,6 +413,8 @@ class Service:
                             if not _load(intake["acceptance_json"], []):
                                 raise ServiceError("triage requires at least one acceptance criterion")
                             allowed = True
+            if operation == "factory.review_later":
+                allowed = member["role_name"] == "supervisor"
             if operation == "message.ack":
                 allowed = True
             if operation == "task.update" and not allowed and permitted("task.update.own"):
@@ -473,6 +476,23 @@ class Service:
                 raise ServiceError(f"permission denied: {operation}")
             if operation == "member.spawn" and payload.get("task") and not permitted("task.assign"):
                 raise ServiceError("permission denied: task.assign")
+            if operation == "factory.review_later":
+                try:
+                    at = datetime.fromisoformat(payload.get("at"))
+                    if at.utcoffset() is None:
+                        raise ValueError
+                    at = at.astimezone(UTC)
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise ServiceError("at must be an ISO 8601 timestamp with timezone") from error
+                if at <= datetime.now(UTC):
+                    raise ServiceError("at must be in the future")
+                reason = payload.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ServiceError("review reason is required")
+                details = {"at": at.isoformat(timespec="milliseconds"), "reason": reason.strip()}
+                self._event(connection, factory["id"], member["id"], "factory.review_deferred",
+                            member_id=member["id"], data=details)
+                return details
             if operation == "factory.context":
                 return {
                     "factory": self._factory_view(connection, factory),
@@ -2219,6 +2239,16 @@ class Service:
             if row is None:
                 raise ServiceError(f"task not found: {task_id}")
             result = self._task_view(connection, row)
+            if row["state"] == "done":
+                message = delivery.receipt(connection, factory["id"], task_id)
+                if message:
+                    result["delivery_status"] = "delivered"
+                    result["completion_message"] = dict(message)
+                elif connection.execute(
+                    "SELECT 1 FROM events WHERE factory_id=? AND task_id=? AND type='task.delivery_requested' LIMIT 1",
+                    (factory["id"], task_id),
+                ).fetchone():
+                    result["delivery_status"] = "pending"
             for table in ("findings", "evidence"):
                 result[table] = [dict(record) for record in connection.execute(
                     f"SELECT * FROM {table} WHERE factory_id=? AND task_id=? ORDER BY rowid", (factory["id"], task_id),
@@ -2431,14 +2461,23 @@ class Service:
         with self.db.transaction() as connection:
             factory = self._factory(connection, factory_id)
             row = connection.execute(
-                "SELECT id FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
+                "SELECT state FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
             ).fetchone()
             if row is None:
                 raise ServiceError(f"task not found: {task_id}")
             values.append(task_id)
             connection.execute(f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?", values)
             self._event(connection, factory["id"], actor, "task.updated", task_id=task_id, data=patch)
+            if row["state"] == "done" and delivery.LABEL in patch.get("labels", []):
+                self._request_delivery(connection, factory["id"], task_id, actor)
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    def _request_delivery(self, connection: sqlite3.Connection, factory: str, task: str, actor: str) -> None:
+        if not connection.execute(
+            """SELECT 1 FROM events WHERE factory_id=? AND task_id=?
+               AND type IN ('task.delivery_requested','task.delivered') LIMIT 1""", (factory, task),
+        ).fetchone():
+            self._event(connection, factory, actor, "task.delivery_requested", task_id=task)
 
     def _return_to_intake(
         self, connection: sqlite3.Connection, task: sqlite3.Row, state: str, actor: str,
@@ -2589,6 +2628,8 @@ class Service:
                 member_id=actor_member,
                 data={"from": task["stage"], "to": stage if state == "in_progress" else state, "note": note},
             )
+            if state == "done" and delivery.LABEL in _load(task["labels_json"], []):
+                self._request_delivery(connection, factory["id"], task_id, actor)
             if stage == "implement" and state == "in_progress" and (owner := updates.get("assignee_id")):
                 assigned = connection.execute(
                     """SELECT COALESCE(json_extract(data_json,'$.assigned_by'),actor) AS coordinator FROM events
@@ -3268,6 +3309,17 @@ class Service:
                 and can_reply_to_chat(connection, factory["id"], member_id, reply)
             ):
                 raise ServiceError("no pending operator chat message to reply to")
+            completion = data.get("completion", False)
+            if not isinstance(completion, bool):
+                raise ServiceError("completion must be a boolean")
+            if completion:
+                if not to_user or reply is not None or not data.get("task_id"):
+                    raise ServiceError("completion requires a task-linked message to user, not a chat reply")
+                if not connection.execute(
+                    """SELECT 1 FROM members m JOIN roles r ON r.id=m.role_id
+                       WHERE m.factory_id=? AND m.id=? AND r.name='supervisor'""", (factory["id"], member_id),
+                ).fetchone():
+                    raise ServiceError("only the supervisor may deliver a completed result to the user")
             if not to_user:
                 to_member = connection.execute(
                     "SELECT id, status FROM members WHERE factory_id = ? AND (id = ? OR handle = ?)",
@@ -3282,6 +3334,12 @@ class Service:
                 ).fetchone()
                 if task is None:
                     raise ServiceError(f"task not found: {task_id}")
+                if completion:
+                    if task["state"] != "done":
+                        raise ServiceError("result delivery requires a Done task")
+                    previous = delivery.receipt(connection, factory["id"], task_id)
+                    if previous is not None:
+                        return dict(previous)
                 if to_user and reply is None and task["state"] == "backlog":
                     raise ServiceError("only active tasks may have a user question")
             msg_id = _id("msg")
@@ -3296,7 +3354,10 @@ class Service:
                 """,
                 (msg_id, factory["id"], member_id, to_member["id"] if to_member else None, int(to_user), task_id, body, now, delivered),
             )
-            if to_user and reply is None:
+            if completion:
+                self._event(connection, factory["id"], actor, "task.delivered", task_id=task_id,
+                            member_id=member_id, data={"message_id": msg_id})
+            elif to_user and reply is None:
                 connection.execute(
                     """
                     INSERT INTO inbox_items(id, factory_id, kind, summary, details_json, created_at)

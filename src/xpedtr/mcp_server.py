@@ -17,9 +17,13 @@ _LIST = {"type": "array", "items": _STRING}
 # MCP names are stable even where the service uses a different operation name.
 _TOOLS = {
     "factory.context": ("factory.context", {}, []),
+    "factory.review_later": ("factory.review_later", {
+        "at": {"type": "string", "description": "Future review time as an ISO timestamp with timezone"},
+        "reason": {"type": "string", "description": "Why the supervisor should review the factory then"},
+    }, ["at", "reason"]),
     "task.list": ("task.list", {"filter": _OBJECT}, []),
     "task.get": ("task.show", {"id": _STRING}, ["id"]),
-    "task.create": ("task.create", {"title": _STRING, "body": _STRING, "repo_ids": _LIST, "labels": _LIST, "acceptance_criteria": _LIST, "parent_id": _STRING, "depends_on": _LIST}, ["title"]),
+    "task.create": ("task.create", {"title": _STRING, "body": _STRING, "repo_ids": _LIST, "labels": {**_LIST, "description": "Use user-delivery only for a result commissioned for the user; omit for internal work"}, "acceptance_criteria": _LIST, "parent_id": _STRING, "depends_on": _LIST}, ["title"]),
     "task.update": ("task.update", {"id": _STRING, "patch": _OBJECT}, ["id", "patch"]),
     "task.claim": ("task.claim", {"id": _STRING, "assignee": {"type": "string", "description": "Assign to this factory member id (requires task.assign); omit to claim for yourself"}}, ["id"]),
     "task.transition": ("task.transition", {"id": _STRING, "to": {"type": "string", "description": "Pipeline stage, or backlog to defer with a reason in note. From backlog, use new to return to intake."}, "note": _STRING}, ["id", "to"]),
@@ -34,6 +38,7 @@ _TOOLS = {
     "member.stop": ("member.stop", {"id": _STRING}, ["id"]),
     "member.list": ("member.list", {}, []),
     "message.send": ("message.send", {"to": _STRING, "body": _STRING, "task": _STRING,
+                                     "completion": {"type": "boolean", "description": "Supervisor only: explicitly deliver a Done task result to user in chat, once per task. Requires task. No user reply needed."},
                                      "in_reply_to": {"type": "string", "description": "Operator direct message ID for a solicited chat reply to user"}}, ["to", "body"]),
     "message.ack": ("message.ack", {"id": _STRING}, ["id"]),
     "decision.record": ("decision.record", {"question": _STRING, "answer": _STRING, "scope": _STRING, "task": _STRING, "links": _LIST}, ["question", "answer", "scope"]),

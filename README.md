@@ -79,3 +79,17 @@ with a hard spend cap.
 ## Project status
 
 See [the product and implementation spec](docs/spec.md).
+
+### Supervisor reviews and delivery
+
+The existing supervisor reviews active work about every 15 minutes **if the board
+has changed since its last review**. A supervisor may also set one follow-up with
+`factory.review_later(at, reason)`; a newer request replaces the previous one.
+An unchanged factory does not start a turn just because time passed. The review
+checks ownership, recent completions, downstream blockers, and missing handoffs.
+A completed child task is not permission to unblock or execute its parent.
+
+Most completions are internal. Use the `user-delivery` label only for a result
+owed to the user. On Done, this requests a supervisor handoff. The handoff stays
+pending until the supervisor sends the result to the user with a task-linked
+`message.send` and `completion=true`. Receiving a result doesn't require a reply.

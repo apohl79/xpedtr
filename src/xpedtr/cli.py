@@ -347,7 +347,8 @@ def create_parser() -> argparse.ArgumentParser:
     task_create.add_argument("--title", required=True)
     task_create.add_argument("--body", default="")
     task_create.add_argument("--acceptance", dest="acceptance_criteria", action="append", default=[])
-    task_create.add_argument("--label", dest="labels", action="append", default=[])
+    task_create.add_argument("--label", dest="labels", action="append", default=[],
+                             help="task label (user-delivery requests a supervisor handoff on completion)")
     task_create.add_argument("--repo-id", dest="repo_ids", action="append", default=[])
     task_create.add_argument("--depends-on", action="append", default=[])
     task_create.add_argument("--parent", dest="parent_id")

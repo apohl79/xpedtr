@@ -113,6 +113,16 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
 
                         context = await call("factory.context", {})
                         assert context["factory"]["id"] == alpha["id"]
+                        review = {"at": "2099-01-03T10:00:00+02:00", "reason": "Check the dependency"}
+                        deferred = await call("factory.review_later", review)
+                        assert deferred == {**review, "at": "2099-01-03T08:00:00.000+00:00"}
+                        for at in ("invalid", "2099-01-03T10:00:00", "2000-01-01T10:00:00Z"):
+                            await call("factory.review_later", {**review, "at": at}, error=True)
+                        await call("factory.review_later", {**review, "reason": "   "}, error=True)
+                        await call("factory.review_later", {**review, "factory_id": beta["id"]}, error=True)
+                        event_filter = {"type": "factory.review_deferred"}
+                        [event] = service.execute("events", event_filter, factory_id=alpha["id"])
+                        assert event["data"] == deferred and event["member_id"] == "member-a"
                         task = await call("task.create", {"title": "original", "body": "body", "acceptance_criteria": ["done"]})
                         task_id = task["id"]
                         assert (await call("task.get", {"id": task_id}))["title"] == "original"
@@ -157,6 +167,9 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         assert json.loads(result.content[0].text)["factory"]["id"] == beta["id"]
                         result = await session.call_tool("task.get", {"id": task_id})
                         assert result.isError and "not found" in result.content[0].text
+                        result = await session.call_tool("factory.review_later", review)
+                        assert result.isError and "permission denied" in result.content[0].text
+                        assert service.execute("events", event_filter, factory_id=beta["id"]) == []
                         thread = "pair:member-b:you"
                         direct = service.execute("conversation.send", {"thread_id": thread, "body": "Status?"}, factory_id=beta["id"])
                         reply = {"to": "user", "in_reply_to": direct["id"], "body": "Ready"}

@@ -206,6 +206,8 @@ async function openTask(id) {
           task.blocker_plan.wake_task && `Waiting for task: ${task.blocker_plan.wake_task}`,
           task.blocker_plan.follow_up_at && `Check again: ${new Date(task.blocker_plan.follow_up_at).toLocaleString()}`
         ].filter(Boolean))) : "")
+      + (task.delivery_status === "pending" ? section("Delivery", "Waiting for the supervisor to send you the result.") : "")
+      + section("Delivered to you", task.completion_message && `<p>${esc(task.completion_message.body)}</p>`)
       + section("Description", task.body && `<p>${esc(task.body)}</p>`)
       + section("Acceptance criteria", items(task.acceptance_criteria))
       + section("Repositories", items(repos)) + section("Parent task", task.parent_id && esc(task.parent_id))
@@ -476,7 +478,7 @@ async function action(name, element) {
       $("#task-detail").close();
     }, label);
   } else if (name === "new-task") {
-    openDialog("New task", field("Title", "title", "", "text", true) + textField("Description", "body") + textField("Acceptance criteria (one per line)", "acceptance"), form => api("task.create", { title: form.get("title"), body: form.get("body"), acceptance_criteria: form.get("acceptance").split("\n").map(line => line.trim()).filter(Boolean) }), "Create");
+    openDialog("New task", field("Title", "title", "", "text", true) + textField("Description", "body") + textField("Acceptance criteria (one per line)", "acceptance") + `<label class="check"><input type="checkbox" name="deliver">Have the supervisor send me the result</label>`, form => api("task.create", { labels: form.has("deliver") ? ["user-delivery"] : [], title: form.get("title"), body: form.get("body"), acceptance_criteria: form.get("acceptance").split("\n").map(line => line.trim()).filter(Boolean) }), "Create");
   } else if (name === "pause") {
     await api(state.factory.status === "paused" ? "factory.resume" : "factory.pause");
     await refresh();

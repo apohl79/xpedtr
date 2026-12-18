@@ -19,6 +19,7 @@ from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .service import Service, can_reply_to_chat
+from .supervision import next_review
 from .transcript import Transcript
 from .policy import evaluate_model
 from .worktrees import Workspace, WorktreeError, provision_worktrees
@@ -124,6 +125,7 @@ class Scheduler:
         self.startup_timeout = startup_timeout
         self.loop_task: asyncio.Task[None] | None = None
         self.workers: dict[str, asyncio.Task[None]] = {}
+        self.review_checks: dict[str, float] = {}
         self.clients: dict[str, ACPClient | CLIHarness] = {}
 
     async def start(self) -> None:
@@ -178,13 +180,20 @@ class Scheduler:
                     self.workers[member_id] = asyncio.create_task(self._member(member_id))
             await asyncio.sleep(self.poll_interval)
 
+    def _review(self, connection, factory, member):
+        now = time.monotonic()
+        if now < self.review_checks.get(member, 0):
+            return None
+        self.review_checks[member] = now + 10
+        return next_review(connection, factory, member)
+
     def _wake_stopped(self, member_id: str) -> None:
         with self.db.transaction() as connection:
             member = connection.execute(
                 """
-                SELECT m.factory_id, f.concurrency_cap
+                SELECT m.factory_id, f.concurrency_cap, r.name AS role_name
                 FROM members m JOIN factories f ON f.id = m.factory_id
-                JOIN harnesses h ON h.id = m.harness_id
+                JOIN harnesses h ON h.id = m.harness_id JOIN roles r ON r.id=m.role_id
                 WHERE m.id = ? AND m.status = 'stopped' AND f.status = 'active'
                   AND m.session_ref IS NOT NULL AND m.session_ref <> ''
                   AND NOT EXISTS (
@@ -226,7 +235,7 @@ class Scheduler:
                 """,
                 (member["factory_id"], member_id, member_id, member_id, member_id),
             ).fetchone()
-            if pending is None:
+            if pending is None and (member["role_name"] != "supervisor" or not self._review(connection, member["factory_id"], member_id)):
                 return
             statuses = "('starting', 'idle', 'busy', 'blocked')"
             factory_count = connection.execute(
@@ -630,6 +639,8 @@ class Scheduler:
                             f"to the configured next stage ({successor}) using task.transition, unless it is done; "
                             "do not close intake as completed. Move deferred work to backlog with task.transition and a reason. "
                             "Keep only concrete outstanding waits blocked; escalate decisions that actually need user input.")
+            if member["role_name"] == "supervisor":
+                return self._review(connection, member["factory_id"], member["id"])
             return None
 
     def _set_status(self, member_id: str, status: str, allowed: tuple[str, ...]) -> bool:
@@ -685,6 +696,8 @@ class Scheduler:
                 )
                 if result.rowcount:
                     self._event(connection, member, "message.delivered", {"message_id": item_id})
+            elif kind == "factory_review":
+                self._event(connection, member, "scheduler.factory_reviewed", json.loads(item_id))
             elif kind == "blocker_review":
                 finish_review(self.service, connection, member["factory_id"], member["id"], int(item_id))
             elif kind == "assignment":
