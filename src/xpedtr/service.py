@@ -693,7 +693,7 @@ class Service:
         ]
         bootstrap = connection.execute(
             """
-            SELECT b.member_id, b.reason, m.status FROM factory_bootstrap b
+            SELECT b.member_id, b.reason, m.status, m.session_ref FROM factory_bootstrap b
             LEFT JOIN members m ON m.id = b.member_id WHERE b.factory_id = ?
             """,
             (row["id"],),
@@ -723,7 +723,7 @@ class Service:
                     "SELECT 1 FROM events WHERE member_id = ? AND type = 'member.launch_attempted' LIMIT 1",
                     (bootstrap["member_id"],),
                 ).fetchone()
-                status = "failed_ambiguous" if attempted else "failed_prelaunch"
+                status = "failed_resumable" if bootstrap["session_ref"] else ("failed_ambiguous" if attempted else "failed_prelaunch")
             result["bootstrap"] = {
                 "status": status or "pending",
                 "reason": reason,
@@ -917,11 +917,12 @@ class Service:
                 raise ServiceError("factory has no bootstrap request")
             if bootstrap["member_id"]:
                 existing = connection.execute(
-                    "SELECT status FROM members WHERE id = ?", (bootstrap["member_id"],)
+                    "SELECT status, session_ref, harness_id FROM members WHERE id = ?", (bootstrap["member_id"],)
                 ).fetchone()
-                if existing is None or existing["status"] != "failed":
+                if (existing is None or existing["status"] != "failed"
+                        or self._factory_view(connection, factory)["bootstrap"]["member_id"] != bootstrap["member_id"]):
                     raise ServiceError("supervisor bootstrap already has a member; inspect its status before retrying")
-                if connection.execute(
+                if not existing["session_ref"] and connection.execute(
                     "SELECT 1 FROM events WHERE member_id = ? AND type = 'member.launch_attempted' LIMIT 1",
                     (bootstrap["member_id"],),
                 ).fetchone():
@@ -938,6 +939,8 @@ class Service:
                 values = (candidate["model_id"], candidate["harness_id"], candidate["role_id"])
                 connection.execute("ROLLBACK TO bootstrap_retry_validation")
                 connection.execute("RELEASE bootstrap_retry_validation")
+                if not reason and existing["session_ref"] and candidate["harness_id"] != existing["harness_id"]:
+                    raise ServiceError("cannot resume a saved supervisor session with another harness")
                 if reason:
                     connection.execute(
                         "UPDATE factory_bootstrap SET reason = ? WHERE factory_id = ?", (reason, factory["id"])

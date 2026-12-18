@@ -40,6 +40,13 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
     source = (Path(__file__).parent / "fixtures" / "mock_xkodr_acp.py").read_text()
     original = '{"sessionId": session} if method == "session/new" else {}'
     options = '[{"id":"model","category":"model","type":"select","currentValue":"fixture-model","options":[{"value":"fixture-model"}]}]'
+    source = source.replace('        params = message["params"]', '        params = message["params"]\n        session = os.urandom(8).hex() if method == "session/new" else params["sessionId"]')
+    marker = tmp_path / "interrupt-next-prompt"
+    source = source.replace('        pending = message', f'''        if os.path.exists({str(marker)!r}):
+            os.unlink({str(marker)!r})
+            send({{"id": message["id"], "error": {{"code": -32000, "message": "requested MCP servers unavailable"}}}})
+            continue
+        pending = message''')
     fixture.write_text(source.replace(
         original,
         f'{{"sessionId": session, "configOptions": {options}}} if method == "session/new" else {{"configOptions": {options}}}',
@@ -79,6 +86,17 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
     wait_for(lambda: command(env, "member", "show", member_id)["status"] == "idle")
     members = command(env, "member", "list")
     assert [member["id"] for member in members] == [member_id]
+    session = members[0]["session_ref"]
+    marker.touch()
+    message = command(env, "message", "send", "--to", member_id, "--body", "acknowledge this update")
+    wait_for(lambda: command(env, "factory", "show")["bootstrap"]["status"] == "failed_resumable")
+    assert command(env, "factory", "bootstrap-retry")["bootstrap"]["member_id"] == member_id
+    def delivered():
+        with database.connect() as connection:
+            return connection.execute("SELECT delivered_at FROM messages WHERE id=? AND to_member_id=?",
+                                      (message["id"], member_id)).fetchone()[0]
+    wait_for(delivered)
+    assert command(env, "member", "show", member_id)["session_ref"] == session
 
 
 def test_existing_factory_unchanged_and_ambiguous_retry_fails_closed(tmp_path):
