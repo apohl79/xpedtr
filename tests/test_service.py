@@ -206,6 +206,11 @@ def test_factory_pipeline_requires_independent_review_and_verify(service: Servic
         factory_id=factory["id"],
         member_id="reviewer",
     )
+    with pytest.raises(ServiceError, match="different members"):
+        service.execute("task.claim", {"id": task["id"], "member_id": "reviewer"}, factory_id=factory["id"])
+    with pytest.raises(ServiceError, match="different members"):
+        service.execute("task.transition", {"id": task["id"], "to": "integrate"},
+                        factory_id=factory["id"], member_id="reviewer")
     service.execute(
         "task.transition",
         {"id": task["id"], "to": "integrate"},
@@ -651,3 +656,128 @@ def test_model_registered_without_provider_gets_the_reported_provider(service: S
     again = service.model_register({"harness_id": "approved-test", "provider_model": "m", "provider": "openai", "cost_class": "subscription"})
     assert again["id"] == first["id"] and again["provider"] == "openai"
     assert len(service.execute("model.list")) == 1
+
+
+def assignment_factory(service):
+    service.setup()
+    add_harness(service, 'fixture', native_resume_verified=True)
+    return service.factory_create({'name': 'assignments', 'bootstrap_supervisor': False})['id']
+
+
+def assignment_task(service, fid, title):
+    task = service.task_create({'title': title, 'acceptance_criteria': ['observable']}, factory_id=fid)['id']
+    service.task_transition({'id': task, 'to': 'ready'}, factory_id=fid)
+    return task
+
+
+def test_assignment_lifetime_capacity_and_handoff(service):
+    fid = assignment_factory(service)
+    first, second = [assignment_task(service, fid, title) for title in ('one', 'two')]
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    reserve = service.member_spawn({'role': 'implementer'}, factory_id=fid)
+    service.factory_update({'patch': {'concurrency_cap': 1}}, factory_id=fid)
+    token = lead['member_token']
+    service.execute_member(token, 'task.claim', {'id': first})
+    worker = service.execute_member(token, 'member.spawn', {'role': 'implementer', 'task': first})['id']
+    assert not service.member_show({'id': lead['id']}, factory_id=fid)['current_task_id']
+    assert service.task_show({'id': first}, factory_id=fid)['assignee_id'] == worker
+    with pytest.raises(ServiceError, match='another task'):
+        service.execute_member(token, 'task.claim', {'id': second, 'assignee': worker})
+    with pytest.raises(ServiceError, match='concurrency cap'):
+        service.execute_member(token, 'task.claim', {'id': second, 'assignee': reserve['id']})
+    with pytest.raises(ServiceError, match='concurrency cap'):
+        service.member_spawn({'role': 'implementer', 'task': second}, factory_id=fid)
+    assert not service.task_show({'id': second}, factory_id=fid)['assignee_id']
+    assert len(service.member_list({}, factory_id=fid)) == 3
+    claimed = service.events({'type': 'task.claimed'}, factory_id=fid)
+    assert next(event['data'] for event in claimed if event['member_id'] == worker)['assignment_capacity_full']
+    for stage in ('plan', 'implement'):
+        service.task_transition({'id': first, 'to': stage}, factory_id=fid)
+    service.task_transition({'id': first, 'to': 'review'}, member_id=worker, factory_id=fid)
+    row = service.member_show({'id': worker}, factory_id=fid)
+    assert (row['current_task_id'], row['assignment_task_id'], row['assignment_title']) == (None, first, 'one')
+    service.member_stop({'id': worker}, factory_id=fid)
+    another = service.execute('member.spawn', {'role': 'implementer', 'task': second}, factory_id=fid)
+    assert worker != another['id'] == service.task_show({'id': second}, factory_id=fid)['assignee_id']
+
+
+def test_stopped_assignment_resumes_with_pinned_member_and_session(service):
+    fid = assignment_factory(service)
+    task = assignment_task(service, fid, 'fix')
+    worker = service.member_spawn({'role': 'implementer', 'task': task}, factory_id=fid)
+    for stage in ('plan', 'implement', 'review'):
+        service.task_transition({'id': task, 'to': stage}, factory_id=fid,
+                                member_id=worker['id'] if stage == 'review' else None)
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET session_ref='native-1' WHERE id=?", (worker['id'],))
+    service.member_stop({'id': worker['id']}, factory_id=fid)
+    reviewer = service.member_spawn({'role': 'reviewer', 'task': task}, factory_id=fid)['id']
+    service.finding_add({'task_id': task, 'severity': 'major', 'body': 'fix this'}, factory_id=fid, member_id=reviewer)
+    service.task_transition({'id': task, 'to': 'implement'}, factory_id=fid, member_id=reviewer)
+    resumed = service.member_spawn({'role': 'implementer', 'task': task}, factory_id=fid)
+    assert (resumed['id'], resumed['session_ref'], resumed['status']) == (worker['id'], 'native-1', 'stopped')
+    assert 'member_token' not in resumed
+    claimed = service.events({'type': 'task.claimed'}, factory_id=fid)
+    assert not next(event['data'] for event in claimed if event['member_id'] == worker['id']).get('spawn_assignment')
+
+
+def test_legacy_multi_task_worker_keeps_bindings_but_cannot_claim_new_work(service):
+    fid = assignment_factory(service)
+    tasks = [assignment_task(service, fid, title) for title in ('one', 'two', 'three')]
+    worker = service.member_spawn({'role': 'implementer', 'task': tasks[0]}, factory_id=fid)['id']
+    with service.db.transaction() as con:
+        con.execute('DROP TABLE member_assignments')
+        con.execute('DELETE FROM schema_migrations WHERE version=10')
+        con.execute("INSERT INTO schema_migrations VALUES(9,'old')")
+        service._event(con, fid, 'user', 'task.claimed', task_id=tasks[1], member_id=worker)
+    service = Service(Database(service.db.path))
+    for task in tasks[:2]:
+        assert service.task_claim({'id': task, 'member_id': worker}, factory_id=fid)['assignee_id'] == worker
+    with pytest.raises(ServiceError, match='another task'):
+        service.task_claim({'id': tasks[2], 'member_id': worker}, factory_id=fid)
+
+
+def test_failed_assignment_retries_only_with_safe_session(service):
+    fid = assignment_factory(service)
+    task = assignment_task(service, fid, 'retry')
+    request = {'role': 'implementer', 'task': task}
+    worker = service.member_spawn(request, factory_id=fid)['id']
+    with service.db.transaction() as con:
+        service._event(con, fid, 'scheduler', 'member.launch_attempted', member_id=worker)
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (worker,))
+    with pytest.raises(ServiceError, match='ambiguous'):
+        service.member_spawn(request, factory_id=fid)
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET session_ref='native-1' WHERE id=?", (worker,))
+        con.execute("UPDATE harnesses SET healthy=0 WHERE id='fixture'")
+    with pytest.raises(ServiceError, match='unavailable'):
+        service.member_spawn(request, factory_id=fid)
+    with service.db.transaction() as con:
+        con.execute("UPDATE harnesses SET healthy=1 WHERE id='fixture'")
+    pending = service.member_spawn(request, factory_id=fid)
+    assert (pending['id'], pending['status'], pending['session_ref']) == (worker, 'stopped', 'native-1')
+
+
+def test_coordinators_and_worker_slots_are_separate(service):
+    fid = assignment_factory(service)
+    service.factory_update({'patch': {'concurrency_cap': 1}}, factory_id=fid)
+    task = assignment_task(service, fid, 'bounded')
+    supervisor = service.member_spawn({'role': 'supervisor'}, factory_id=fid)
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    worker = service.execute_member(lead['member_token'], 'member.spawn', {'role': 'implementer', 'task': task})
+    assert {row['id'] for row in service.member_list({}, factory_id=fid)} == {supervisor['id'], lead['id'], worker['id']}
+    for role in ('team-lead', 'supervisor'):
+        with pytest.raises(ServiceError, match='concurrency cap'):
+            service.member_spawn({'role': role}, factory_id=fid)
+
+
+def test_direct_gate_work_consuming_last_slot_marks_capacity(service):
+    fid = assignment_factory(service)
+    service.pipeline_set({'stages': ['new', 'review', 'verify', 'done']}, factory_id=fid)
+    task = service.task_create({'title': 'gate'}, factory_id=fid)['id']
+    service.task_transition({'id': task, 'to': 'review'}, factory_id=fid)
+    service.factory_update({'patch': {'concurrency_cap': 1}}, factory_id=fid)
+    worker = service.member_spawn({'role': 'reviewer'}, factory_id=fid)
+    service.execute_member(worker['member_token'], 'task.transition', {'id': task, 'to': 'verify'})
+    event, = service.events({'type': 'member.assignment_bound'}, factory_id=fid)
+    assert (event['member_id'], event['task_id'], event['data']) == (worker['id'], task, {'assignment_capacity_full': True})

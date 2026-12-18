@@ -150,7 +150,8 @@ def test_unowned_stage_handoffs_through_member_mcp(dispatch, tmp_path):
     assert member_call(implementer, 'task.get', id=task)['findings'] == [finding]
     transition(implementer, 'review')
     wait(lambda: len(wakes('review')) == 2)
-    member_call(lead, 'task.claim', id=task, assignee=reviewer)
+    assert member_call(lead, 'member.spawn', role='reviewer', task=task)['id'] == reviewer
+    wait(lambda: cli('member', 'show', reviewer)['status'] == 'idle')
     assert transition(reviewer, 'verify')['assignee_id'] is None
     wait(lambda: wakes('verify'))
     verifier = spawn('verifier')
@@ -289,3 +290,34 @@ def test_failed_native_resume_replaces_lead_once(daemon, tmp_path):
     assert members[original]['status'] == 'failed'
     assert members[replacement]['session_ref'] != members[original]['session_ref']
     assert [e['member_id'] for e in command(env, 'events') if e['type'] == 'scheduler.lead_resuming'] == [original]
+
+
+def test_parked_worker_releases_slot_and_resumes_original_session(dispatch, tmp_path):
+    cli, member_call, prompts, wait, db, _, _ = dispatch
+    source = make_repository(tmp_path / 'source')
+    cli('factory', 'create', 'park-and-resume', '--repo', str(source),
+        '--worktree-root', str(tmp_path / 'trees'), '--concurrency-cap', '1')
+    task = cli('task', 'create', '--title', 'Park and resume', '--acceptance', 'Deliver a patch')['id']
+    for stage in ['ready', 'plan', 'implement']:
+        cli('task', 'transition', task, '--to', stage)
+    lead = wait(lambda: next((m['id'] for m in cli('member', 'list') if m['role_name'] == 'team-lead'
+                              and m['status'] == 'idle'), None))
+    worker = member_call(lead, 'member.spawn', role='implementer', task=task)['id']
+    show = lambda: cli('member', 'show', worker)
+    wait(lambda: show()['status'] == 'idle')
+    session = show()['session_ref']
+    assert session
+    member_call(worker, 'task.block', id=task, on='external', reason='Await fixture')
+    wait(lambda: show()['status'] == 'stopped')
+    assert cli('task', 'show', task)['assignee_id'] == worker
+    cli('task', 'unblock', task)
+    wait(lambda: any('task.unblocked' in prompt and task in prompt for prompt in prompts()))
+    assert show()['session_ref'] == session
+    assert [m['id'] for m in cli('member', 'list') if m['role_name'] == 'implementer'] == [worker]
+    member_call(worker, 'task.block', id=task, on='external', reason='Await second fixture')
+    wait(lambda: show()['status'] == 'stopped')
+    with db.transaction() as con:
+        con.execute("UPDATE harnesses SET healthy=0 WHERE id='fixture'")
+    cli('task', 'unblock', task)
+    wait(lambda: show()['status'] == 'failed')
+    assert any(e['member_id'] == worker and 'resume' in e['data']['reason'] for e in cli('events', '--type', 'member.failed'))

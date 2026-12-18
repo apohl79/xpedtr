@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def utc_now() -> str:
@@ -144,6 +144,22 @@ class Database:
                     connection.execute(f"ALTER TABLE {table}_upgrade RENAME TO {table}")
                     for index in indexes:
                         connection.execute(index[0])
+            if version < 10:
+                connection.execute(
+                    """WITH previous(member_id, task_id) AS (
+                           SELECT member_id, task_id FROM events
+                           WHERE type IN ('task.claimed','member.spawn_requested','task.transitioned')
+                           UNION ALL SELECT id, current_task_id FROM members
+                           UNION ALL SELECT assignee_id, id FROM tasks
+                           UNION ALL SELECT implementer_id, id FROM tasks
+                           UNION ALL SELECT reviewer_id, id FROM tasks
+                           UNION ALL SELECT verifier_id, id FROM tasks
+                       ) INSERT OR IGNORE INTO member_assignments(member_id,task_id)
+                       SELECT m.id,t.id FROM previous p JOIN members m ON m.id=p.member_id
+                       JOIN tasks t ON t.id=p.task_id AND t.factory_id=m.factory_id
+                       JOIN roles r ON r.id=m.role_id
+                       WHERE r.name IN ('implementer','reviewer','verifier','integrator')"""
+                )
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("foreign key violations prevent database migration")
             if version < 5:

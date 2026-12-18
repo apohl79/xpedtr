@@ -177,6 +177,14 @@ CREATE TABLE IF NOT EXISTS members (
     UNIQUE (factory_id, handle)
 );
 
+CREATE TABLE IF NOT EXISTS member_assignments (
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (member_id, task_id)
+);
+
+CREATE INDEX IF NOT EXISTS member_assignments_task ON member_assignments(task_id);
+
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     factory_id TEXT NOT NULL REFERENCES factories(id) ON DELETE CASCADE,

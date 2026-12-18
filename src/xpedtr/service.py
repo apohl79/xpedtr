@@ -16,6 +16,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
+from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
 from .conversations import conversations, direct_recipients
 from .db import Database, utc_now
 from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
@@ -1062,6 +1063,7 @@ class Service:
             values["tracker_json"] = _dump(values.pop("tracker"))
         with self.db.transaction() as connection:
             factory = self._factory(connection, factory_id)
+            was_available = "concurrency_cap" in values and assignment_slot_available(connection, factory["id"])
             assignments = ", ".join(f"{key} = ?" for key in values)
             try:
                 connection.execute(
@@ -1070,6 +1072,8 @@ class Service:
                 )
             except sqlite3.IntegrityError as error:
                 raise ServiceError("factory settings conflict with an existing factory") from error
+            if was_available and not assignment_slot_available(connection, factory["id"]):
+                patch = {**patch, "assignment_capacity_full": True}
             self._event(connection, factory["id"], actor, "factory.updated", data=patch)
             return self._factory_view(connection, connection.execute(
                 "SELECT * FROM factories WHERE id = ?", (factory["id"],)
@@ -2353,6 +2357,34 @@ class Service:
         ).fetchone() is None:
             raise ServiceError(f"repository does not belong to this factory: {repo_id}")
 
+    def _bind_worker(self, connection: sqlite3.Connection, factory: str, member: str, role: str | None, task: str) -> bool:
+        """Record a worker's task and report whether it consumed the final assignment slot."""
+        if role not in WORKER_ROLES:
+            return False
+        if connection.execute(
+            "SELECT 1 FROM member_assignments WHERE member_id=? AND task_id=?", (member, task)
+        ).fetchone():
+            return False
+        if connection.execute("SELECT 1 FROM member_assignments WHERE member_id=?", (member,)).fetchone():
+            raise ServiceError("this worker is bound to another task; spawn a worker for this task")
+        live_managed = connection.execute(
+            """SELECT 1 FROM members m WHERE m.id=? AND m.status NOT IN ('failed','stopped')
+               AND NOT EXISTS (SELECT 1 FROM events WHERE factory_id=m.factory_id AND member_id=m.id AND type='member.attached')""",
+            (member,),
+        ).fetchone()
+        if live_managed and not assignment_slot_available(connection, factory):
+            raise ServiceError("factory concurrency cap reached")
+        connection.execute("INSERT INTO member_assignments(member_id,task_id) VALUES (?,?)", (member, task))
+        return bool(live_managed) and not assignment_slot_available(connection, factory)
+
+    def _check_gate_separation(self, connection: sqlite3.Connection, task: sqlite3.Row, member: str) -> None:
+        other = {"review": "verify", "verify": "review"}.get(task["stage"])
+        if other and (member == task["reviewer_id" if other == "review" else "verifier_id"] or connection.execute(
+            """SELECT 1 FROM events WHERE factory_id=? AND task_id=? AND member_id=? AND type='task.transitioned'
+               AND json_extract(data_json,'$.from')=? LIMIT 1""", (task["factory_id"], task["id"], member, other),
+        ).fetchone()):
+            raise ServiceError("review and verification must be performed by different members")
+
     def task_claim(
         self,
         data: dict[str, Any],
@@ -2362,16 +2394,19 @@ class Service:
         actor: str = "user",
         spawn_assignment: bool = False,
         assigned_by: str | None = None,
+        reuse_assignment: bool = False,
         **_: Any,
     ) -> dict[str, Any]:
         task_id = data.get("id")
         target_member = data.get("member_id") or member_id
         if not task_id or not target_member:
             raise ServiceError("task id and member id are required")
+        if member_id and member_id != target_member:
+            assigned_by = member_id
         with self.db.transaction() as connection:
             factory = self._factory(connection, factory_id)
             member = connection.execute(
-                """SELECT r.stages_json,r.permissions_json FROM members m LEFT JOIN roles r ON r.id=m.role_id
+                """SELECT r.name AS role_name,r.stages_json,r.permissions_json,m.status,m.current_task_id FROM members m LEFT JOIN roles r ON r.id=m.role_id
                    WHERE m.id = ? AND m.factory_id = ?""",
                 (target_member, factory["id"]),
             ).fetchone()
@@ -2388,7 +2423,13 @@ class Service:
             if task["state"] not in {"ready", "in_progress"}:
                 raise ServiceError("task must be ready or in progress before it can be claimed")
             if task["assignee_id"] and task["assignee_id"] != target_member:
-                raise ServiceError("task is already assigned to another member")
+                if not assigned_by or task["assignee_id"] != assigned_by or not connection.execute(
+                    "SELECT 1 FROM members m JOIN roles r ON r.id=m.role_id WHERE m.id=? AND r.name='team-lead'",
+                    (assigned_by,),
+                ).fetchone():
+                    raise ServiceError("task is already assigned to another member")
+                connection.execute("UPDATE members SET current_task_id=NULL WHERE id=? AND current_task_id=?",
+                                   (assigned_by, task_id))
             if task["stage"] == "implement" and task["implementer_id"] and task["implementer_id"] != target_member:
                 raise ServiceError("task already has a different implementer")
             if task["stage"] == "implement":
@@ -2412,6 +2453,7 @@ class Service:
             independent = task["stage"] in {"review", "verify"} or _load(stage_gates["gates_json"], {}).get("independent_member")
             if independent and target_member == task["implementer_id"]:
                 raise ServiceError("review or verification must be performed by a member other than the implementer")
+            self._check_gate_separation(connection, task, target_member)
             reworking = task["stage"] == "implement" and task["implementer_id"] == target_member
             if task["stage"] not in {"ready", "plan"} and not reworking and not _can_own_stage(member, task["stage"]):
                 raise ServiceError(f"assignee role may not own stage: {task['stage']}")
@@ -2427,6 +2469,10 @@ class Service:
                 raise ServiceError(
                     f"task dependency is not done: {unfinished_dependency['depends_on_id']}"
                 )
+            filled_slot = self._bind_worker(connection, factory["id"], target_member, member["role_name"], task_id)
+            if reuse_assignment and task["assignee_id"] == target_member and member["current_task_id"] == task_id:
+                if member["status"] not in {"stopped", "failed"}:
+                    return self._task_view(connection, task)
             connection.execute(
                 """
                 UPDATE tasks SET assignee_id = ?,
@@ -2436,6 +2482,9 @@ class Service:
                 (target_member, target_member, utc_now(), task_id),
             )
             connection.execute("UPDATE members SET current_task_id=? WHERE id=?", (task_id, target_member))
+            claim_data = {"spawn_assignment": True} if spawn_assignment else {"assigned_by": assigned_by} if assigned_by else {}
+            if filled_slot:
+                claim_data["assignment_capacity_full"] = True
             self._event(
                 connection,
                 factory["id"],
@@ -2443,7 +2492,7 @@ class Service:
                 "task.claimed",
                 task_id=task_id,
                 member_id=target_member,
-                data={"spawn_assignment": True} if spawn_assignment else {"assigned_by": assigned_by} if assigned_by else None,
+                data=claim_data,
             )
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
@@ -2536,11 +2585,14 @@ class Service:
                 raise ServiceError(f"task not found: {task_id}")
             if actor_member:
                 actor_row = connection.execute(
-                    "SELECT id FROM members WHERE id = ? AND factory_id = ?",
+                    "SELECT r.name FROM members m LEFT JOIN roles r ON r.id=m.role_id WHERE m.id=? AND m.factory_id=?",
                     (actor_member, factory["id"]),
                 ).fetchone()
                 if actor_row is None:
                     raise ServiceError("transition actor must be a member of this factory")
+                if self._bind_worker(connection, factory["id"], actor_member, actor_row["name"], task_id):
+                    self._event(connection, factory["id"], actor, "member.assignment_bound", task_id=task_id,
+                                member_id=actor_member, data={"assignment_capacity_full": True})
             if target in {"blocked", "waiting_user"}:
                 raise ServiceError("use task.block with the condition and reason for waiting")
             if target == "backlog" or task["state"] == "backlog":
@@ -2601,6 +2653,7 @@ class Service:
                         raise ServiceError("an independent reviewer member is required to pass the gate")
                     if actor_member == task["implementer_id"]:
                         raise ServiceError("review or verification must be performed by a member other than the implementer")
+                    self._check_gate_separation(connection, task, actor_member)
                     if returning and connection.execute(
                         "SELECT 1 FROM findings WHERE task_id = ? AND member_id = ? LIMIT 1",
                         (task_id, actor_member),
@@ -2818,8 +2871,12 @@ class Service:
                 SELECT m.id, m.factory_id, m.handle, m.role_id, r.name AS role_name,
                     r.version AS role_version, m.model_id, m.harness_id, h.id AS harness_name,
                     m.session_ref, m.native_session_ref, m.status, m.current_task_id,
+                    t.id AS assignment_task_id, t.title AS assignment_title,
                     m.spawned_by, m.created_at, m.updated_at
                 FROM members m
+                LEFT JOIN tasks t ON t.id=COALESCE(
+                    (SELECT a.task_id FROM member_assignments a WHERE a.member_id=m.id AND a.task_id=m.current_task_id),
+                    (SELECT a.task_id FROM member_assignments a WHERE a.member_id=m.id ORDER BY a.rowid DESC LIMIT 1))
                 LEFT JOIN roles r ON r.id = m.role_id
                 LEFT JOIN harnesses h ON h.id = m.harness_id
                 WHERE m.factory_id = ? ORDER BY m.created_at, m.handle
@@ -2862,15 +2919,57 @@ class Service:
                 raise ServiceError(f"role not found: {role_name}")
             if factory["status"] != "active":
                 raise ServiceError(f"factory is {factory['status']}; resume it before spawning members")
-            running_statuses = ("starting", "idle", "busy", "blocked")
-            factory_running = connection.execute(
-                f"""
-                SELECT COUNT(*) FROM members
-                WHERE factory_id = ? AND status IN ({','.join('?' for _ in running_statuses)})
-                """,
-                (factory["id"], *running_statuses),
-            ).fetchone()[0]
-            if factory_running >= factory["concurrency_cap"]:
+            task_id = data.get("task")
+            if task_id and not connection.execute(
+                "SELECT 1 FROM tasks WHERE id=? AND factory_id=?", (task_id, factory["id"])
+            ).fetchone():
+                raise ServiceError(f"task not found: {task_id}")
+            if task_id and role_name in WORKER_ROLES:
+                existing = connection.execute(
+                    """SELECT m.* FROM member_assignments a JOIN members m ON m.id=a.member_id
+                       JOIN roles r ON r.id=m.role_id JOIN tasks t ON t.id=a.task_id
+                       WHERE m.factory_id=? AND r.name=? AND a.task_id=? AND NOT EXISTS (
+                           SELECT 1 FROM events e WHERE e.factory_id=m.factory_id AND e.member_id=m.id AND e.type='member.attached')
+                       ORDER BY m.id IS t.assignee_id DESC, m.id IS t.implementer_id DESC,
+                                m.id IS t.reviewer_id DESC, m.id IS t.verifier_id DESC, m.rowid LIMIT 1""",
+                    (factory["id"], role_name, task_id),
+                ).fetchone()
+                if existing:
+                    for key, column in (("harness", "harness_id"), ("model", "model_id"), ("handle", "handle")):
+                        if data.get(key) and data[key] != existing[column]:
+                            raise ServiceError(f"existing assignment has a different {key}")
+                    if existing["status"] in {"stopped", "failed"}:
+                        if not assignment_slot_available(connection, factory["id"]):
+                            raise ServiceError("factory concurrency cap reached")
+                        if not connection.execute(
+                            """SELECT 1 FROM harnesses WHERE id=? AND installed=1 AND healthy=1
+                               AND json_extract(supports_json,'$.native_resume_verified')=1""", (existing["harness_id"],),
+                        ).fetchone():
+                            raise ServiceError("assignment harness is unavailable or lacks verified native continuation")
+                        if existing["model_id"]:
+                            model = connection.execute("SELECT * FROM models WHERE id=?", (existing["model_id"],)).fetchone()
+                            if model is None or model["harness_id"] != existing["harness_id"]:
+                                raise ServiceError("the selected model does not belong to this harness")
+                            decision = evaluate_model(_load(factory["policy_json"], {}), model["id"], model["cost_class"])
+                            if decision.outcome != "allow":
+                                raise ServiceError(decision.reason)
+                            if automatic and model["cost_class"] == "metered":
+                                raise ServiceError("automatic dispatch does not launch metered models")
+                        if not existing["session_ref"] and connection.execute(
+                            "SELECT 1 FROM events WHERE member_id=? AND type='member.launch_attempted' LIMIT 1",
+                            (existing["id"],),
+                        ).fetchone():
+                            raise ServiceError("member launch outcome is ambiguous; session reference was not persisted")
+                        if existing["status"] == "failed":
+                            connection.execute("UPDATE members SET status='stopped',updated_at=? WHERE id=?",
+                                               (utc_now(), existing["id"]))
+                    self.task_claim({"id": task_id, "member_id": existing["id"]}, factory_id=factory["id"],
+                                    actor=actor, assigned_by=member_id, reuse_assignment=True)
+                    return self.member_show({"id": existing["id"]}, factory_id=factory["id"])
+                capacity = assignment_slot_available(connection, factory["id"])
+            else:
+                capacity = member_slot_available(connection, factory["id"], role_name)
+            if not capacity:
                 raise ServiceError("factory concurrency cap reached")
             selected_model = connection.execute(
                 "SELECT model_id FROM factory_models WHERE factory_id = ? AND role_name = ?",
@@ -2973,13 +3072,6 @@ class Service:
             new_member_id = _id("mem")
             raw_token = secrets.token_urlsafe(32)
             token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-            task_id = data.get("task")
-            if task_id:
-                task = connection.execute(
-                    "SELECT id FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])
-                ).fetchone()
-                if task is None:
-                    raise ServiceError(f"task not found: {task_id}")
             connection.execute(
                 """
                 INSERT INTO members(
@@ -3010,9 +3102,9 @@ class Service:
                 """,
                 (_id("run"), factory["id"], new_member_id, harness_id, model_id, f"{role_name}@{role['version']}", task_id, utc_now()),
             )
-            if member_id and task_id:
+            if task_id:
                 self.task_claim({"id": task_id, "member_id": new_member_id}, factory_id=factory["id"],
-                                actor=actor, spawn_assignment=True)
+                                actor=actor, assigned_by=member_id, spawn_assignment=True)
             self._event(
                 connection,
                 factory["id"],
@@ -3022,16 +3114,7 @@ class Service:
                 task_id=task_id,
                 data={"handle": handle, "role": role_name, "harness": harness_id, "model": model_id},
             )
-            row = connection.execute(
-                """
-                SELECT m.id, m.factory_id, m.handle, r.name AS role_name, r.version AS role_version,
-                    m.model_id, m.harness_id, m.status, m.current_task_id, m.session_ref,
-                    m.native_session_ref, m.created_at, m.updated_at
-                FROM members m JOIN roles r ON r.id = m.role_id WHERE m.id = ?
-                """,
-                (new_member_id,),
-            ).fetchone()
-            result = dict(row)
+            result = self.member_show({"id": new_member_id}, factory_id=factory["id"])
             result["member_token"] = raw_token
             return result
 

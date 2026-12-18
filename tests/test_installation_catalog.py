@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from xpedtr.client import Client
-from xpedtr.db import Database
+from xpedtr.db import SCHEMA_VERSION, Database
 from xpedtr.service import Service, ServiceError
 
 
@@ -110,7 +110,7 @@ def test_schema_v1_migrates_existing_roles(tmp_path):
                VALUES ('old', NULL, 'legacy', 1, 'legacy instructions', '[]', NULL, '[]', 'old', 1, 'old')"""
         )
     service = Service(Database(path))
-    assert service.db.health()["schema_version"] == 9
+    assert service.db.health()["schema_version"] == SCHEMA_VERSION
     role = next(role for role in service.execute("role.defaults") if role["name"] == "legacy")
     assert role["instructions"] == "legacy instructions" and role["permission_mode"] is None
 

@@ -15,6 +15,7 @@ from typing import Any
 
 from .acp import ACPClient, ACPError
 from .blockers import finish_review
+from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
@@ -165,6 +166,9 @@ class Scheduler:
                     """
                     SELECT m.id FROM members m JOIN factories f ON f.id = m.factory_id
                     WHERE f.status = 'active' AND m.status = 'stopped'
+                      AND (NOT EXISTS (SELECT 1 FROM member_assignments a WHERE a.member_id=m.id)
+                           OR EXISTS (SELECT 1 FROM tasks t WHERE t.assignee_id=m.id AND t.state IN ('ready','in_progress'))
+                           OR EXISTS (SELECT 1 FROM messages msg WHERE msg.to_member_id=m.id AND msg.delivered_at IS NULL))
                       AND NOT EXISTS (
                           SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached'
                       )
@@ -191,11 +195,14 @@ class Scheduler:
         with self.db.transaction() as connection:
             member = connection.execute(
                 """
-                SELECT m.factory_id, f.concurrency_cap, r.name AS role_name
+                SELECT m.id, m.factory_id, r.name AS role_name, h.installed AND h.healthy
+                       AND json_extract(h.supports_json, '$.native_resume_verified')=1 AS resumable,
+                       EXISTS (SELECT 1 FROM member_assignments a WHERE a.member_id=m.id) AS bound
                 FROM members m JOIN factories f ON f.id = m.factory_id
                 JOIN harnesses h ON h.id = m.harness_id JOIN roles r ON r.id=m.role_id
                 WHERE m.id = ? AND m.status = 'stopped' AND f.status = 'active'
-                  AND m.session_ref IS NOT NULL AND m.session_ref <> ''
+                  AND (COALESCE(m.session_ref, '') <> '' OR (EXISTS (SELECT 1 FROM member_assignments a WHERE a.member_id=m.id)
+                       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.launch_attempted')))
                   AND NOT EXISTS (
                       SELECT 1 FROM members live JOIN roles r ON r.id = live.role_id
                       WHERE r.name = 'supervisor' AND live.factory_id = m.factory_id
@@ -204,8 +211,6 @@ class Scheduler:
                         AND m.role_id IN (SELECT id FROM roles WHERE name = 'supervisor')
                         AND NOT EXISTS (SELECT 1 FROM events WHERE member_id = live.id AND type = 'member.attached')
                   )
-                  AND h.installed = 1 AND h.healthy = 1
-                  AND json_extract(h.supports_json, '$.native_resume_verified') = 1
                 """, (member_id,)
             ).fetchone()
             if member is None:
@@ -237,17 +242,42 @@ class Scheduler:
             ).fetchone()
             if pending is None and (member["role_name"] != "supervisor" or not self._review(connection, member["factory_id"], member_id)):
                 return
-            statuses = "('starting', 'idle', 'busy', 'blocked')"
-            factory_count = connection.execute(
-                f"SELECT COUNT(*) FROM members WHERE factory_id = ? AND status IN {statuses}",
-                (member["factory_id"],),
-            ).fetchone()[0]
-            if factory_count >= member["concurrency_cap"]:
+            if not member["resumable"]:
+                if member["bound"]:
+                    connection.execute("UPDATE members SET status='failed', updated_at=? WHERE id=?", (utc_now(), member_id))
+                    self._event(connection, member, "member.failed", {"reason": "Pinned harness unavailable for assignment resume"})
+                return
+            if member["bound"]:
+                if not assignment_slot_available(connection, member["factory_id"]):
+                    return
+            elif not member_slot_available(connection, member["factory_id"], member["role_name"]):
                 return
             connection.execute(
                 "UPDATE members SET status = 'starting', updated_at = ? WHERE id = ? AND status = 'stopped'",
                 (utc_now(), member_id),
             )
+
+            if member["bound"] and not assignment_slot_available(connection, member["factory_id"]):
+                self._event(connection, {"factory_id": member["factory_id"], "id": member_id},
+                            "member.assignment_resumed", {"assignment_capacity_full": True})
+
+    def _retire_assignment(self, member: dict[str, Any]) -> bool:
+        if member["role_name"] not in WORKER_ROLES:
+            return False
+        with self.db.transaction() as connection:
+            now = utc_now()
+            changed = connection.execute(
+                """UPDATE members SET status='stopped', token_hash=NULL, updated_at=? WHERE id=? AND status='idle'
+                   AND EXISTS (SELECT 1 FROM member_assignments a WHERE a.member_id=members.id)
+                   AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.assignee_id=members.id AND t.state IN ('ready','in_progress'))
+                   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_member_id=members.id AND m.delivered_at IS NULL)""",
+                (now, member["id"]),
+            ).rowcount
+            if changed:
+                connection.execute("UPDATE runs SET ended_at=?, exit_reason='assignment_inactive' WHERE member_id=? AND ended_at IS NULL",
+                                   (now, member["id"]))
+                self._event(connection, member, "member.stopped", {"reason": "assignment_inactive"})
+            return bool(changed)
 
     def _workspace_config(self, member_id: str) -> tuple[str, str, list[dict[str, str]]] | None:
         with self.db.connect() as connection:
@@ -451,7 +481,7 @@ class Scheduler:
                         AND json_extract(e.data_json, '$.spawn_assignment') IS NOT 1)
                     OR (e.type = 'scheduler.ready_work' AND e.member_id = ? AND {UNOWNED_WORK}
                         AND NOT EXISTS (SELECT 1 FROM events change WHERE change.task_id = t.id
-                            AND change.id > e.id AND change.type IN ('task.transitioned','task.blocked','task.unblocked','scheduler.ready_work')))
+                            AND change.id > e.id AND change.type IN ('task.transitioned','task.blocked','task.unblocked','scheduler.ready_work','scheduler.assignment_queued')))
                     OR (e.type='task.blocked' AND ?='team-lead' AND t.state='blocked' AND t.blocked_on='member'
                         AND json_extract(e.data_json,'$.on')='member'
                         AND NOT EXISTS (SELECT 1 FROM events newer WHERE newer.task_id=t.id AND newer.id>e.id
@@ -542,8 +572,8 @@ class Scheduler:
                         "integrate": "Assign an authorized integrator; do not assume merge or push permission.",
                     }.get(stage, "Select a member with the permissions required for this configured stage.")
                     prompt += (f"\nCoordinate the unowned {stage} stage. {direction} Stage gates: {task['gates_json']}. "
-                               "Use task.claim(id, assignee=<member id>) for an available member, or member.spawn(role, task). "
-                               "Do not repeat finished stages or pass an independent gate yourself. If assignment cannot "
+                               "Use member.spawn(role, task) for a task-specific worker; rework resumes the original role session. "
+                               "At capacity, leave the handoff pending, not blocked; you remain accountable until pickup. Do not repeat finished stages or pass an independent gate yourself. If assignment otherwise cannot "
                                "proceed, record the concrete blocker and notify the supervisor with message.send.")
                 if len(member["repositories"]) > 1:
                     prompt += "\nRepository worktrees (repository id to path): " + json.dumps(member["repositories"])
@@ -884,6 +914,8 @@ class Scheduler:
                         self._finish_item(member, item[0], item[1])
                         self._set_status(member_id, "idle", ("busy",))
                         continue
+                    if item is None and self._retire_assignment(member):
+                        return
                 await asyncio.sleep(self.poll_interval)
         except asyncio.CancelledError:
             raise

@@ -105,8 +105,8 @@ def test_member_spawn_with_task_enforces_assignment_attribution_and_atomicity(fa
     assert worker['current_task_id'] == task
     assert service.task_show({'id': task}, factory_id=fid)['assignee_id'] == worker['id']
     assert [(e['actor'], e['member_id']) for e in events(service, 'task.claimed')] == [(lead['id'], worker['id'])]
-    with pytest.raises(ServiceError, match='already assigned'):
-        service.execute_member(lead['member_token'], 'member.spawn', request)
+    assert service.execute_member(lead['member_token'], 'member.spawn', request)['id'] == worker['id']
+    assert len(events(service, 'task.claimed')) == 1
     assert len(service.member_list({}, factory_id=fid)) == 2
     service.role_create({'name': 'requester', 'instructions': 'Request members',
                          'permissions': ['member.spawn']}, factory_id=fid)

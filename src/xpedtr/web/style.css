@@ -168,6 +168,12 @@ details.instructions > div { white-space:pre-wrap; margin-top:10px; padding:12px
 .catalog .empty { grid-column:1/-1; }
 .catalog .grid2 { grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr)); }
 .catalog .actions { padding-top:10px; border-top:1px solid var(--line); }
+.roster-task { display:grid; justify-items:start; gap:3px; margin:10px 0; }
+.roster-task-link { background:none; padding:0; border:0; color:var(--accent); text-align:left; overflow-wrap:anywhere; }
+.roster-task-link:hover { text-decoration:underline; }
+.roster-history { margin-top:28px; border-top:1px solid var(--line); }
+.roster-history > summary { cursor:pointer; padding:14px 0; font-weight:650; }
+.roster .chip.status.blocked::before { background:var(--blocked); }
 .role-library { border-block:1px solid var(--line); }
 .role-entry + .role-entry { border-top:1px solid var(--line); }
 .role-entry > summary { display:grid; grid-template-columns:12px minmax(0,1fr) minmax(0,1fr); align-items:center; gap:12px; padding:14px 12px; cursor:pointer; }

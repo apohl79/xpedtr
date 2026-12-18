@@ -347,14 +347,30 @@ async function renderConversations() {
   if (updated) updated.scrollTop = samePage && !bottom ? scroll : updated.scrollHeight;
 }
 function team() {
-  const inactive = member => ["failed", "stopped"].includes(member.status);
-  const shown = state.showInactive ? state.members : state.members.filter(member => !inactive(member));
-  const hidden = state.members.filter(inactive).length;
-  const toggle = hidden ? button(state.showInactive ? "Hide stopped and failed" : `Show stopped and failed (${hidden})`, "toggle-inactive") : "";
-  return `${heading("team", "Team roster", toggle, shown.length)}<div class="catalog roster">${shown.length ? shown.map(member => {
+  const coordinators = [], workers = [], history = [];
+  const tasks = new Map(state.tasks.map(task => [task.id, task]));
+  for (const member of state.members) {
+    const past = ["stopped", "failed"].includes(member.status);
+    const coordinator = ["supervisor", "team-lead"].includes(member.role_name);
+    const taskId = member.current_task_id || member.assignment_task_id;
+    const task = tasks.get(taskId);
+    const title = task?.title || (taskId === member.assignment_task_id && member.assignment_title) || taskId;
+    const waiting = task?.assignee_id === member.id && ["blocked", "waiting_user"].includes(task.state);
+    const status = { idle: "Idle", busy: "Busy", starting: "Starting", blocked: "Waiting", stopped: "Stopped", failed: "Failed" }[member.status] || member.status;
+    const role = member.role_name ? [member.role_name, member.role_version].filter(Boolean).join("@") : "Unknown role";
+    const target = `data-id="${esc(member.id)}"`;
+    const controls = member.native_session_ref ? button("Open session", "launch-member", target) + button("Terminal", "terminal-member", target) + button("Resume command", "open-member", target) : "";
     const last = state.events.find(event => event.member_id === member.id);
-    return `<article class="card"><div class="row"><h3><span class="avatar" aria-hidden="true">${esc(member.handle.slice(0, 2).toUpperCase())}</span>@${esc(member.handle)}</h3><span class="chip status ${esc(member.status)}">${esc(member.status)}</span></div>${facts([["Role", `${member.role_name}@${member.role_version}`], ["Harness", member.harness_id || "Not assigned"], ["Model", member.model_id || "Harness default"], ["Current task", member.current_task_id || "None"], ["Last event", last?.type || "None"]])}<div class="actions">${member.native_session_ref ? button("Open session", "launch-member", `data-id="${esc(member.id)}"`) + button("Terminal", "terminal-member", `data-id="${esc(member.id)}"`) + button("Resume command", "open-member", `data-id="${esc(member.id)}"`) : ""}${!inactive(member) ? button("Stop", "stop-member", `data-id="${esc(member.id)}"`) : ""}</div></article>`;
-  }).join("") : `<p class="empty">No active members.</p>`}</div>`;
+    const card = `<article class="card"><div class="row"><h3>@${esc(member.handle)}</h3><span class="chip status ${esc(member.status)}">${esc(status)}</span></div>
+      ${taskId ? `<div class="roster-task"><small>Session task${waiting ? (task.state === "waiting_user" ? " · Waiting for user" : " · Blocked") : ""}</small><button type="button" class="roster-task-link" aria-haspopup="dialog" data-action="task-detail" data-id="${esc(taskId)}">${esc(title)}</button></div>` : (!coordinator ? `<p class="muted">No assigned task</p>` : "")}
+      ${facts([["Role", role], ["Harness", member.harness_id || "Not assigned"], ["Model", member.model_id || "Harness default"], ["Last event", last?.type || "None"]])}
+      ${controls || !past ? `<div class="actions">${controls}${past ? "" : button("Stop", "stop-member", target)}</div>` : ""}</article>`;
+    (past ? history : coordinator ? coordinators : workers).push(card);
+  }
+  const grid = (cards, empty) => `<div class="catalog roster">${cards.join("") || `<p class="empty">${empty}</p>`}</div>`;
+  return heading("team", "Coordinators", "", coordinators.length) + grid(coordinators, "No active coordinators.")
+    + heading("roles", "Task workers", "", workers.length) + grid(workers, "No active task workers.")
+    + (history.length ? `<details class="roster-history" data-detail="session-history"><summary>Past sessions <small class="badge">${history.length}</small></summary>${grid(history, "")}</details>` : "");
 }
 function activity() {
   const types = [...new Set(state.events.map(event => event.type))].sort();
@@ -471,8 +487,6 @@ async function action(name, element) {
   } else if (name === "retry-bootstrap") {
     await api("factory.bootstrap.retry");
     await refresh();
-  } else if (name === "toggle-inactive") {
-    state.showInactive = !state.showInactive; await renderView();
   } else if (name === "restart-supervisor") {
     await api("factory.supervisor.restart"); await refresh();
   } else if (name === "new-factory") {
