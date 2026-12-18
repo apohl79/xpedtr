@@ -111,6 +111,133 @@ def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session
     asyncio.run(scenario())
 
 
+def test_host_cap_limits_turns_across_factories_without_blocking_supervisor_restart(tmp_path, monkeypatch):
+    repo = make_repository(tmp_path / "source")
+    log = tmp_path / "acp.log"
+    monkeypatch.setenv("MOCK_ACP_LOG", str(log))
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        service.installation_update({"patch": {"host_concurrency_cap": 1}})
+        with service.db.transaction() as con:
+            con.execute(
+                """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                    VALUES ('fixture', 'acp', ?, ?, '["MOCK_ACP_LOG"]', '{"native_resume_verified":true}',
+                            '{}', 0, 1, 1, 'now', 'now')""",
+                (sys.executable, json.dumps([str(FIXTURE)])),
+            )
+        factories = [service.factory_create({
+            "name": name, "repos": [str(repo)], "worktree_root": str(tmp_path / name),
+            "bootstrap_supervisor": name == "alpha",
+        }) for name in ("alpha", "beta")]
+        alpha, beta = (f["id"] for f in factories)
+        supervisor = factories[0]["bootstrap"]["member_id"]
+        first, second = (service.member_spawn({"role": "implementer"}, factory_id=f)["id"] for f in (alpha, beta))
+        hold, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        overlap = []
+
+        async def permission(member_id, request):
+            if hold.is_set() and member_id == first:
+                entered.set()
+                await release.wait()
+            elif entered.is_set() and not release.is_set():
+                overlap.append(member_id)
+            return "yes"
+
+        def bootstrapped():
+            with service.db.connect() as con:
+                return con.execute(
+                    "SELECT COUNT(DISTINCT member_id) FROM events WHERE type='scheduler.prompt_completed'"
+                ).fetchone()[0] == 3
+
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", permission=permission, poll_interval=0.01)
+        await scheduler.start()
+        try:
+            await eventually(bootstrapped)
+            original = service.member_show({"id": supervisor}, factory_id=alpha)["session_ref"]
+            hold.set()
+            service.message_send({"to": first, "body": "Hold the only turn"}, factory_id=alpha)
+            await asyncio.wait_for(entered.wait(), 4)
+            queued = service.message_send({"to": second, "body": "Wait for capacity"}, factory_id=beta)
+            replaced = service.factory_supervisor_restart({}, factory_id=alpha)["bootstrap"]["member_id"]
+            await eventually(lambda: service.member_show({"id": replaced}, factory_id=alpha)["status"] == "idle")
+            assert service.member_show({"id": replaced}, factory_id=alpha)["session_ref"] == original
+            assert "session/load" in log.read_text().splitlines()
+
+            def delivered():
+                return next(m["delivered_at"] for m in service.message_list({}, factory_id=beta) if m["id"] == queued["id"])
+
+            assert not delivered()
+            release.set()
+            await eventually(delivered)
+            assert not overlap
+        finally:
+            release.set()
+            await scheduler.close()
+
+    asyncio.run(scenario())
+
+
+def test_host_cap_serializes_fresh_cli_ready_turns(tmp_path):
+    repo = make_repository(tmp_path / "source")
+    script = tmp_path / "codex_fixture.py"
+    script.write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "home = Path(__file__).parent\n"
+        "if 'resume' in sys.argv:\n"
+        "    session = sys.argv[-3]\n"
+        "else:\n"
+        "    assert sys.argv[-1].endswith('single word READY.')\n"
+        "    session = str(os.getpid())\n"
+        "    with (home / 'opening').open('x'):\n"
+        "        (home / ('ready-' + session)).touch()\n"
+        "        while not (home / 'release').exists(): time.sleep(0.01)\n"
+        "    (home / 'opening').unlink()\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': session}))\n"
+        "print(json.dumps({'type': 'turn.completed'}))\n"
+    )
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        service.installation_update({"patch": {"host_concurrency_cap": 1}})
+        factory = service.factory_create({"name": "cli", "repos": [str(repo)], "bootstrap_supervisor": False,
+                                          "worktree_root": str(tmp_path / "trees")})
+        with service.db.transaction() as con:
+            con.execute(
+                """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                    VALUES ('fixture', 'cli-codex', ?, ?, '[]', '{"native_resume_verified":true}',
+                            '{}', 0, 1, 1, 'now', 'now')""",
+                (sys.executable, json.dumps([str(script)])),
+            )
+            con.execute("""UPDATE harnesses SET native_resume_template='fixture resume {session}',
+                           supports_json=json_set(supports_json,'$.native_resume',1) WHERE id='fixture'""")
+        members = [service.member_spawn({"role": "implementer", "harness": "fixture"}, factory_id=factory["id"])["id"]
+                   for _ in range(2)]
+
+        def rows():
+            return [service.member_show({"id": member}, factory_id=factory["id"]) for member in members]
+
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+        await scheduler.start()
+        try:
+            await eventually(lambda: any(tmp_path.glob("ready-*")))
+            assert sorted(row["status"] for row in rows()) == ["busy", "starting"]
+            service.factory_attach({"harness": "fixture", "session_id": "external"}, factory_id=factory["id"])
+            (tmp_path / "release").touch()
+            await eventually(lambda: all(row["native_session_ref"] for row in rows()))
+            assert {row["native_session_ref"] for row in rows()} == {p.name[6:] for p in tmp_path.glob("ready-*")}
+            assert len(list(tmp_path.glob("ready-*"))) == 2
+        finally:
+            await scheduler.close()
+
+    asyncio.run(scenario())
+
+
 def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
     log = tmp_path / "acp.log"
     prompt_log = tmp_path / "prompts.log"
@@ -382,7 +509,9 @@ def test_stopped_wake_requires_new_targeted_work_capacity_and_session(tmp_path):
         connection.execute("UPDATE factories SET concurrency_cap = 2 WHERE id = ?", (factory_id,))
         connection.execute("UPDATE installation_settings SET value_json = '1' WHERE key = 'host_concurrency_cap'")
     scheduler._wake_stopped(member_id)
-    assert status() == "stopped"
+    assert status() == "starting"
+    service.member_stop({"id": member_id}, factory_id=factory_id)
+    service.message_send({"to": member_id, "body": "resume again"}, factory_id=factory_id)
     service.member_stop({"id": other["id"]}, factory_id=factory_id)
     with service.db.transaction() as connection:
         connection.execute("UPDATE harnesses SET healthy = 0 WHERE id = 'fixture'")

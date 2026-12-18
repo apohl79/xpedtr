@@ -242,14 +242,7 @@ class Scheduler:
                 f"SELECT COUNT(*) FROM members WHERE factory_id = ? AND status IN {statuses}",
                 (member["factory_id"],),
             ).fetchone()[0]
-            host_count = connection.execute(
-                f"SELECT COUNT(*) FROM members WHERE status IN {statuses}"
-            ).fetchone()[0]
-            setting = connection.execute(
-                "SELECT value_json FROM installation_settings WHERE key = 'host_concurrency_cap'"
-            ).fetchone()
-            host_cap = json.loads(setting["value_json"]) if setting else 8
-            if factory_count >= member["concurrency_cap"] or host_count >= host_cap:
+            if factory_count >= member["concurrency_cap"]:
                 return
             connection.execute(
                 "UPDATE members SET status = 'starting', updated_at = ? WHERE id = ? AND status = 'stopped'",
@@ -645,6 +638,14 @@ class Scheduler:
 
     def _set_status(self, member_id: str, status: str, allowed: tuple[str, ...]) -> bool:
         with self.db.transaction() as connection:
+            if status == "busy" and connection.execute(
+                """SELECT COUNT(*) >= COALESCE((SELECT CAST(value_json AS INTEGER)
+                   FROM installation_settings WHERE key='host_concurrency_cap'), 8)
+                   FROM members m WHERE m.status='busy' AND NOT EXISTS (
+                       SELECT 1 FROM events e WHERE e.factory_id=m.factory_id
+                         AND e.type='member.attached' AND e.member_id=m.id)"""
+            ).fetchone()[0]:
+                return False
             result = connection.execute(
                 f"""
                 UPDATE members SET status = ?, updated_at = ?
@@ -799,6 +800,18 @@ class Scheduler:
                     env_allowlist=json.loads(member["env_allowlist_json"]),
                     permission=permission, update=update, observe=transcript.observe,
                 )
+            opening_status = "starting"
+            if isinstance(client, CLIHarness) and not member["session_ref"]:
+                # A fresh CLI session needs a real model turn to obtain its native ID.
+                while not self._set_status(member_id, "busy", ("starting",)):
+                    with self.db.connect() as connection:
+                        if not connection.execute(
+                            """SELECT 1 FROM members m JOIN factories f ON f.id=m.factory_id
+                               WHERE m.id=? AND m.status='starting' AND f.status!='archived'""", (member_id,)
+                        ).fetchone():
+                            return
+                    await asyncio.sleep(self.poll_interval)
+                opening_status = "busy"
             self.clients[member_id] = client
             with self.db.transaction() as connection:
                 self._event(connection, member, "member.launch_attempted", {})
@@ -819,9 +832,9 @@ class Scheduler:
                 result = connection.execute(
                     """
                     UPDATE members SET session_ref = ?, status = 'idle', updated_at = ?
-                    WHERE id = ? AND status = 'starting' AND token_hash = ?
+                    WHERE id = ? AND status = ? AND token_hash = ?
                     """,
-                    (session, utc_now(), member_id, hashlib.sha256(token.encode()).hexdigest()),
+                    (session, utc_now(), member_id, opening_status, hashlib.sha256(token.encode()).hexdigest()),
                 )
                 if result.rowcount != 1:
                     return

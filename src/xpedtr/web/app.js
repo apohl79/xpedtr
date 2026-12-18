@@ -564,7 +564,7 @@ async function action(name, element) {
     const stages = settings.default_stages.map(stage => Array.isArray(stage) ? { name: stage[0], gates: stage[1] } : stage);
     const mode = `<label>Permission mode<select name="permission_mode">${["yolo", "guarded", "ask"].map(option => `<option ${settings.permission_mode === option ? "selected" : ""}>${option}</option>`).join("")}</select></label>`;
     const theme = `<label>Default theme<select name="ui_theme">${["system", "dark", "light"].map(option => `<option ${settings.ui_theme === option ? "selected" : ""}>${option}</option>`).join("")}</select></label>`;
-    openDialog("Installation settings", mode + numberSelect("Members running at once, all factories", "host_concurrency_cap", settings.host_concurrency_cap, 32) + theme + `<h3>Default pipeline</h3>${stageEditor(stages)}`, form => api("installation.update", { patch: { permission_mode: form.get("permission_mode"), host_concurrency_cap: Number(form.get("host_concurrency_cap")), ui_theme: form.get("ui_theme"), default_stages: readStages() } }, null));
+    openDialog("Installation settings", mode + numberSelect("Simultaneously busy agents, all factories", "host_concurrency_cap", settings.host_concurrency_cap, 32) + theme + `<h3>Default pipeline</h3>${stageEditor(stages)}`, form => api("installation.update", { patch: { permission_mode: form.get("permission_mode"), host_concurrency_cap: Number(form.get("host_concurrency_cap")), ui_theme: form.get("ui_theme"), default_stages: readStages() } }, null));
   } else if (name === "role-history") {
     const roleName = element.dataset.name, scope = element.dataset.scope;
     const history = await api("role.history", { name: roleName, scope });

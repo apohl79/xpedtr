@@ -2870,17 +2870,6 @@ class Service:
             ).fetchone()[0]
             if factory_running >= factory["concurrency_cap"]:
                 raise ServiceError("factory concurrency cap reached")
-            host_setting = connection.execute(
-                "SELECT value_json FROM installation_settings WHERE key = 'host_concurrency_cap'"
-            ).fetchone()
-            host_cap = int(_load(host_setting["value_json"])) if host_setting else 8
-            host_running = connection.execute(
-                f"SELECT COUNT(*) FROM members WHERE status IN ({','.join('?' for _ in running_statuses)})",
-                running_statuses,
-            ).fetchone()[0]
-            if host_running >= host_cap:
-                raise ServiceError("host concurrency cap reached")
-
             selected_model = connection.execute(
                 "SELECT model_id FROM factory_models WHERE factory_id = ? AND role_name = ?",
                 (factory["id"], role_name),
