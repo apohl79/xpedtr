@@ -256,3 +256,26 @@ def test_stop_and_batched_completions(factory):
     assert not review()  # A manual stop is not itself a reason to wake the supervisor.
     service.task_create({"title": "New external request after stop"}, factory_id=fid)
     assert review()
+
+
+def test_open_investigation_wakes_supervisor_until_review_turn_finishes(factory):
+    from xpedtr.health import record_failure
+
+    service, fid = factory
+    mid = service.member_spawn({'role': 'supervisor'}, factory_id=fid)['id']
+    scheduler = Scheduler(service.db, mcp_command='unused')
+    for key in ('still-open', 'acknowledged'):
+        record_failure(service, fid, 'operation_failed', key)
+        with service.db.transaction() as con:
+            item = con.execute('SELECT id FROM inbox_items WHERE factory_id=? ORDER BY rowid DESC LIMIT 1', (fid,)).fetchone()[0]
+            con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','complete','$.advice',?) WHERE id=?", (key, item))
+            service._event(con, fid, 'scheduler', 'health.investigation_finished', data={'inbox_id': item})
+        if key == 'acknowledged':
+            service.inbox_answer({'id': item, 'answer': 'Acknowledged'}, factory_id=fid)
+    with service.db.connect() as con:
+        turn = next_review(con, fid, mid)
+        assert turn and turn == next_review(con, fid, mid)
+        assert 'still-open' in turn[2] and 'acknowledged' not in turn[2]
+    scheduler._finish_item({'factory_id': fid, 'id': mid}, *turn[:2])
+    with service.db.connect() as con:
+        assert next_review(con, fid, mid) is None
