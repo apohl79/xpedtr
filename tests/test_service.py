@@ -881,7 +881,7 @@ def test_assignment_release_preserves_non_member_blockers_and_requires_exact_own
         'blocked', 'member', 'other member follow-up',
     )
     assert released['assignee_id'] is None
-    blocker = service.events({'type': 'task.blocked'}, factory_id=fid)[-1]
+    blocker = service.events({'type': 'task.blocked'}, factory_id=fid)[0]
     assert blocker['data']['owner'] == supervisor['id']
 
 

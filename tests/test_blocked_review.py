@@ -96,6 +96,8 @@ def test_prerequisite_owner_and_deadline_via_daemon(dispatch, tmp_path):
     dep, task = (cli('task', 'create', '--title', name)['id'] for name in ('Prerequisite', 'Await delivery'))
     plan = cli('task', 'block', task, '--on', 'task', '--reason', 'Waiting on prerequisite', '--wake-task', dep,
                '--owner', supervisor)['blocker_plan']
+    revision = plan.pop('event_id')
+    assert revision > 0
     assert plan == {'wake_task': dep, 'owner': supervisor, 'follow_up_at': None}
     cli('factory', 'resume')
     def review():
@@ -110,6 +112,7 @@ def test_prerequisite_owner_and_deadline_via_daemon(dispatch, tmp_path):
     due = (datetime.now(UTC) + timedelta(seconds=5)).isoformat(timespec='milliseconds')
     result = mcp(lead, 'task.block', id=task, on='external', reason='Owner will confirm delivery',
                  owner=supervisor, follow_up_at=due)
+    assert result['blocker_plan'].pop('event_id') > revision
     assert result['blocker_plan'] == {'owner': supervisor, 'follow_up_at': due, 'wake_task': None}
     wait(lambda: len(review()) == 3)
     assert len(cli('events', '--type', 'scheduler.blocker_escalated')) == 1

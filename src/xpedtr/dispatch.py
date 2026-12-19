@@ -65,7 +65,7 @@ def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | Non
                                      AND started.type='member.started' AND started.id>wake.id))))
                     AND NOT EXISTS (
                         SELECT 1 FROM events change WHERE change.factory_id=f.id AND change.id>wake.id
-                          AND ((change.task_id=t.id AND change.type IN ('task.transitioned','task.unblocked','scheduler.ready_work','scheduler.assignment_queued'))
+                          AND ((change.task_id=t.id AND change.type IN ('task.transitioned','task.unblocked','task.assignment_released','scheduler.ready_work','scheduler.assignment_queued'))
                             OR (t.kind='scheduler.blocker_review' AND change.type IN ('scheduler.blocker_review','scheduler.blockers_reviewed'))
                             OR (:lead IS NULL AND t.kind<>'scheduler.assignment_queued' AND change.type IN ('role.configured','model.selected')
                                 AND json_extract(change.data_json,'$.role')='team-lead'))

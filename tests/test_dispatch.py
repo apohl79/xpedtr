@@ -46,6 +46,24 @@ def test_concurrent_ticks_dispatch_once_and_do_not_claim(factory):
     assert all(not t['assignee_id'] for t in service.task_list({}, factory_id=fid))
 
 
+def test_released_assignment_wakes_existing_lead_once(factory):
+    service, fid = factory
+    supervisor = service.member_spawn({'role': 'supervisor'}, factory_id=fid)
+    task = ready(service, fid, 'released work')
+    dispatch_ready(service)
+    original, = events(service, 'scheduler.ready_work')
+    worker = service.member_spawn({'role': 'implementer', 'task': task}, factory_id=fid)
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (worker['id'],))
+    service.execute_member(supervisor['member_token'], 'task.assignment.release',
+                           {'id': task, 'expected_member': worker['id']})
+    dispatch_ready(service)
+    dispatch_ready(service)
+    assert [(e['task_id'], e['member_id']) for e in events(service, 'scheduler.ready_work')] == [
+        (task, original['member_id']), (task, original['member_id']),
+    ]
+
+
 def test_no_dispatch_for_ineligible_work_or_inactive_factory(factory):
     service, fid = factory
     dependency = service.task_create({'title': 'dependency'}, factory_id=fid)['id']
