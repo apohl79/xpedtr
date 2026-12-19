@@ -94,3 +94,18 @@ def test_browser_can_only_reveal_linked_files_in_the_question_factory(tmp_path, 
     assert reveal(url).json() == {"error": "Finder could not reveal the file"}
     monkeypatch.setattr(desktop_open.sys, "platform", "linux")
     assert reveal(url).json() == {"error": "Reveal in Finder is available only on macOS"}
+
+
+def test_direct_human_message_has_full_text_and_question_remains_a_question(tmp_path):
+    service = Service(Database(tmp_path / 'factory.db'))
+    fid = service.execute('factory.create', {'name': 'demo'})['id']
+    body = 'Details for you. ' * 20 + 'Read [the result](https://example.org/result).'
+    service.execute('message.send', {'to': 'user', 'body': body}, factory_id=fid)
+    service.execute('user.ask', {'summary': 'Which host?', 'why': 'No verified route.'}, factory_id=fid)
+    origin = 'http://127.0.0.1:8000'
+    client = TestClient(create_app(service, 'admin', 8000), base_url=origin, headers={'origin': origin})
+    assert client.post('/api/session').status_code == 200
+    message, question = client.post('/api/execute', json={'operation': 'inbox.list', 'factory_id': fid}).json()
+    assert message['is_message'] and message['summary'] == body
+    assert 'href="https://example.org/result"' in message['markdown']['summary']
+    assert not question.get('is_message') and question['summary'] == 'Which host?'

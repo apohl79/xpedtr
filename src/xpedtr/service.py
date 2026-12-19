@@ -3710,23 +3710,36 @@ class Service:
             )
             return [{**dict(row), "links": _load(row["links_json"])} for row in rows]
 
+    _INBOX_MESSAGES = """SELECT i.*, m.body AS message_body FROM inbox_items i
+        LEFT JOIN messages m ON m.factory_id=i.factory_id AND m.to_user=1 AND i.kind='user.ask'
+        AND m.id=json_extract(i.details_json,'$.message_id') AND json_extract(i.details_json,'$.task_id') IS NULL"""
+
+    @staticmethod
+    def _inbox_text(row):
+        item = dict(row)
+        body = item.pop("message_body")
+        if body is not None:
+            item["is_message"] = True
+            if item["summary"] == body[:120]:
+                item["summary"] = body
+            elif body != item["summary"]:
+                item["why"] = body
+        return item
+
     def inbox_list(self, data: dict[str, Any], *, factory_id: str | None = None, **_: Any) -> list[dict[str, Any]]:
         with self.db.connect() as connection:
             factory = self._factory(connection, factory_id)
-            clauses = ["factory_id = ?"]
+            clauses = ["i.factory_id = ?"]
             values: list[Any] = [factory["id"]]
             if not data.get("all", False):
-                clauses.append("status = 'open'")
+                clauses.append("i.status = 'open'")
             rows = connection.execute(
-                f"""SELECT i.*, (SELECT m.body FROM messages m WHERE m.factory_id=i.factory_id AND m.to_user=1
-                    AND m.id=json_extract(i.details_json,'$.message_id') AND i.kind='user.ask'
-                    AND json_extract(i.details_json,'$.task_id') IS NULL) AS message_body
-                    FROM inbox_items i WHERE {' AND '.join(clauses)} ORDER BY created_at""",
+                f"{self._INBOX_MESSAGES} WHERE {' AND '.join(clauses)} ORDER BY i.created_at",
                 values,
             )
             return [
                 {
-                    **dict(row),
+                    **self._inbox_text(row),
                     "options": _load(row["options_json"]),
                     "details": _load(row["details_json"]),
                     "answer": _load(row["answer_json"]),
@@ -3741,13 +3754,13 @@ class Service:
         with self.db.connect() as connection:
             factory = self._factory(connection, factory_id)
             item = connection.execute(
-                "SELECT id, kind, summary, why FROM inbox_items WHERE factory_id=? AND id=? AND kind='user.ask'",
+                f"{self._INBOX_MESSAGES} WHERE i.factory_id=? AND i.id=? AND i.kind='user.ask'",
                 (factory["id"], item_id),
             ).fetchone()
             if item is None:
                 raise ServiceError("question not found in this factory")
             file_urls: set[str] = set()
-            render_question(item, file_urls=file_urls)
+            render_question(self._inbox_text(item), file_urls=file_urls)
             if url not in file_urls:
                 raise ServiceError("file link not found in this question")
             roots = [Path(row[0]) for row in connection.execute(

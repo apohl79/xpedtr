@@ -261,16 +261,13 @@ function pipelineStrip(names) {
 function questionText(item, field) {
   return item.markdown?.[field] ?? esc(item[field]);
 }
-function inboxSubject(item) {
-  return item.message_body ? esc(item.message_body) : questionText(item, "summary");
-}
 function inbox() {
   const kinds = { "user.ask": "Question", approval: "Approval request", permission: "Permission request" };
   const rows = state.inbox.map(item => {
     const why = (item.why || "").trim();
     const alert = item.kind === "operator.alert";
     return `<article class="card inbox-item">
-      <div class="inbox-message"><small>${esc(alert ? "Factory health" : item.message_body ? "Message" : kinds[item.kind] || item.kind)}</small><h3 class="question-text">${inboxSubject(item)}</h3>
+      <div class="inbox-message"><small>${esc(alert ? "Factory health" : item.is_message ? "Message" : kinds[item.kind] || item.kind)}</small><h3 class="question-text">${questionText(item, "summary")}</h3>
         ${why && why !== item.summary.trim() ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}
         ${alert && item.details?.investigation ? (item.details.advice ? `<details data-detail="investigation:${esc(item.id)}"><summary>Investigation · ${esc(item.details.investigation)}</summary><pre>${esc(item.details.advice)}</pre></details>` : `<p class="muted">Investigation · ${esc(item.details.investigation)}</p>`) : ""}
         ${alert && item.details?.release ? `<p>Release · ${esc(item.details.release.status)}${item.details.release.reason ? `: ${esc(item.details.release.reason)}` : ""}</p>` : ""}
@@ -540,7 +537,7 @@ async function action(name, element) {
     if (options.length) choices.push(none);
     const deferOption = linked ? `<label class="check"><input type="radio" name="choice" value="backlog" required><span>${deferLabel}<small class="reply-effect">Board action · moves the entire task</small></span></label>` : "";
     const fields = choices.length ? `<fieldset class="checks reply-choices"><legend>Choose one</legend>${choices.map((option, i) => `<label class="check"><input type="radio" name="choice" value="${i}" required>${esc(option)}</label>`).join("")}${deferOption}</fieldset>${textField("Notes (optional)", "notes")}` : `<label>Answer<textarea name="answer"${linked ? "" : " required"}></textarea></label>${linked ? `<label class="check"><input type="checkbox" name="defer_task">${deferLabel}</label>` : ""}`;
-    openDialog("Reply", `<p class="question-text"><strong>${inboxSubject(item)}</strong></p>${item.why && item.why !== item.summary ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}${fields}`, form => {
+    openDialog("Reply", `<p class="question-text"><strong>${questionText(item, "summary")}</strong></p>${item.why && item.why !== item.summary ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}${fields}`, form => {
       if (!choices.length) {
         const answer = form.get("answer").trim();
         if (linked && form.has("defer_task")) return api("inbox.answer", { id, answer: answer ? `${deferLabel}\n\nNotes: ${answer}` : deferLabel, defer_task: true });
