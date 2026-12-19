@@ -817,7 +817,7 @@ def test_supervisor_releases_only_failed_assignment_and_preserves_task_history(s
         )
     released = service.execute_member(
         supervisor['member_token'], 'task.assignment.release',
-        {'id': task, 'expected_member': worker['id']},
+        {'id': task, 'expected_member': worker['id'], 'clear_member_wait': 'worker failed'},
     )
     assert (released['state'], released['stage'], released['assignee_id']) == (
         'in_progress', 'implement', None,
@@ -829,7 +829,7 @@ def test_supervisor_releases_only_failed_assignment_and_preserves_task_history(s
         assert tuple(old_member) == ('failed', 'worker-session', None)
         assert con.execute(
             "SELECT 1 FROM member_assignments WHERE member_id=? AND task_id=?", (worker['id'], task)
-        ).fetchone() is None
+        ).fetchone() is not None
         assert con.execute(
             "SELECT 1 FROM evidence WHERE task_id=? AND ref='partial-work'", (task,)
         ).fetchone()
@@ -868,6 +868,9 @@ def test_assignment_release_preserves_non_member_blockers_and_requires_exact_own
     )
     with service.db.transaction() as con:
         con.execute("UPDATE members SET status='failed' WHERE id=?", (worker['id'],))
+    with pytest.raises(ServiceError, match='expected member wait'):
+        service.execute_member(supervisor['member_token'], 'task.assignment.release',
+                               {'id': task, 'expected_member': worker['id'], 'clear_member_wait': 'stale reason'})
     released = service.execute_member(
         supervisor['member_token'], 'task.assignment.release',
         {'id': task, 'expected_member': worker['id']},

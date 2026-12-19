@@ -38,6 +38,7 @@ _TOOLS = {
     "member.stop": ("member.stop", {"id": _STRING}, ["id"]),
     "task.assignment.release": ("task.assignment.release", {
         "id": _STRING,
+        "clear_member_wait": {**_STRING, "description": "Optional exact current blocked_reason; supply only after verifying that releasing this worker resolves the whole member wait. Omit to keep the blocker."},
         "expected_member": {**_STRING, "description": "Failed or stopped worker member id currently assigned to this task"},
     }, ["id", "expected_member"]),
     "member.list": ("member.list", {}, []),

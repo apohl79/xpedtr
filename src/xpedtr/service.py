@@ -96,7 +96,7 @@ MEMBER_INPUTS = {
     "evidence.add": {"task_id", "kind", "ref", "summary"},
     "member.spawn": {"role", "model", "harness", "task", "handle"},
     "member.stop": {"id"},
-    "task.assignment.release": {"id", "expected_member"},
+    "task.assignment.release": {"id", "expected_member", "clear_member_wait"},
     "member.list": set(),
     "message.send": {"to", "body", "task_id", "in_reply_to", "completion"},
     "message.ack": {"id"},
@@ -2390,6 +2390,11 @@ class Service:
         if role not in WORKER_ROLES:
             return False
         if connection.execute(
+            "SELECT 1 FROM events WHERE factory_id=? AND member_id=? AND type='task.assignment_released' LIMIT 1",
+            (factory, member),
+        ).fetchone():
+            raise ServiceError("assignment was released; use a replacement worker")
+        if connection.execute(
             "SELECT 1 FROM member_assignments WHERE member_id=? AND task_id=?", (member, task)
         ).fetchone():
             return False
@@ -2964,6 +2969,8 @@ class Service:
                        JOIN roles r ON r.id=m.role_id JOIN tasks t ON t.id=a.task_id
                        WHERE m.factory_id=? AND r.name=? AND a.task_id=? AND NOT EXISTS (
                            SELECT 1 FROM events e WHERE e.factory_id=m.factory_id AND e.member_id=m.id AND e.type='member.attached')
+                       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.factory_id=m.factory_id AND e.member_id=m.id
+                           AND e.task_id=t.id AND e.type='task.assignment_released')
                        ORDER BY m.id IS t.assignee_id DESC, m.id IS t.implementer_id DESC,
                                 m.id IS t.reviewer_id DESC, m.id IS t.verifier_id DESC, m.rowid LIMIT 1""",
                     (factory["id"], role_name, task_id),
@@ -3374,19 +3381,14 @@ class Service:
                    WHERE d.task_id=? AND dependency.state<>'done' LIMIT 1""",
                 (task_id,),
             ).fetchone() is not None
-            blocker = connection.execute(
-                """SELECT data_json FROM events WHERE factory_id=? AND task_id=? AND type='task.blocked'
-                   ORDER BY id DESC LIMIT 1""",
-                (factory["id"], task_id),
-            ).fetchone()
-            blocker_details = _load(blocker["data_json"], {}) if blocker else {}
-            unblock = (
-                task["state"] == "blocked"
-                and task["blocked_on"] == "member"
-                and blocker_details.get("owner") in {None, expected_member}
-                and not has_dependency
-                and not self._open_task_question(connection, factory["id"], task_id)
-            )
+            wait = data.get("clear_member_wait")
+            unblock = wait is not None
+            if unblock and not (
+                isinstance(wait, str) and wait and task["state"] == "blocked"
+                and task["blocked_on"] == "member" and task["blocked_reason"] == wait
+                and not has_dependency and not self._open_task_question(connection, factory["id"], task_id)
+            ):
+                raise ServiceError("the expected member wait cannot be cleared")
             changes = ["assignee_id=NULL", "updated_at=?"]
             values: list[Any] = [utc_now()]
             if stage_field and task[stage_field] == expected_member:
@@ -3402,10 +3404,6 @@ class Service:
             connection.execute(
                 f"UPDATE tasks SET {', '.join(changes)} WHERE id=? AND factory_id=? AND assignee_id=?",
                 (*values, task_id, factory["id"], expected_member),
-            )
-            connection.execute(
-                "DELETE FROM member_assignments WHERE member_id=? AND task_id=?",
-                (expected_member, task_id),
             )
             connection.execute(
                 "UPDATE members SET current_task_id=NULL WHERE id=? AND current_task_id=?",
