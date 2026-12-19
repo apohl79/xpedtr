@@ -34,7 +34,7 @@ def test_probe_requires_live_member_and_current_challenge(factory):
             assert not probe.confirmed
             legacy = await call(token, None)
             receipt = json.loads(legacy['content'][0]['text'])['receipt']
-            assert receipt not in probe.prompt and 'tool_search' in probe.prompt
+            assert receipt not in probe.prompt and 'tool_search with query "xpedtr factory.context"' in probe.prompt
             probe.observe('READY')
             probe.observe(receipt[:8])
             assert not probe.confirmed

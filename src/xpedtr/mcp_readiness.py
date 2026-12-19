@@ -24,7 +24,8 @@ class Probe:
     @property
     def prompt(self):
         return ('Xpedtr connection check only. Discover the native Xpedtr MCP tool factory.context '
-                '(xpedtr.factory_context) using tool_search if needed. Retry discovery once if missing. '
+                'using tool_search with query "xpedtr factory.context" if available, even if an earlier '
+                'turn failed. If missing, search once more for "xpedtr". Use only a discovered tool. '
                 f'Call it with {{"challenge":"{self.challenge}"}} if its schema accepts challenge, otherwise '
                 'call it without arguments. If the call returns a receipt, reply with that exact receipt. '
                 'Otherwise reply READY on success or UNAVAILABLE and a short error on failure. '
