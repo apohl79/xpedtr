@@ -103,9 +103,6 @@ def test_installation_role_update_without_selected_factory(daemon):
 
 
 def test_investigator_settings_via_cli(daemon, tmp_path, monkeypatch):
-    for harness in ("claude", "xkodr"):
-        (tmp_path / harness).symlink_to(sys.executable)
-    monkeypatch.setenv("PATH", str(tmp_path))
     source = tmp_path / "checkout"
     source.symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
     process = daemon()
@@ -119,17 +116,18 @@ def test_investigator_settings_via_cli(daemon, tmp_path, monkeypatch):
     def update(succeeds=True, **patch):
         return cli("update", "--patch", json.dumps({"investigator": patch}), succeeds=succeeds)
 
-    # Simulate the Xkodr model catalog without querying an external provider.
-    Client().execute("harness.create", {"id": "xkodr", "kind": "acp", "command": sys.executable})
     service = Service()
-    for model in ("gpt-6-luna", "claude-haiku-5-5"):
-        service.model_register({"harness_id": "xkodr", "provider_model": model, "cost_class": "subscription"})
+    for hid, kind, model in (("xkodr", "acp", "gpt-6-luna"), ("cli-claude", "cli-claude", "claude-haiku-5-5")):
+        Client().execute("harness.create", {"id": hid, "kind": kind, "command": sys.executable})
+        service.model_register({"harness_id": hid, "provider_model": model, "cost_class": "subscription"})
+        with service.db.transaction() as con:
+            con.execute("""UPDATE harnesses SET installed=1, healthy=1, supports_json='{"native_resume_verified":true}' WHERE id=?""",(hid,))
     initial = cli("show", "--investigator-options")
     assert initial["investigator"] == {"enabled": False, "harness": "cli-claude", "model": "", "effort": "medium", "source_dir": ""}
     assert not initial["investigator_options"]["source_available"]
     harnesses = initial["investigator_options"]["harnesses"]
-    assert harnesses["cli-claude"] == {"installed": True, "models": ["claude-haiku-5-5"]}
-    assert harnesses["xkodr"]["installed"] and "gpt-6-luna" in harnesses["xkodr"]["models"]
+    assert harnesses["cli-claude"] == {"installed": True, "models": ["cli-claude:claude-haiku-5-5"]}
+    assert harnesses["xkodr"]["installed"] and "xkodr:gpt-6-luna" in harnesses["xkodr"]["models"]
     for patch, error in (({"enabled": "true"}, "boolean"), ({"harness": "/bin/bash"}, "harness"),
                          ({"model": "--custom"}, "model ID"), ({"effort": "unbounded"}, "effort"),
                          ({"source_dir": "relative"}, "absolute"), ({"command": "custom"}, "invalid")):
@@ -143,8 +141,9 @@ def test_investigator_settings_via_cli(daemon, tmp_path, monkeypatch):
     process.communicate(timeout=10)
     daemon()
     assert cli("show")["investigator"] == saved
-    (tmp_path / "xkodr").unlink()
-    assert "not installed" in update(succeeds=False, enabled=True)
+    with service.db.transaction() as con:
+        con.execute("UPDATE harnesses SET healthy=0 WHERE id='xkodr'")
+    assert "verified" in update(succeeds=False, enabled=True)
     source.unlink()
     assert not cli("show", "--investigator-options")["investigator_options"]["source_available"]
     assert update(enabled=False)["investigator"] == {**saved, "enabled": False}
@@ -167,3 +166,16 @@ def test_upgrade_without_setup_can_read_and_disable_investigator(tmp_path):
         con.execute("INSERT INTO installation_settings VALUES('investigator', ?, 'now')", (json.dumps(retired),))
     settings = service.installation_update({"patch": {"investigator": {"enabled": False}}})
     assert settings["investigator"] == {**retired, "enabled": False}
+
+
+def test_advice_only_consent_does_not_authorize_repair_on_upgrade(tmp_path):
+    db = Database(tmp_path / "factory.db")
+    service = Service(db)
+    service.setup()
+    with db.transaction() as con:
+        con.execute("DELETE FROM schema_migrations WHERE version=11")
+        con.execute("INSERT INTO schema_migrations VALUES(10,'old')")
+        con.execute("""UPDATE installation_settings SET value_json=json_set(value_json,'$.enabled',json('true'),'$.model','saved')
+            WHERE key='investigator'""")
+    migrated = Service(db).installation_show({})['investigator']
+    assert migrated['enabled'] is False and migrated['model'] == 'saved'

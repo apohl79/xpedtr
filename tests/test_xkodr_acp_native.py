@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -25,11 +26,12 @@ from test_daemon import seed_model, command, daemon  # noqa: F401
 XKODR, ACP = shutil.which("xkodr"), shutil.which("xkodr-acp")
 
 
-@pytest.mark.skipif(not os.environ.get("XPEDTR_XKODR_ACP") or not XKODR or not ACP, reason="opt-in; requires xkodr and xkodr-acp")
-def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
+@pytest.fixture
+def native_harness(daemon, request):
+    if not os.environ.get("XPEDTR_XKODR_ACP") or not XKODR or not ACP:
+        pytest.skip("opt-in; requires xkodr and xkodr-acp")
     requests = []
     base_text = "Native app-server base developer marker."
-    role_text = "Answer briefly. Analyst-only role marker."
 
     class Model(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -47,6 +49,9 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
                       {"type": "response.output_item.added", "output_index": 0, "item": item},
                       {"type": "response.output_item.done", "output_index": 0, "item": item},
                       {"type": "response.completed", "response": response}]
+            if getattr(request, "param", None) == "stream":
+                events[1]["item"] = dict(item, status="in_progress", content=[])
+                events.insert(2, {"type": "response.output_text.delta", "item_id": "m", "output_index": 0, "content_index": 0, "delta": "OK"})
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -59,8 +64,8 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
 
     model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=model.serve_forever, daemon=True).start()
-    home = Path("/tmp") / f"xpx{os.getpid()}"
-    home.mkdir(exist_ok=True)
+    temp_home = tempfile.TemporaryDirectory(prefix="xpx", dir="/tmp")
+    home = Path(temp_home.name)
     sock = home / "app-server-control" / "app-server-control.sock"
     sock.parent.mkdir(exist_ok=True)
     config = ["-c", 'model="local-probe"', "-c", 'model_provider="local"',
@@ -86,162 +91,222 @@ def test_xkodr_acp_native_resume_member(daemon, tmp_path):  # noqa: F811
         tested = command(env, "harness", "test", "xk", "--model", "local-probe", "--provider", "local")
         assert tested["native_resumability_verified"] and tested["error"] is None, tested
         seed_model(env, "xk-model", "xk", "local-probe", "free-local", provider="local")
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
-        (repo / "f").write_text("x")
-        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-        subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
-                        "-c", "commit.gpgsign=false", "commit", "-qm", "i"], check=True)
-        factory = command(env, "factory", "create", "xk-factory", "--budget-usd", "1", "--no-supervisor")
-        command(env, "factory", "select", factory["id"])
-        command(env, "repo", "add", str(repo))
-        command(env, "role", "create", "analyst", "--instructions", role_text)
-        member = command(env, "member", "spawn", "analyst", "--harness", "xk", "--model", "xk-model")
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline:
-            shown = command(env, "member", "show", member["id"])
-            assert shown["status"] != "failed", (shown, [e for e in command(env, "events") if e["type"] == "member.failed"])
-            if shown["status"] == "idle" and shown["native_session_ref"]:
-                break
-            time.sleep(1)
-        else:
-            raise AssertionError(shown)
-        opened = command(env, "member", "open", member["id"])
-        assert shown["native_session_ref"] in opened["command"] and "--remote" in opened["command"]
-        # A second native app-server client, independent of the ACP process that owns the member.
-        sid = shown["session_ref"]
-        database = Database(Path(env["XPEDTR_HOME"]) / "factory.db")
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            with database.connect() as con:
-                if con.execute("SELECT 1 FROM events WHERE member_id=? AND type='scheduler.prompt_completed'", (member["id"],)).fetchone():
-                    break
-            time.sleep(.1)
-        else:
-            pytest.fail("initial ACP turn did not complete")
-
-        def assert_analyst_request(request):
-            inputs = request["input"]
-            role_items = [item for item in inputs if role_text in json.dumps(item)]
-            assert len(role_items) == 1 and role_items[0].get("role") == "developer"
-            base_items = [item for item in inputs if base_text in json.dumps(item)]
-            assert any(item.get("role") == "developer" and inputs.index(item) < inputs.index(role_items[0])
-                       for item in base_items)
-            assert role_text not in request.get("instructions", "")
-
-        def analyst_request(user_text):
-            return next((req for req in requests if any(
-                item.get("role") == "user" and any(user_text in chunk.get("text", "")
-                    for chunk in item["content"]) for item in req["input"])
-                and any(item.get("role") == "developer" for item in req["input"])), None)
-
-        initial = analyst_request("Xpedtr event: member.spawn_requested.\nRole: analyst")
-        assert initial is not None
-        assert_analyst_request(initial)
-
-        def public_text():
-            with database.connect() as con:
-                return [(r["speaker"], r["text"]) for r in con.execute(
-                    "SELECT speaker,text FROM acp_messages WHERE factory_id=? AND member_id=? AND session_id=? ORDER BY id",
-                    (factory["id"], member["id"], sid),
-                )]
-
-        def rpc(native, i, method, params):
-            native.send(json.dumps({"id": i, "method": method, "params": params}))
-            while True:
-                response = json.loads(native.recv(timeout=20))
-                if response.get("id") == i:
-                    assert "error" not in response, response.get("error")
-                    return response["result"]
-
-        @contextmanager
-        def native_client():
-            with unix_connect(str(sock), uri="ws://localhost/rpc", compression=None) as native:
-                rpc(native, 1, "initialize", {"clientInfo":{"name":"xpedtr-test","version":"1"}, "capabilities":{"experimentalApi":True}})
-                native.send(json.dumps({"method":"initialized"}))
-                yield native
-
-        def verify_thread_member(native):
-            response = rpc(native, 4, "mcpServer/tool/call", {
-                "threadId": sid, "server": "xpedtr", "tool": "factory.context", "arguments": {},
-            })
-            assert not response.get("isError"), response["content"][0]["text"]
-            context = json.loads(response["content"][0]["text"])
-            assert (context["factory"]["id"], context["member_id"]) == (factory["id"], member["id"])
-
-        with native_client() as native:
-            verify_thread_member(native)
-            rpc(native, 2, "thread/resume", {"threadId":sid})
-            native_turn = rpc(native, 3, "turn/start", {"threadId":sid, "input":[{"type":"text","text":"Native direct question","text_elements":[]}]})["turn"]["id"]
-            while True:
-                event = json.loads(native.recv(timeout=20))
-                if event.get("method") == "turn/completed" and event["params"]["turn"]["id"] == native_turn:
-                    assert event["params"]["turn"]["status"] == "completed"
-                    break
-            assert ("user", "Native direct question") not in public_text()
-            rpc(native, 5, "thread/settings/update", {"threadId": sid, "roleInstructions": None})
-            for _ in range(2):
-                process.terminate()
-                process.communicate(timeout=10)
-                process, _ = start()
-                deadline = time.monotonic() + 25
-                while time.monotonic() < deadline:
-                    if command(env, "member", "show", member["id"])["status"] == "idle" and ("user", "Native direct question") in public_text():
-                        break
-                    time.sleep(.1)
-                assert public_text() == [("agent", "OK"), ("user", "Native direct question"), ("agent", "OK")]
-                verify_thread_member(native)
-            # Keep the thread open in its native client while the restarted scheduler delivers a turn.
-            probe = "Check analyst role after scheduler reload"
-            command(env, "message", "send", "--to", member["id"], "--body", probe)
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                observed = analyst_request(probe)
-                if observed:
-                    assert_analyst_request(observed)
-                    break
-                time.sleep(.1)
-            else:
-                pytest.fail("No model request after scheduler reload")
-        command(env, "member", "stop", member["id"], "--yes")
-
-        command(env, "role", "configure", "team-lead", "--harness", "xk", "--model", "xk-model")
-
-        def dispatch(title):
-            task = command(env, "task", "create", "--title", title, "--acceptance", "Dispatch confirmed")["id"]
-            command(env, "task", "transition", task, "--to", "ready")
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline:
-                with database.connect() as con:
-                    wake = con.execute(
-                        """SELECT w.member_id FROM events w JOIN events done ON done.member_id=w.member_id
-                           AND json_extract(done.data_json, '$.event_id')=w.id
-                           WHERE w.task_id=? AND w.type='scheduler.ready_work'
-                           AND done.type='scheduler.prompt_completed'""", (task,),
-                    ).fetchone()
-                if wake:
-                    return task, command(env, "member", "show", wake["member_id"])
-                time.sleep(.2)
-            pytest.fail(f"No completed lead dispatch for {task}: {command(env, 'events')}")
-
-        first, lead = dispatch("Coordinate first native-session task")
-        command(env, "task", "claim", first, "--member", lead["id"])
-        command(env, "member", "stop", lead["id"], "--yes")
-        second, resumed = dispatch("Coordinate second native-session task")
-        assert resumed["id"] == lead["id"]
-        assert resumed["native_session_ref"] == lead["native_session_ref"]
-        with native_client() as native:
-            thread = rpc(native, 5, "thread/read", {"threadId": resumed["native_session_ref"], "includeTurns": True})["thread"]
-            turns = [json.dumps(turn["items"]) for turn in thread["turns"] if turn["status"] == "completed"]
-            assert any(first in turn for turn in turns)
-            assert any(second in turn for turn in turns)
-            response = rpc(native, 6, "mcpServer/tool/call", {
-                "threadId": thread["id"], "server": "xpedtr", "tool": "factory.context", "arguments": {},
-            })
-            assert not response.get("isError"), response
-            assert json.loads(response["content"][0]["text"])["member_id"] == lead["id"]
-        command(env, "member", "stop", lead["id"], "--yes")
+        yield env, process, start, sock, requests, base_text
     finally:
         server.terminate()
+        server.wait(timeout=10)
         model.shutdown()
+        temp_home.cleanup()
+
+
+def test_xkodr_acp_native_resume_member(native_harness, tmp_path):
+    env, process, start, sock, requests, base_text = native_harness
+    role_text = "Answer briefly. Analyst-only role marker."
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / "f").write_text("x")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "i"], check=True)
+    factory = command(env, "factory", "create", "xk-factory", "--budget-usd", "1", "--no-supervisor")
+    command(env, "factory", "select", factory["id"])
+    command(env, "repo", "add", str(repo))
+    command(env, "role", "create", "analyst", "--instructions", role_text)
+    member = command(env, "member", "spawn", "analyst", "--harness", "xk", "--model", "xk-model")
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        shown = command(env, "member", "show", member["id"])
+        assert shown["status"] != "failed", (shown, [e for e in command(env, "events") if e["type"] == "member.failed"])
+        if shown["status"] == "idle" and shown["native_session_ref"]:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError(shown)
+    opened = command(env, "member", "open", member["id"])
+    assert shown["native_session_ref"] in opened["command"] and "--remote" in opened["command"]
+    # A second native app-server client, independent of the ACP process that owns the member.
+    sid = shown["session_ref"]
+    database = Database(Path(env["XPEDTR_HOME"]) / "factory.db")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        with database.connect() as con:
+            if con.execute("SELECT 1 FROM events WHERE member_id=? AND type='scheduler.prompt_completed'", (member["id"],)).fetchone():
+                break
+        time.sleep(.1)
+    else:
+        pytest.fail("initial ACP turn did not complete")
+
+    def assert_analyst_request(request):
+        inputs = request["input"]
+        role_items = [item for item in inputs if role_text in json.dumps(item)]
+        assert len(role_items) == 1 and role_items[0].get("role") == "developer"
+        base_items = [item for item in inputs if base_text in json.dumps(item)]
+        assert any(item.get("role") == "developer" and inputs.index(item) < inputs.index(role_items[0])
+                   for item in base_items)
+        assert role_text not in request.get("instructions", "")
+
+    def analyst_request(user_text):
+        return next((req for req in requests if any(
+            item.get("role") == "user" and any(user_text in chunk.get("text", "")
+                for chunk in item["content"]) for item in req["input"])
+            and any(item.get("role") == "developer" for item in req["input"])), None)
+
+    initial = analyst_request("Xpedtr event: member.spawn_requested.\nRole: analyst")
+    assert initial is not None
+    assert_analyst_request(initial)
+
+    def public_text():
+        with database.connect() as con:
+            return [(r["speaker"], r["text"]) for r in con.execute(
+                "SELECT speaker,text FROM acp_messages WHERE factory_id=? AND member_id=? AND session_id=? ORDER BY id",
+                (factory["id"], member["id"], sid),
+            )]
+
+    def rpc(native, i, method, params):
+        native.send(json.dumps({"id": i, "method": method, "params": params}))
+        while True:
+            response = json.loads(native.recv(timeout=20))
+            if response.get("id") == i:
+                assert "error" not in response, response.get("error")
+                return response["result"]
+
+    @contextmanager
+    def native_client():
+        with unix_connect(str(sock), uri="ws://localhost/rpc", compression=None) as native:
+            rpc(native, 1, "initialize", {"clientInfo":{"name":"xpedtr-test","version":"1"}, "capabilities":{"experimentalApi":True}})
+            native.send(json.dumps({"method":"initialized"}))
+            yield native
+
+    def verify_thread_member(native):
+        response = rpc(native, 4, "mcpServer/tool/call", {
+            "threadId": sid, "server": "xpedtr", "tool": "factory.context", "arguments": {},
+        })
+        assert not response.get("isError"), response["content"][0]["text"]
+        context = json.loads(response["content"][0]["text"])
+        assert (context["factory"]["id"], context["member_id"]) == (factory["id"], member["id"])
+
+    with native_client() as native:
+        verify_thread_member(native)
+        rpc(native, 2, "thread/resume", {"threadId":sid})
+        native_turn = rpc(native, 3, "turn/start", {"threadId":sid, "input":[{"type":"text","text":"Native direct question","text_elements":[]}]})["turn"]["id"]
+        while True:
+            event = json.loads(native.recv(timeout=20))
+            if event.get("method") == "turn/completed" and event["params"]["turn"]["id"] == native_turn:
+                assert event["params"]["turn"]["status"] == "completed"
+                break
+        assert ("user", "Native direct question") not in public_text()
+        rpc(native, 5, "thread/settings/update", {"threadId": sid, "roleInstructions": None})
+        for _ in range(2):
+            process.terminate()
+            process.communicate(timeout=10)
+            process, _ = start()
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                if command(env, "member", "show", member["id"])["status"] == "idle" and ("user", "Native direct question") in public_text():
+                    break
+                time.sleep(.1)
+            assert public_text() == [("agent", "OK"), ("user", "Native direct question"), ("agent", "OK")]
+            verify_thread_member(native)
+        # Keep the thread open in its native client while the restarted scheduler delivers a turn.
+        probe = "Check analyst role after scheduler reload"
+        command(env, "message", "send", "--to", member["id"], "--body", probe)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            observed = analyst_request(probe)
+            if observed:
+                assert_analyst_request(observed)
+                break
+            time.sleep(.1)
+        else:
+            pytest.fail("No model request after scheduler reload")
+    command(env, "member", "stop", member["id"], "--yes")
+
+    command(env, "role", "configure", "team-lead", "--harness", "xk", "--model", "xk-model")
+
+    def dispatch(title):
+        task = command(env, "task", "create", "--title", title, "--acceptance", "Dispatch confirmed")["id"]
+        command(env, "task", "transition", task, "--to", "ready")
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            with database.connect() as con:
+                wake = con.execute(
+                    """SELECT w.member_id FROM events w JOIN events done ON done.member_id=w.member_id
+                       AND json_extract(done.data_json, '$.event_id')=w.id
+                       WHERE w.task_id=? AND w.type='scheduler.ready_work'
+                       AND done.type='scheduler.prompt_completed'""", (task,),
+                ).fetchone()
+            if wake:
+                return task, command(env, "member", "show", wake["member_id"])
+            time.sleep(.2)
+        pytest.fail(f"No completed lead dispatch for {task}: {command(env, 'events')}")
+
+    first, lead = dispatch("Coordinate first native-session task")
+    command(env, "task", "claim", first, "--member", lead["id"])
+    command(env, "member", "stop", lead["id"], "--yes")
+    second, resumed = dispatch("Coordinate second native-session task")
+    assert resumed["id"] == lead["id"]
+    assert resumed["native_session_ref"] == lead["native_session_ref"]
+    with native_client() as native:
+        thread = rpc(native, 5, "thread/read", {"threadId": resumed["native_session_ref"], "includeTurns": True})["thread"]
+        turns = [json.dumps(turn["items"]) for turn in thread["turns"] if turn["status"] == "completed"]
+        assert any(first in turn for turn in turns)
+        assert any(second in turn for turn in turns)
+        response = rpc(native, 6, "mcpServer/tool/call", {
+            "threadId": thread["id"], "server": "xpedtr", "tool": "factory.context", "arguments": {},
+        })
+        assert not response.get("isError"), response
+        assert json.loads(response["content"][0]["text"])["member_id"] == lead["id"]
+    command(env, "member", "stop", lead["id"], "--yes")
+
+
+@pytest.mark.parametrize("native_harness", ["stream"], indirect=True)
+def test_native_investigator_resumes_same_thread(native_harness, tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from xpedtr.health import dispatch_investigations, record_failure
+    from xpedtr.investigator import ROLE_INSTRUCTIONS
+    from xpedtr.service import Service
+
+    env, _, _, sock, requests, _ = native_harness
+    source = tmp_path / 'xpedtr'
+    subprocess.run(['git', 'clone', '--quiet', '--local', str(Path(__file__).resolve().parents[1]), str(source)], check=True)
+    fid = command(env, 'factory', 'create', 'incident-fixture', '--no-supervisor')['id']
+    command(env, 'installation', 'update', '--patch', json.dumps({'investigator': {
+        'enabled': True, 'harness': 'xk', 'model': 'xk-model', 'effort': 'low', 'source_dir': str(source),
+    }}))
+    db = Database(Path(env['XPEDTR_HOME']) / 'factory.db')
+    service = Service(db)
+    sessions = []
+    for observation in ('first cancelled fixture operation', 'second cancelled fixture operation'):
+        record_failure(service, fid, 'operation_failed', observation)
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if sessions:
+                dispatch_investigations(service, now=(datetime.now(UTC) + timedelta(hours=2)).isoformat())
+            with db.connect() as con:
+                item = con.execute("""SELECT details_json FROM inbox_items WHERE factory_id=? AND
+                    json_extract(details_json,'$.signature')=?""", (fid, observation)).fetchone()
+            details = json.loads(item[0]); status = details.get('investigation')
+            assert status not in ('unavailable', 'failed', 'interrupted'), details
+            if status == 'complete':
+                break
+            time.sleep(.2)
+        else:
+            pytest.fail(f'No completed investigation: {details}; {command(env, "events")[-6:]}')
+        assert details['advice'].strip() == 'OK'
+        member, = [m for m in command(env, 'member', 'list') if m['role_name'] == 'investigator']
+        sessions.append((member['id'], member['native_session_ref']))
+        assert sessions[-1][1]
+        assert any(any(i.get('role') == 'developer' and any(ROLE_INSTRUCTIONS in chunk.get('text', '') for chunk in i.get('content', [])) for i in req['input'])
+                   and any(i.get('role') == 'user' and observation in json.dumps(i) for i in req['input']) for req in requests)
+    assert sessions[0] == sessions[1]
+    with unix_connect(str(sock), uri='ws://localhost/rpc', compression=None) as native:
+        native.send(json.dumps({'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name':'test','version':'1'},'capabilities':{'experimentalApi':True}}}))
+        native.recv(timeout=20)
+        native.send(json.dumps({'method':'initialized'}))
+        native.send(json.dumps({'id':2,'method':'thread/read','params':{'threadId':sessions[0][1],'includeTurns':True}}))
+        while True:
+            event = json.loads(native.recv(timeout=20))
+            if event.get('id') == 2:
+                thread = event['result']['thread']; break
+        assert all(text in json.dumps(thread['turns']) for text in ('first cancelled fixture operation', 'second cancelled fixture operation'))

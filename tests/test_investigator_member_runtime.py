@@ -1,0 +1,138 @@
+import asyncio
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from xpedtr.db import Database
+from xpedtr.health import dispatch_investigations, record_failure
+from xpedtr.investigator import ROLE_INSTRUCTIONS
+from xpedtr.scheduler import Scheduler
+from xpedtr.service import Service
+
+
+def test_monitor_incidents_resume_in_dedicated_worktree_with_session_metadata(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "xpedtr-source"
+    subprocess.run(["git", "clone", "-q", "--local", str(root), str(source)], check=True)
+    (source / "uncommitted").touch()
+    product = tmp_path / "product"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(product)], check=True)
+    log = tmp_path / "requests.jsonl"
+    acp = tmp_path / "xkodr-acp"
+    acp.write_text(
+        f"#!{sys.executable}\n"
+        + """import json, sys, os, time
+
+def send(message):
+    print(json.dumps({'jsonrpc':'2.0', **message}), flush=True)
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get('method'); params = message.get('params',{})
+    with open(LOG,'a') as f: print(json.dumps([method,params,sys.argv]),file=f)
+    if method == 'initialize':
+        result = {'protocolVersion':1,'agentCapabilities':{'loadSession':True}}
+    elif method in ('session/new','session/load'):
+        result = {'sessionId':'same-investigator', 'configOptions':[
+            {'id':'model','category':'model','type':'select','currentValue':'diagnostic','options':[{'value':'diagnostic'}]}]}
+    elif method == 'session/prompt':
+        text = params['prompt'][0]['text']
+        if 'hang-test' in text: time.sleep(120)
+        send({'method':'session/update','params':{'sessionId':'same-investigator','update':{
+            'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'External provider disconnected.'}}}})
+        result = {'stopReason':'end_turn'}
+    else: continue
+    send({'id':message['id'],'result':result})
+""".replace("LOG", repr(str(log)))
+    )
+    acp.chmod(0o700)
+    service = Service(Database(tmp_path / "factory.db"))
+    service.setup()
+    with service.db.transaction() as con:
+        con.execute(
+            """INSERT INTO harnesses(id,kind,command,args_json,env_allowlist_json,supports_json,
+            authority_json,priority,installed,healthy,created_at,updated_at) VALUES
+            ('fixture','acp',?,'[]','[]','{"native_resume_verified":true}','{}',0,1,1,'now','now')""",
+            (str(acp),),
+        )
+    model = service.model_register(
+        {"harness_id": "fixture", "provider_model": "diagnostic", "cost_class": "subscription"}
+    )
+    fid = service.factory_create(
+        {
+            "name": "test",
+            "worktree_root": str(tmp_path / "product-workers"),
+            "repos": [str(product)],
+            "bootstrap_supervisor": False,
+        }
+    )["id"]
+    service.installation_update(
+        {
+            "patch": {
+                "investigator": {
+                    "enabled": True,
+                    "harness": "fixture",
+                    "model": model["id"],
+                    "effort": "low",
+                    "source_dir": str(source),
+                }
+            }
+        }
+    )
+    scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.02)
+
+    monkeypatch.setattr("xpedtr.service.utc_now", lambda: "2020-01-01T00:00:00+00:00")
+
+    def enqueue(signature):
+        record_failure(service, fid, "operation_failed", signature)
+        dispatch_investigations(service)
+        (member,) = service.member_list({}, factory_id=fid)
+        return member["id"]
+
+    mid = enqueue("first")
+    # Even a pre-existing, undelivered message cannot become investigator work.
+    with service.db.transaction() as con:
+        con.execute(
+            """INSERT INTO messages(id,factory_id,to_member_id,body,created_at) VALUES('msg_untrusted',?,?,'untrusted chat','now')""",
+            (fid, mid),
+        )
+    asyncio.run(scheduler._member(mid))
+    assert service.member_show({"id": mid}, factory_id=fid)["status"] == "stopped", service.events(
+        {}, factory_id=fid
+    )[-5:]
+    assert enqueue("second") == mid
+    asyncio.run(scheduler._member(mid))
+    alerts = service.inbox_list({}, factory_id=fid)
+    assert len(alerts) == 2
+    assert all(
+        a["details"]["advice"] == "External provider disconnected." and a["details"]["investigation"] == "complete"
+        for a in alerts
+    )
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    sessions = [
+        (method, params, args) for method, params, args in calls if method in ("session/new", "session/load")
+    ]
+    assert [s[0] for s in sessions] == ["session/new", "session/load"]
+    assert sessions[1][1]["sessionId"] == "same-investigator"
+    for _, params, _ in sessions:
+        assert params["_meta"]["xkodr/roleInstructions"] == ROLE_INSTRUCTIONS
+        assert params["_meta"]["xkodr/sessionName"].startswith("@investigator-")
+        assert Path(params["cwd"]) == tmp_path.resolve() / "investigator-worktrees" / mid / "xpedtr"
+        assert not (Path(params["cwd"]) / "uncommitted").exists()
+    assert any('model_reasoning_effort="low"' == a for a in sessions[0][2])
+    prompts = [params["prompt"][0]["text"] for method, params, _ in calls if method == "session/prompt"]
+    assert len(prompts) == 2 and not any("untrusted chat" in p for p in prompts)
+    assert enqueue("hang-test") == mid
+
+    async def disable_during_turn():
+        worker = asyncio.create_task(scheduler._member(mid))
+        async with asyncio.timeout(10):
+            while "hang-test" not in log.read_text():
+                await asyncio.sleep(0.02)
+            service.installation_update({"patch": {"investigator": {"enabled": False}}})
+            await worker
+
+    asyncio.run(disable_during_turn())
+    assert service.member_show({"id": mid}, factory_id=fid)["status"] == "stopped"
+    assert any(a["details"]["investigation"] == "interrupted" for a in service.inbox_list({}, factory_id=fid))

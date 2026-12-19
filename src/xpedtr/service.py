@@ -611,17 +611,19 @@ class Service:
             }
             settings.setdefault("investigator", DEFAULT_INVESTIGATOR.copy())
             if data.get("investigator_options"):
-                models = connection.execute(
-                    """SELECT DISTINCT m.provider_model FROM models m JOIN harnesses h ON h.id=m.harness_id
-                       WHERE h.installed ORDER BY m.provider_model"""
-                ).fetchall()
+                harnesses = {}
+                efforts = set(investigator.EFFORTS)
+                for h in connection.execute("SELECT id,installed,healthy,supports_json FROM harnesses ORDER BY priority,id"):
+                    supports = _load(h["supports_json"], {})
+                    harnesses[h["id"]] = {
+                        "installed": bool(h["installed"] and h["healthy"] and supports.get("native_resume_verified")),
+                        "models": [r[0] for r in connection.execute(
+                            "SELECT id FROM models WHERE harness_id=? AND cost_class!='metered' ORDER BY id", (h["id"],))],
+                    }
+                    efforts.update(self._effort_levels(connection, h["id"], None))
                 settings["investigator_options"] = {
-                    "harnesses": {
-                        kind: {"installed": bool(shutil.which(executable)),
-                               "models": [model for (model,) in models if investigator.is_model_supported(kind, model)]}
-                        for kind, executable in investigator.HARNESSES.items()
-                    },
-                    "efforts": list(investigator.EFFORTS),
+                    "harnesses": harnesses,
+                    "efforts": sorted(efforts),
                     "source_available": investigator.is_source_available(settings["investigator"]["source_dir"]),
                 }
             return settings
@@ -639,17 +641,29 @@ class Service:
             if not isinstance(settings[field], str) or "\0" in settings[field]:
                 raise ServiceError(f"invalid investigator {field}")
         harness, model, path = settings["harness"], settings["model"], settings["source_dir"]
-        if harness not in investigator.HARNESSES or settings["effort"] not in investigator.EFFORTS:
-            raise ServiceError("unsupported investigator harness or effort")
-        if (model or settings["enabled"]) and not investigator.is_model_supported(harness, model):
-            raise ServiceError("choose an explicit model ID supported by the investigator harness")
+        row = connection.execute("SELECT installed,healthy,supports_json FROM harnesses WHERE id=?", (harness,)).fetchone()
+        if row is None:
+            raise ServiceError("select a registered investigator harness")
+        if model or settings["enabled"]:
+            # Older settings stored provider_model. Only resolve it when unambiguous in this harness.
+            models = connection.execute(
+                "SELECT id,provider_model,cost_class FROM models WHERE harness_id=? AND (id=? OR provider_model=?)",
+                (harness, model, model),
+            ).fetchall()
+            selected = next((m for m in models if m["id"] == model), models[0] if len(models) == 1 else None)
+            if selected is None or selected["cost_class"] == "metered":
+                raise ServiceError("choose an explicit non-metered model ID from this harness")
+            settings["model"] = selected["id"]
+        levels = self._effort_levels(connection, harness, selected["provider_model"] if model else None) or investigator.EFFORTS
+        if settings["effort"] not in levels:
+            raise ServiceError("unsupported investigator effort for this model")
         if path and not Path(path).is_absolute():
             raise ServiceError("investigator source folder must be an absolute path")
         if settings["enabled"]:
             if not investigator.is_source_available(path):
                 raise ServiceError("choose an available Xpedtr Git source checkout, or disable the investigator")
-            if not shutil.which(investigator.HARNESSES[harness]):
-                raise ServiceError("investigator harness is not installed on the daemon host")
+            if not row["installed"] or not row["healthy"] or not _load(row["supports_json"], {}).get("native_resume_verified"):
+                raise ServiceError("investigator harness must be installed, healthy, and verified for native resume")
         return settings
 
     def _pipeline_items(self, stages: Any) -> list[dict[str, Any]]:
@@ -1345,6 +1359,8 @@ class Service:
         **_: Any,
     ) -> dict[str, Any]:
         name = str(data.get("name", "")).strip()
+        if name == "investigator":
+            raise ServiceError("the investigator is managed by installation settings")
         if not name:
             raise ServiceError("role name is required")
         instructions = str(data.get("instructions", "")).strip()
@@ -1399,6 +1415,8 @@ class Service:
         name = data.get("name")
         patch = data.get("patch", {})
         scope = data.get("scope", "factory")
+        if name == "investigator":
+            raise ServiceError("the investigator is managed by installation settings")
         if not name or not isinstance(patch, dict):
             raise ServiceError("role name and an update object are required")
         if scope not in {"factory", "installation"}:
@@ -1479,6 +1497,8 @@ class Service:
         **_: Any,
     ) -> dict[str, Any]:
         name = data.get("name")
+        if name == "investigator":
+            raise ServiceError("the investigator is managed by installation settings")
         if not name:
             raise ServiceError("role name is required")
         with self.db.transaction() as connection:
@@ -1890,6 +1910,8 @@ class Service:
     ) -> dict[str, Any]:
         """Set a role's harness and model for this factory. "default" or null clears the override."""
         name = data.get("name") or data.get("role")
+        if name == "investigator":
+            raise ServiceError("the investigator is managed by installation settings")
         if not name:
             raise ServiceError("role name is required")
         clear = (None, "", "default")
@@ -2158,6 +2180,8 @@ class Service:
     ) -> dict[str, Any]:
         role_name = data.get("role")
         model_id = data.get("model")
+        if role_name == "investigator":
+            raise ServiceError("the investigator is managed by installation settings")
         if not role_name or not model_id:
             raise ServiceError("role and model are required")
         with self.db.transaction() as connection:
@@ -2412,6 +2436,8 @@ class Service:
             ).fetchone()
             if member is None:
                 raise ServiceError(f"member not found in this factory: {target_member}")
+            if member["role_name"] == "investigator":
+                raise ServiceError("the investigator accepts health incidents, not board assignments")
             task = connection.execute(
                 "SELECT * FROM tasks WHERE id = ? AND factory_id = ?",
                 (task_id, factory["id"]),
@@ -2907,6 +2933,8 @@ class Service:
         **_: Any,
     ) -> dict[str, Any]:
         role_name = data.get("role")
+        if role_name == "investigator" and not (automatic and actor == "monitor" and member_id is None):
+            raise ServiceError("the investigator is scheduled by the health monitor")
         if not role_name:
             raise ServiceError("role name is required")
         with self.db.transaction() as connection:
@@ -2917,6 +2945,8 @@ class Service:
             ).fetchone()
             if role is None:
                 raise ServiceError(f"role not found: {role_name}")
+            if role_name == "investigator" and role["source"] != "monitor":
+                raise ServiceError("investigator role is not monitor-managed")
             if factory["status"] != "active":
                 raise ServiceError(f"factory is {factory['status']}; resume it before spawning members")
             task_id = data.get("task")
@@ -3053,7 +3083,7 @@ class Service:
                 raise ServiceError(
                     f"model {model_id} belongs to harness {model['harness_id']}, not {harness_id}"
                 )
-            if automatic and resume_member and role_name == "team-lead":
+            if automatic and resume_member and role_name in {"team-lead", "investigator"}:
                 resumed = connection.execute(
                     """UPDATE members SET status='starting', updated_at=? WHERE id=? AND factory_id=?
                        AND role_id=? AND harness_id=? AND model_id IS ? AND status IN ('failed','stopped')
@@ -3061,7 +3091,7 @@ class Service:
                     (utc_now(), resume_member, factory["id"], role["id"], harness_id, model_id),
                 ).fetchone()
                 if resumed:
-                    self._event(connection, factory["id"], actor, "scheduler.lead_resuming", member_id=resume_member)
+                    self._event(connection, factory["id"], actor, "scheduler.lead_resuming" if role_name == "team-lead" else "health.investigator_resuming", member_id=resume_member)
                     return {"id": resume_member}
             handle = data.get("handle")
             if not handle:
@@ -3127,6 +3157,8 @@ class Service:
         **_: Any,
     ) -> dict[str, Any]:
         role_name = str(data.get("role") or "supervisor").strip()
+        if role_name == "investigator":
+            raise ServiceError("the investigator is managed by installation settings")
         harness_id = data.get("harness")
         session_id = str(data.get("session_id") or "").strip()
         if not role_name or not session_id:
@@ -3276,6 +3308,8 @@ class Service:
 
     def _member_cwd(self, member: dict[str, Any]) -> str | None:
         """Directory the native session was started in; native resume only finds it from there."""
+        if member.get("role_name") == "investigator":
+            return str(self.db.path.parent / "investigator-worktrees" / member["id"] / "xpedtr")
         with self.db.connect() as connection:
             root = connection.execute(
                 "SELECT worktree_root FROM factories WHERE id = ?", (member["factory_id"],)
@@ -3414,11 +3448,14 @@ class Service:
                     raise ServiceError("only the supervisor may deliver a completed result to the user")
             if not to_user:
                 to_member = connection.execute(
-                    "SELECT id, status FROM members WHERE factory_id = ? AND (id = ? OR handle = ?)",
+                    """SELECT m.id,m.status,r.name AS role_name FROM members m JOIN roles r ON r.id=m.role_id
+                       WHERE m.factory_id=? AND (m.id=? OR m.handle=?)""",
                     (factory["id"], recipient, recipient),
                 ).fetchone()
                 if to_member is None:
                     raise ServiceError(f"member not found: {recipient}")
+                if to_member["role_name"] == "investigator":
+                    raise ServiceError("the investigator accepts health incidents, not direct messages")
             task_id = data.get("task_id")
             if task_id:
                 task = connection.execute(

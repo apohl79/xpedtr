@@ -727,7 +727,7 @@ def test_legacy_multi_task_worker_keeps_bindings_but_cannot_claim_new_work(servi
     worker = service.member_spawn({'role': 'implementer', 'task': tasks[0]}, factory_id=fid)['id']
     with service.db.transaction() as con:
         con.execute('DROP TABLE member_assignments')
-        con.execute('DELETE FROM schema_migrations WHERE version=10')
+        con.execute('DELETE FROM schema_migrations WHERE version>=10')
         con.execute("INSERT INTO schema_migrations VALUES(9,'old')")
         service._event(con, fid, 'user', 'task.claimed', task_id=tasks[1], member_id=worker)
     service = Service(Database(service.db.path))

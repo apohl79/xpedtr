@@ -269,7 +269,8 @@ function inbox() {
     return `<article class="card inbox-item">
       <div class="inbox-message"><small>${esc(alert ? "Factory health" : kinds[item.kind] || item.kind)}</small><h3 class="question-text">${questionText(item, "summary")}</h3>
         ${why && why !== item.summary.trim() ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}
-        ${alert && item.details?.advice ? `<details><summary>Investigation · ${esc(item.details.investigation)}</summary><pre>${esc(item.details.advice)}</pre></details>` : ""}
+        ${alert && item.details?.investigation ? (item.details.advice ? `<details data-detail="investigation:${esc(item.id)}"><summary>Investigation · ${esc(item.details.investigation)}</summary><pre>${esc(item.details.advice)}</pre></details>` : `<p class="muted">Investigation · ${esc(item.details.investigation)}</p>`) : ""}
+        ${alert && item.details?.release ? `<p>Release · ${esc(item.details.release.status)}${item.details.release.reason ? `: ${esc(item.details.release.reason)}` : ""}</p>` : ""}
         ${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}
       </div>
       <div class="actions">${button(alert ? "Acknowledge" : "Reply…", alert ? "ack-health" : "reply", `data-id="${esc(item.id)}"`)}</div>
@@ -347,7 +348,7 @@ async function renderConversations() {
   if (updated) updated.scrollTop = samePage && !bottom ? scroll : updated.scrollHeight;
 }
 function team() {
-  const coordinators = [], workers = [], history = [];
+  const coordinators = [], workers = [], investigators = [], history = [];
   const tasks = new Map(state.tasks.map(task => [task.id, task]));
   for (const member of state.members) {
     const past = ["stopped", "failed"].includes(member.status);
@@ -362,14 +363,15 @@ function team() {
     const controls = member.native_session_ref ? button("Open session", "launch-member", target) + button("Terminal", "terminal-member", target) + button("Resume command", "open-member", target) : "";
     const last = state.events.find(event => event.member_id === member.id);
     const card = `<article class="card"><div class="row"><h3>@${esc(member.handle)}</h3><span class="chip status ${esc(member.status)}">${esc(status)}</span></div>
-      ${taskId ? `<div class="roster-task"><small>Session task${waiting ? (task.state === "waiting_user" ? " · Waiting for user" : " · Blocked") : ""}</small><button type="button" class="roster-task-link" aria-haspopup="dialog" data-action="task-detail" data-id="${esc(taskId)}">${esc(title)}</button></div>` : (!coordinator ? `<p class="muted">No assigned task</p>` : "")}
+      ${taskId ? `<div class="roster-task"><small>Session task${waiting ? (task.state === "waiting_user" ? " · Waiting for user" : " · Blocked") : ""}</small><button type="button" class="roster-task-link" aria-haspopup="dialog" data-action="task-detail" data-id="${esc(taskId)}">${esc(title)}</button></div>` : (!coordinator && member.role_name !== "investigator" ? `<p class="muted">No assigned task</p>` : "")}
       ${facts([["Role", role], ["Harness", member.harness_id || "Not assigned"], ["Model", member.model_id || "Harness default"], ["Last event", last?.type || "None"]])}
       ${controls || !past ? `<div class="actions">${controls}${past ? "" : button("Stop", "stop-member", target)}</div>` : ""}</article>`;
-    (past ? history : coordinator ? coordinators : workers).push(card);
+    (past ? history : coordinator ? coordinators : member.role_name === "investigator" ? investigators : workers).push(card);
   }
   const grid = (cards, empty) => `<div class="catalog roster">${cards.join("") || `<p class="empty">${empty}</p>`}</div>`;
   return heading("team", "Coordinators", "", coordinators.length) + grid(coordinators, "No active coordinators.")
     + heading("roles", "Task workers", "", workers.length) + grid(workers, "No active task workers.")
+    + (investigators.length ? heading("team", "Incident investigator", "", investigators.length) + grid(investigators, "") : "")
     + (history.length ? `<details class="roster-history" data-detail="session-history"><summary>Past sessions <small class="badge">${history.length}</small></summary>${grid(history, "")}</details>` : "");
 }
 function activity() {
@@ -570,7 +572,7 @@ async function action(name, element) {
     const choices = { [config.harness]: { installed: false, models: [] }, ...options.harnesses };
     const harnesses = Object.entries(choices).map(([kind, h]) => `<option value="${esc(kind)}" ${kind === config.harness ? "selected" : ""}>${esc(kind)}${h.installed ? "" : " (not installed)"}</option>`).join("");
     const efforts = [...new Set([...options.efforts, config.effort])].map(value => `<option ${value === config.effort ? "selected" : ""}>${esc(value)}</option>`).join("");
-    const fields = `<label class="check"><input type="checkbox" name="enabled" ${config.enabled ? "checked" : ""}>Enable automatic investigation</label><p class="muted">Health checks and Inbox alerts stay on when the investigator is off. Enabling it sends selected Xpedtr source and incident information to the chosen model.</p>`
+    const fields = `<label class="check"><input type="checkbox" name="enabled" ${config.enabled ? "checked" : ""}>Enable automatic investigation</label><p class="muted">Health checks and Inbox alerts stay on when the investigator is off. Enabling this authorizes a persistent investigator to diagnose incidents, repair Xpedtr in a separate worktree, and submit tested commits for automatic push to Xpedtr main and deployment on this host. It does not repair the factory’s product repositories.</p>`
       + `<label>Investigator harness<select name="harness">${harnesses}</select></label><div class="grid2"><label>Model ID<input name="model" list="investigator-models" value="${esc(config.model)}" placeholder="Choose or enter an explicit model ID"><datalist id="investigator-models"></datalist></label><label>Effort<select name="effort">${efforts}</select></label></div>`
       + folderField("Xpedtr source checkout (on the daemon host)", "source_dir", config.source_dir);
     openDialog("Incident investigator", fields, form => {

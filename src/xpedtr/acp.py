@@ -44,9 +44,11 @@ class ACPClient:
         observe: Callable[[dict[str, Any]], None] | None = None,
         xkodr_role: str | None = None,
         xkodr_session_name: str | None = None,
+        check_role_version: bool = True,
     ) -> None:
         if xkodr_role is not None and (not isinstance(xkodr_role, str) or len(xkodr_role.encode("utf-8")) > 10_000):
             raise ACPError("Xkodr role instructions must be text of at most 10,000 UTF-8 bytes")
+        self.check_role_version = check_role_version
         self.xkodr_session_name = xkodr_session_name
         self.xkodr_role = xkodr_role
         self.command = command
@@ -104,7 +106,7 @@ class ACPClient:
             capabilities = result.get("agentCapabilities", {})
             if not isinstance(capabilities, dict):
                 raise ACPError("invalid ACP agent capabilities")
-            if self.xkodr_role is not None:
+            if self.xkodr_role is not None and self.check_role_version:
                 identity = capabilities.get("_meta", {}).get("xkodr/sessionIdentity", {})
                 agent = identity.get("appServer", {}).get("userAgent", "")
                 version = re.match(r"^[^/\s]+/(\d+)\.(\d+)\.(\d+)(?:\s|$)", agent)

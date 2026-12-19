@@ -1,7 +1,9 @@
 import asyncio
-import json
 from datetime import datetime, UTC, timedelta
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from test_daemon import command, daemon
 from test_dispatch import factory
@@ -9,12 +11,11 @@ from test_scheduler import make_repository
 from xpedtr.db import Database
 from xpedtr.dispatch import dispatch_ready
 from xpedtr.health import (
-    claim_investigation,
-    investigate_one,
+    dispatch_investigations,
     reconcile,
     record_failure,
 )
-from xpedtr.service import Service
+from xpedtr.service import Service, ServiceError
 from xpedtr.scheduler import Scheduler
 
 
@@ -67,6 +68,7 @@ def test_dead_end_alert_survives_ten_passes_and_daemon_restart(daemon, tmp_path)
     assert (
         len(items) == 1 and items[0]["details"]["incident"] == "supervisor_unavailable"
     )
+    assert items[0]["details"]["failure_reason"] == "fixture"
     for _ in range(10):
         reconcile(service)
     process.terminate()
@@ -163,37 +165,127 @@ def test_ack_without_effect_is_not_a_completed_escalation(factory):
     assert not service.inbox_list({}, factory_id=fid)
 
 
-def test_investigator_claim_and_report_are_bounded(factory, monkeypatch):
+def enable_investigator(service):
+    service.model_register(
+        {
+            "harness_id": "fixture",
+            "provider_model": "diagnostic",
+            "cost_class": "subscription",
+        }
+    )
+    return service.installation_update(
+        {
+            "patch": {
+                "investigator": {
+                    "enabled": True,
+                    "harness": "fixture",
+                    "model": "diagnostic",
+                    "effort": "low",
+                    "source_dir": str(Path.cwd()),
+                }
+            }
+        }
+    )["investigator"]
+
+
+def test_monitor_resumes_its_member_retries_version_pin_once_and_respects_disable(
+    factory,
+):
     service, fid = factory
     record_failure(service, fid, "operation_failed", "fixture")
-    assert claim_investigation(service) is None
-    assert not service.conversation_list({}, factory_id=fid)["threads"]
-    config = {
-        "enabled": True,
-        "harness": "cli-claude",
-        "model": "claude-haiku-5-5",
-        "effort": "low",
-        "source_dir": str(Path.cwd()),
-    }
+    dispatch_investigations(service)
+    assert service.member_list({}, factory_id=fid) == []
+    config = enable_investigator(service)
     with service.db.transaction() as con:
         con.execute(
-            "INSERT OR REPLACE INTO installation_settings VALUES('investigator',?,'now')",
-            (json.dumps(config),),
+            """UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','unavailable','$.advice',?)""",
+            (
+                "Isolated diagnostics require verified Xkodr 2.10.2. Check for an Xpedtr compatibility update.",
+            ),
         )
-    claim = claim_investigation(service)
-    assert claim and claim[3]["facts"]["open_questions"] == 0
-    record_failure(service, fid, "operation_failed", "another-error")
-    assert claim_investigation(service) is None
-
-    async def advisory(kind, **settings):
-        return "Operator verification required."
-
-    monkeypatch.setattr("xpedtr.investigator.investigate", advisory)
-    asyncio.run(investigate_one(service, claim))
+    old = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    with patch("xpedtr.service.utc_now", return_value=old):
+        dispatch_investigations(service)
+    (member,) = service.member_list({}, factory_id=fid)
+    (first,) = service.inbox_list({}, factory_id=fid)
     assert (
-        service.inbox_list({}, factory_id=fid)[0]["details"]["advice"]
-        == "Operator verification required."
+        first["details"]["investigation"] == "queued"
+        and "advice" not in first["details"]
     )
+    assert first["details"]["investigator_member_id"] == member["id"]
+    assert first["details"]["investigator_config"] == {
+        k: v for k, v in config.items() if k != "enabled"
+    }
+    record_failure(service, fid, "operation_failed", "second")
+    dispatch_investigations(service)
+    assert (
+        len(service.events({"type": "health.investigation_queued"}, factory_id=fid))
+        == 1
+    )
+    with service.db.transaction() as con:
+        con.execute(
+            "UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','complete') WHERE id=?",
+            (first["id"],),
+        )
+    dispatch_investigations(service, {member["id"]})
+    assert (
+        len(service.events({"type": "health.investigation_queued"}, factory_id=fid))
+        == 1
+    )
+    with service.db.transaction() as con:
+        con.execute(
+            "UPDATE members SET status='stopped',session_ref='saved' WHERE id=?",
+            (member["id"],),
+        )
+    dispatch_investigations(Service(Database(service.db.path)))
+    (resumed,) = service.member_list({}, factory_id=fid)
+    assert (resumed["id"], resumed["session_ref"], resumed["status"]) == (
+        member["id"],
+        "saved",
+        "starting",
+    )
+    assert (
+        len(service.events({"type": "health.investigation_queued"}, factory_id=fid))
+        == 2
+    )
+    service.installation_update({"patch": {"investigator": {"enabled": False}}})
+    dispatch_investigations(service)
+    assert {
+        item["details"]["investigation"]
+        for item in service.inbox_list({}, factory_id=fid)
+    } == {"complete", "interrupted"}
+
+
+def test_investigator_is_not_a_factory_assignment_or_chat_target(factory):
+    service, fid = factory
+    enable_investigator(service)
+    record_failure(service, fid, "operation_failed", "fixture")
+    service.factory_update({"patch": {"concurrency_cap": 1}}, factory_id=fid)
+    lead = service.member_spawn({"role": "team-lead"}, factory_id=fid)
+    dispatch_investigations(service)
+    investigator = next(
+        m
+        for m in service.member_list({}, factory_id=fid)
+        if m["role_name"] == "investigator"
+    )
+    task = service.task_create({"title": "A factory task"}, factory_id=fid)
+    for op, data in [
+        ("member.spawn", {"role": "investigator"}),
+        ("message.send", {"to": investigator["id"], "body": "not evidence"}),
+        ("task.claim", {"id": task["id"], "assignee": investigator["id"]}),
+    ]:
+        with pytest.raises(ServiceError, match="investigator"):
+            service.execute_member(lead["member_token"], op, data)
+    with pytest.raises(ServiceError, match="investigator"):
+        service.role_update(
+            {"name": "investigator", "patch": {"instructions": "not trusted"}},
+            factory_id=fid,
+        )
+    with pytest.raises(ServiceError, match="investigator"):
+        service.factory_attach(
+            {"role": "investigator", "session_id": "untrusted", "harness": "fixture"},
+            factory_id=fid,
+        )
 
 
 def test_scheduler_restart_does_not_repeat_an_acknowledged_outage(factory, monkeypatch):

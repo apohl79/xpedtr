@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def utc_now() -> str:
@@ -160,6 +160,12 @@ class Database:
                        JOIN roles r ON r.id=m.role_id
                        WHERE r.name IN ('implementer','reviewer','verifier','integrator')"""
                 )
+            if version < 11:
+                # Advice-only consent is not permission for an autonomous repair member.
+                connection.execute("""UPDATE installation_settings SET value_json=json_set(value_json,'$.enabled',json('false'))
+                    WHERE key='investigator' AND json_extract(value_json,'$.enabled')=1""")
+                connection.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','interrupted')
+                    WHERE kind='operator.alert' AND json_extract(details_json,'$.investigation')='running'""")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("foreign key violations prevent database migration")
             if version < 5:

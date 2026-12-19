@@ -52,8 +52,9 @@ a process config override. This does not rewrite existing thread history.
 
 Automatic investigation is off by default. In **Installation → Incident investigator**,
 choose a supported harness, an explicit model ID, an effort level, and the absolute
-path to an Xpedtr Git checkout on the daemon host. Enabling this allows the model to
-receive selected Xpedtr source and incident information. No factory repository is
+path to an Xpedtr Git checkout on the daemon host. Enabling this authorizes automatic repair, push to Xpedtr `main`, and deployment
+on this host. An installation upgrading from the old advisory investigator must
+explicitly enable this authority. No factory repository is
 required. If the checkout is missing, leave the investigator off: health checks and
 operator alerts still run.
 
@@ -72,14 +73,17 @@ is unavailable or the escalation is still unresolved after 15 minutes, check
 **Inbox → Factory health**. Acknowledging an alert does not grant permission,
 unblock a card, or replay a message.
 
-Xpedtr can repair a missing delivery receipt backed by the recipient’s own
-acknowledgment, and restart a failed scheduler polling loop once. The optional
-investigator can suggest a source fix but cannot apply a patch, replay an
-ambiguous turn, or change an external harness. Investigations are limited to
-one start per installation per hour; disabling them does not disable recovery.
-The Xkodr launcher supports `gpt-6-luna` on verified Xkodr 2.10.2 with a native
-subscription login. It refuses unverified versions, API-key fallback, and factories
-with a hard spend cap.
+The monitor can repair a missing delivery receipt and restart a failed scheduler
+polling loop without a model. For other incidents it schedules a factory member
+with the investigator role and prefers its saved session for the next incident.
+Xkodr receives the role and `@` session title on ACP new/load without an
+investigator version allowlist. The investigator uses a worktree of the configured
+Xpedtr checkout, not a factory product repository. Find the session in **Team**
+and its findings on the **Inbox** health alert.
+
+For an external failure, expect a diagnosis rather than a speculative patch or
+a replay of an ambiguous turn. Risky or complex repairs go to the operator. For a proven, low-risk Xpedtr defect the investigator can
+commit a tested repair and request automatic release of that exact commit.
 
 ## Project status
 

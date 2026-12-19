@@ -9,21 +9,25 @@ import secrets
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack
 from collections.abc import Awaitable, Callable, Sequence
 from math import isfinite
 from typing import Any
 
+from .release_admission import turn_admission
 from .acp import ACPClient, ACPError
 from .blockers import finish_review
 from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
+from .investigation_turn import IncidentTurn
+from . import investigator
 from .service import Service, can_reply_to_chat
 from .supervision import next_review
 from .transcript import Transcript
 from .policy import evaluate_model
-from .worktrees import Workspace, WorktreeError, provision_worktrees
+from .worktrees import Workspace, WorktreeError, commit_metadata_roots, provision_worktrees
 
 
 PermissionHandler = Callable[[str, dict[str, Any]], Awaitable[str | None]]
@@ -213,7 +217,7 @@ class Scheduler:
                   )
                 """, (member_id,)
             ).fetchone()
-            if member is None:
+            if member is None or member['role_name'] == 'investigator':
                 return
             pending = connection.execute(
                 """
@@ -279,7 +283,7 @@ class Scheduler:
                 self._event(connection, member, "member.stopped", {"reason": "assignment_inactive"})
             return bool(changed)
 
-    def _workspace_config(self, member_id: str) -> tuple[str, str, list[dict[str, str]]] | None:
+    def _workspace_config(self, member_id: str, incident: IncidentTurn | None = None) -> tuple[str, str, list[dict[str, str]]] | None:
         with self.db.connect() as connection:
             row = connection.execute(
                 """
@@ -300,6 +304,11 @@ class Scheduler:
                 raise RuntimeError("harness is not installed and healthy")
             if not json.loads(row["supports_json"]).get("native_resume_verified"):
                 raise RuntimeError("harness native continuation has not been verified")
+            if incident:
+                if not incident.valid(connection, 'queued'):
+                    return None
+                return (row['factory_id'], str(self.db.path.resolve().parent / 'investigator-worktrees'),
+                        [{'id': 'xpedtr', 'path': incident.config['source_dir'], 'default_branch': 'HEAD'}])
             repos = [
                 dict(repo) for repo in connection.execute(
                     "SELECT id, path, default_branch FROM factory_repos WHERE factory_id = ? ORDER BY id",
@@ -309,7 +318,8 @@ class Scheduler:
             return row["factory_id"], row["worktree_root"], repos
 
     def _begin(
-        self, member_id: str, config: tuple[str, str, list[dict[str, str]]], workspace: Workspace
+        self, member_id: str, config: tuple[str, str, list[dict[str, str]]], workspace: Workspace,
+        incident: IncidentTurn | None = None,
     ) -> tuple[dict[str, Any], str] | None:
         token = secrets.token_urlsafe(32)
         now = utc_now()
@@ -338,7 +348,11 @@ class Scheduler:
                     (member["factory_id"],),
                 )
             ]
-            if (member["factory_id"], member["worktree_root"], current_repos) != config:
+            if incident:
+                if not incident.valid(connection, 'queued'):
+                    return None
+                member['effort'] = incident.config['effort']
+            elif (member["factory_id"], member["worktree_root"], current_repos) != config:
                 raise WorktreeError("factory worktree configuration changed during provisioning")
             supports = json.loads(member["supports_json"])
             if not member["installed"] or not member["healthy"]:
@@ -688,9 +702,11 @@ class Scheduler:
             )
             return result.rowcount == 1
 
-    async def _watch_stop(self, member_id: str) -> None:
+    async def _watch_stop(self, member_id: str, incident: IncidentTurn | None = None) -> None:
         while True:
             with self.db.connect() as connection:
+                if incident and not incident.valid(connection, 'running'):
+                    return
                 row = connection.execute(
                     """
                     SELECT m.status, f.status AS factory_status FROM members m
@@ -701,16 +717,18 @@ class Scheduler:
                 return
             await asyncio.sleep(self.poll_interval)
 
-    async def _prompt(self, client: ACPClient | CLIHarness, member_id: str, text: str) -> bool:
+    async def _prompt(self, client: ACPClient | CLIHarness, member_id: str, text: str, incident: IncidentTurn | None = None) -> bool:
         turn = asyncio.create_task(client.prompt(text))
-        stop = asyncio.create_task(self._watch_stop(member_id))
+        stop = asyncio.create_task(self._watch_stop(member_id, incident))
         try:
             done, _ = await asyncio.wait((turn, stop), return_when=asyncio.FIRST_COMPLETED)
             if stop in done:
                 turn.cancel()
                 await asyncio.gather(turn, return_exceptions=True)
                 return False
-            await turn
+            result = await turn
+            if incident and result.get('stopReason') != 'end_turn':
+                raise ACPError(f"Investigation did not finish: {result.get('stopReason')}")
             return True
         finally:
             stop.cancel()
@@ -746,8 +764,24 @@ class Scheduler:
         client: ACPClient | CLIHarness | None = None
         failure: str | None = None
         transcript: Transcript | None = None
+        managed = False
+        incident = None
+        startup = ExitStack()
         try:
-            config = self._workspace_config(member_id)
+            if not startup.enter_context(turn_admission(self.db.path.parent)):
+                return
+            with self.db.connect() as connection:
+                role = connection.execute("""SELECT r.name,r.source, EXISTS (SELECT 1 FROM events e WHERE
+                    e.factory_id=m.factory_id AND e.member_id=m.id AND e.actor='monitor' AND e.type='member.spawn_requested') AS scheduled
+                    FROM members m JOIN roles r ON r.id=m.role_id WHERE m.id=?""", (member_id,)).fetchone()
+                if role and role['name'] == 'investigator' and role['source'] == 'monitor':
+                    managed = True
+                    if not role['scheduled']:
+                        raise WorktreeError('Investigator has no monitor authorization.')
+                    incident = IncidentTurn.pending(connection, member_id)
+                    if not incident or not incident.valid(connection, 'queued'):
+                        return  # Do not replay a possibly side-effecting interrupted turn.
+            config = self._workspace_config(member_id, incident)
             if config is None:
                 return
             provisioning = asyncio.create_task(
@@ -758,7 +792,9 @@ class Scheduler:
             except asyncio.CancelledError:
                 await asyncio.gather(provisioning, return_exceptions=True)
                 raise
-            started = self._begin(member_id, config, workspace)
+            if incident and not investigator.is_source_available(str(workspace.cwd)):
+                raise WorktreeError('Committed investigator workspace is not an Xpedtr checkout.')
+            started = self._begin(member_id, config, workspace, incident)
             if started is None:
                 return
             member, token = started
@@ -811,7 +847,7 @@ class Scheduler:
                     member["harness_kind"], member["command"], json.loads(member["args_json"]),
                     cwd=member["cwd"], env_allowlist=json.loads(member["env_allowlist_json"]),
                     permission_mode=mode, mcp_env=self.mcp_env, instructions=member["instructions"],
-                    session_name=session_name,
+                    session_name=session_name, update=incident.observe_cli if incident else None,
                 )
             else:
                 launch_args = json.loads(member["args_json"])
@@ -825,14 +861,23 @@ class Scheduler:
                     if not member["session_ref"] and member["effort"]:
                         launch_args += ["-c", f"model_reasoning_effort={json.dumps(member['effort'])}"]
                     member["effort"] = None
+                if incident and is_xkodr and not member['session_ref']:
+                    roots = await asyncio.to_thread(commit_metadata_roots, workspace.cwd)
+                    launch_args += ['--sandbox', 'workspace-write', '-c', f'sandbox_workspace_write.writable_roots={json.dumps(roots)}']
                 transcript = Transcript(
                     self.db, member["factory_id"], member_id, member["run_id"],
                     hashlib.sha256(token.encode()).hexdigest(), member["session_ref"],
                 )
+                def observe(params):
+                    transcript.observe(params)
+                    if incident:
+                        incident.observe_acp(params, active_session)
+
                 client = ACPClient(
                     member["command"], launch_args, cwd=member["cwd"],
                     env_allowlist=json.loads(member["env_allowlist_json"]),
-                    permission=permission, update=update, observe=transcript.observe,
+                    permission=permission, update=update, observe=observe,
+                    check_role_version=not managed,
                     xkodr_role=member["instructions"] if is_xkodr else None,
                     xkodr_session_name=session_name if is_xkodr else None,
                 )
@@ -889,6 +934,27 @@ class Scheduler:
             if session in pending_usage:
                 save_usage(session, pending_usage[session])
             pending_usage.clear()
+            if incident:
+                while True:
+                    with self.db.connect() as connection:
+                        if not incident.valid(connection, 'queued'):
+                            return
+                    if self._set_status(member_id, 'busy', ('idle',)):
+                        break
+                    await asyncio.sleep(self.poll_interval)
+                if not incident.start(self.service):
+                    return
+                incident.capturing = True
+                prompt = investigator.incident_prompt(incident.details['incident'], {**incident.details, 'inbox_id': incident.inbox})
+                if not _native_instructions(member):
+                    prompt = f"{member['instructions']}\n\n{prompt}"
+                if not await self._prompt(client, member_id, prompt, incident):
+                    return
+                incident.capturing = False
+                status, advice = await incident.outcome(self.service, member['cwd'])
+                incident.finish(self.service, status, advice)
+                return
+            startup.close()
             while True:
                 if isinstance(client, ACPClient) and client.process is not None and client.process.returncode is not None:
                     raise RuntimeError("ACP process exited")
@@ -903,17 +969,19 @@ class Scheduler:
                     return
                 if row["factory_status"] == "active" and row["status"] == "idle":
                     item = self._next(member)
-                    if item and self._set_status(member_id, "busy", ("idle",)):
-                        if transcript is not None:
-                            transcript.boundary()
-                        if not await self._prompt(client, member_id, item[2]):
-                            return
-                        if transcript is not None:
-                            transcript.boundary()
-                            transcript.flush()
-                        self._finish_item(member, item[0], item[1])
-                        self._set_status(member_id, "idle", ("busy",))
-                        continue
+                    if item:
+                        with turn_admission(self.db.path.parent) as admitted:
+                            if admitted and self._set_status(member_id, "busy", ("idle",)):
+                                if transcript is not None:
+                                    transcript.boundary()
+                                if not await self._prompt(client, member_id, item[2]):
+                                    return
+                                if transcript is not None:
+                                    transcript.boundary()
+                                    transcript.flush()
+                                self._finish_item(member, item[0], item[1])
+                                self._set_status(member_id, "idle", ("busy",))
+                                continue
                     if item is None and self._retire_assignment(member):
                         return
                 await asyncio.sleep(self.poll_interval)
@@ -928,11 +996,25 @@ class Scheduler:
         except Exception as error:
             failure = type(error).__name__
         finally:
+            startup.close()
             if client is not None:
                 await client.close()
             if transcript is not None and transcript.active:
                 transcript.flush()
             self.clients.pop(member_id, None)
+            if managed:
+                if incident:
+                    incident.finish(self.service, 'unavailable' if failure else 'interrupted', failure or
+                                    'Investigation interrupted before completion. No action was replayed.')
+                if not failure:
+                    with self.db.transaction() as connection:
+                        changed = connection.execute("""UPDATE members SET status='stopped',token_hash=NULL,updated_at=?
+                            WHERE id=? AND status NOT IN ('failed','stopped')""", (utc_now(), member_id)).rowcount
+                        if changed:
+                            connection.execute("UPDATE runs SET ended_at=?,exit_reason='investigator_parked' WHERE member_id=? AND ended_at IS NULL",
+                                               (utc_now(), member_id))
+                            factory = connection.execute('SELECT factory_id FROM members WHERE id=?', (member_id,)).fetchone()[0]
+                            self._event(connection, {'id': member_id, 'factory_id': factory}, 'member.stopped', {'reason': 'investigator_parked'})
             if member is not None:
                 with self.db.transaction() as connection:
                     row = connection.execute("SELECT status FROM members WHERE id = ?", (member_id,)).fetchone()

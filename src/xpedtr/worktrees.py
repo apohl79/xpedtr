@@ -123,3 +123,11 @@ def provision_worktrees(
     paths = {item["id"]: Path(item["target"]) for item in specs}
     cwd = next(iter(paths.values())) if len(paths) == 1 else member_path
     return Workspace(cwd=cwd, repositories=paths)
+
+
+def commit_metadata_roots(cwd: Path) -> list[str]:
+    """A detached commit needs its worktree index/HEAD and objects, not shared refs or hooks."""
+    return [
+        _git(cwd, "rev-parse", "--absolute-git-dir").strip(),
+        _git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip(),
+    ]

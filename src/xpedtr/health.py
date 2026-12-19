@@ -7,7 +7,9 @@ import logging
 
 from .dispatch import _pending
 from .blockers import conditions
-from .investigator import is_source_available
+from .investigator import ROLE_INSTRUCTIONS, is_source_available
+from .policy import evaluate_model
+from .service import ServiceError, _id
 
 from .db import utc_now
 
@@ -24,6 +26,12 @@ def _alert(service, con, factory, kind, episode, title, action, **facts):
         VALUES(?,?,'operator.alert',?,?,?,?) ON CONFLICT(id) DO NOTHING""",
         (item, factory, title, action, json.dumps(details), utc_now()),
     ).rowcount
+    if not created and facts.get("failure_reason"):
+        con.execute(
+            """UPDATE inbox_items SET details_json=json_set(details_json,'$.failure_reason',?)
+            WHERE id=? AND json_extract(details_json,'$.failure_reason') IS NULL""",
+            (facts["failure_reason"], item),
+        )
     if created:
         service._event(
             con,
@@ -104,7 +112,7 @@ def reconcile(service):
                     EXISTS(SELECT 1 FROM tasks t WHERE t.factory_id=m.factory_id AND t.assignee_id=m.id
                         AND t.state NOT IN ('backlog','rejected','done')) AS assigned
                 FROM members m JOIN roles r ON r.id=m.role_id LEFT JOIN factory_bootstrap b ON b.factory_id=m.factory_id
-                WHERE m.factory_id=? AND m.status='failed'""",
+                WHERE m.factory_id=? AND m.status='failed' AND NOT (r.name='investigator' AND r.source='monitor')""",
                 (factory,),
             ):
                 managed = (
@@ -138,6 +146,10 @@ def reconcile(service):
                     if managed
                     else "Inspect the failed member and arrange recovery or reassignment."
                 )
+                reason = con.execute(
+                    "SELECT json_extract(data_json,'$.reason') FROM events WHERE id=?",
+                    (member["failure"],),
+                ).fetchone()
                 live.add(
                     _alert(
                         service,
@@ -148,6 +160,9 @@ def reconcile(service):
                         title,
                         f"{member['pending']} pending messages. {action}",
                         member_id=member["id"],
+                        failure_reason=str(reason[0])[:2048]
+                        if reason and reason[0]
+                        else None,
                     )
                 )
             deferred = con.execute(
@@ -232,108 +247,176 @@ def reconcile(service):
                     )
 
 
-def claim_investigation(service):
+_CONFIG_KEYS = ("harness", "model", "effort", "source_dir")
+_LEGACY_PIN = "Isolated diagnostics require verified Xkodr 2.10.2. Check for an Xpedtr compatibility update."
+
+
+def _schedule_member(service, con, factory, config, running):
+    previous_role = con.execute(
+        "SELECT * FROM roles WHERE factory_id=? AND name='investigator' ORDER BY version DESC LIMIT 1",
+        (factory,),
+    ).fetchone()
+    if (
+        previous_role
+        and previous_role["active"]
+        and previous_role["source"] != "monitor"
+    ):
+        raise ServiceError("the investigator name is already in use by a custom role")
+    if not previous_role or not previous_role["active"]:
+        con.execute(
+            """INSERT INTO roles(id,factory_id,name,version,instructions,permissions_json,stages_json,source,created_at)
+            VALUES(?,?,'investigator',?,?,'[]','[]','monitor',?)""",
+            (
+                _id("role"),
+                factory,
+                previous_role["version"] + 1 if previous_role else 1,
+                ROLE_INSTRUCTIONS,
+                utc_now(),
+            ),
+        )
+    # Only reuse a member previously scheduled by this monitor under this exact installation configuration.
+    candidates = con.execute(
+        """SELECT m.id,m.status,m.session_ref,i.details_json FROM inbox_items i
+        JOIN members m ON m.factory_id=i.factory_id AND m.id=json_extract(i.details_json,'$.investigator_member_id')
+        JOIN roles r ON r.id=m.role_id AND r.source='monitor' AND r.name='investigator'
+        WHERE i.factory_id=? AND i.kind='operator.alert' AND m.harness_id=? AND m.model_id=?
+          AND EXISTS (SELECT 1 FROM events e WHERE e.factory_id=m.factory_id AND e.member_id=m.id AND e.actor='monitor'
+            AND e.type='member.spawn_requested') ORDER BY i.rowid DESC""",
+        (factory, config["harness"], config["model"]),
+    )
+    previous = next(
+        (
+            row
+            for row in candidates
+            if json.loads(row["details_json"]).get("investigator_config") == config
+        ),
+        None,
+    )
+    if previous and previous["id"] in running:
+        return (
+            None  # The previous turn still owns its client and will park this member.
+        )
+    if previous and previous["status"] in {"idle", "starting", "busy"}:
+        return previous["id"]
+    return service.member_spawn(
+        {
+            "role": "investigator",
+            "harness": config["harness"],
+            "model": config["model"],
+        },
+        factory_id=factory,
+        actor="monitor",
+        automatic=True,
+        resume_member=previous["id"] if previous and previous["session_ref"] else None,
+    )["id"]
+
+
+def dispatch_investigations(service, running=(), *, now=None):
+    """Queue at most one incident. The scheduler owns turns and writes their outcome."""
     with service.db.transaction() as con:
-        value = con.execute(
+        row = con.execute(
             "SELECT value_json FROM installation_settings WHERE key='investigator'"
         ).fetchone()
-        config = json.loads(value[0]) if value else {}
+        settings = json.loads(row[0]) if row else {}
+        enabled = settings.get("enabled") and is_source_available(
+            settings.get("source_dir")
+        )
+        config = {k: settings.get(k) for k in _CONFIG_KEYS}
+        active = False
+        for work in con.execute("""SELECT i.*,f.status AS factory_status,m.status AS member_status
+                FROM inbox_items i JOIN factories f ON f.id=i.factory_id LEFT JOIN members m
+                ON m.id=json_extract(i.details_json,'$.investigator_member_id') WHERE i.kind='operator.alert'
+                AND json_extract(i.details_json,'$.investigation') IN ('queued','running')""").fetchall():
+            info = json.loads(work["details_json"])
+            reason = None
+            if not enabled or config != info.get("investigator_config"):
+                reason = "Investigator disabled, source unavailable, or installation settings changed."
+            elif work["status"] != "open" or work["factory_status"] != "active":
+                reason = "The incident is no longer open or its factory is not active."
+            elif work["member_status"] in (None, "stopped", "failed"):
+                reason = "The investigator stopped before reporting. Inspect its last activity before retrying."
+            if reason:
+                con.execute(
+                    """UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','interrupted','$.advice',?)
+                    WHERE id=?""",
+                    (reason, work["id"]),
+                )
+                service._event(
+                    con,
+                    work["factory_id"],
+                    "monitor",
+                    "health.investigation_finished",
+                    member_id=info.get("investigator_member_id"),
+                    data={"inbox_id": work["id"], "status": "interrupted"},
+                )
+            else:
+                active = True
         if (
-            not config.get("enabled")
-            or not is_source_available(config.get("source_dir"))
-            or con.execute("""SELECT 1 FROM events WHERE type='health.investigation_started'
-                AND julianday(ts)>julianday('now','-1 hour') LIMIT 1""").fetchone()
+            not enabled
+            or active
+            or con.execute("""SELECT 1 FROM events WHERE type IN ('health.investigation_started','health.investigation_queued')
+            AND julianday(ts)>julianday(COALESCE(?, 'now'),'-1 hour') LIMIT 1""", (now,)).fetchone()
         ):
-            return None
-        for row in con.execute("""SELECT i.id,i.factory_id,json_extract(i.details_json,'$.incident') AS incident,f.policy_json
-                FROM inbox_items i JOIN factories f ON f.id=i.factory_id WHERE kind='operator.alert' AND i.status='open' AND f.status='active'
-                AND json_extract(i.details_json,'$.investigation') IS NULL ORDER BY i.created_at""").fetchall():
+            return
+        for row in con.execute(
+            """SELECT i.*,f.policy_json FROM inbox_items i JOIN factories f ON f.id=i.factory_id
+                WHERE i.kind='operator.alert' AND i.status='open' AND f.status='active' AND
+                (json_extract(i.details_json,'$.investigation') IS NULL OR (json_extract(i.details_json,'$.investigation')='unavailable'
+                 AND json_extract(i.details_json,'$.advice')=?)) ORDER BY i.created_at,i.rowid""",
+            (_LEGACY_PIN,),
+        ).fetchall():
             policy = json.loads(row["policy_json"])
-            allowlist = policy.get("model_allowlist", [])
-            provider_model = config["model"].removeprefix("xkodr:") if config["harness"] == "xkodr" else config["model"]
+            model = con.execute(
+                "SELECT cost_class FROM models WHERE id=? AND harness_id=?",
+                (config["model"], config["harness"]),
+            ).fetchone()
             if (
                 policy.get("network") == "deny"
                 or policy.get("budget_usd") is not None
-                or con.execute(
-                    """SELECT 1 FROM models m JOIN harnesses h ON h.id=m.harness_id
-                    WHERE m.provider_model=? AND (h.id=? OR h.kind=?) AND m.cost_class='metered' LIMIT 1""",
-                    (provider_model, config["harness"], config["harness"]),
-                ).fetchone()
-                or allowlist
-                and not any(
-                    con.execute(
-                        """SELECT 1 FROM models m JOIN harnesses h ON h.id=m.harness_id
-                   WHERE m.id=? AND m.provider_model=? AND (h.id=? OR h.kind=?)""",
-                        (model, provider_model, config["harness"], config["harness"]),
-                    ).fetchone()
-                    for model in allowlist
+                or (
+                    model
+                    and (
+                        model["cost_class"] == "metered"
+                        or evaluate_model(
+                            policy, config["model"], model["cost_class"]
+                        ).outcome
+                        != "allow"
+                    )
                 )
             ):
                 continue
+            item, factory = row["id"], row["factory_id"]
+            try:
+                member = _schedule_member(service, con, factory, config, running)
+                if member is None:
+                    continue
+            except ServiceError as exc:
+                con.execute(
+                    "UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','unavailable','$.advice',?) WHERE id=?",
+                    (str(exc), item),
+                )
+                service._event(
+                    con,
+                    factory,
+                    "monitor",
+                    "health.investigation_finished",
+                    data={"inbox_id": item, "status": "unavailable"},
+                )
+                continue
             con.execute(
-                "UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','running') WHERE id=?",
-                (row["id"],),
+                """UPDATE inbox_items SET details_json=json_set(json_remove(details_json,'$.advice'),
+                '$.investigation','queued','$.investigator_member_id',?,'$.investigator_config',json(?)) WHERE id=?""",
+                (member, json.dumps(config), item),
             )
-            service._event(
-                con,
-                row["factory_id"],
-                "monitor",
-                "health.investigation_started",
-                data={"inbox_id": row["id"]},
-            )
-            facts = con.execute(
-                """SELECT
-                (SELECT COUNT(*) FROM tasks WHERE factory_id=:f AND state IN ('blocked','waiting_user')) AS blocked_tasks,
-                (SELECT COUNT(*) FROM members WHERE factory_id=:f AND status='failed') AS failed_members,
-                (SELECT COUNT(*) FROM messages WHERE factory_id=:f AND delivered_at IS NULL) AS pending_messages,
-                (SELECT COUNT(*) FROM inbox_items WHERE factory_id=:f AND kind='user.ask' AND status='open') AS open_questions""",
-                {"f": row["factory_id"]},
-            ).fetchone()
-            return (
-                row["id"],
-                row["factory_id"],
-                row["incident"],
-                {
-                    **{
-                        k: config[k]
-                        for k in ("harness", "model", "effort", "source_dir")
-                    },
-                    "facts": dict(facts),
-                },
-            )
-
-
-async def investigate_one(service, claim):
-    from .investigator import InvestigationUnavailable, investigate
-
-    item, factory, kind, config = claim
-    try:
-        advice = await investigate(kind, **config)
-        status = "complete"
-    except asyncio.CancelledError:
-        advice, status = "Investigation stopped before completion.", "interrupted"
-    except InvestigationUnavailable as exc:
-        advice, status = str(exc), "unavailable"
-    except Exception:
-        LOG.exception("Factory investigation failed")
-        advice, status = (
-            "Investigation failed; operator review required.",
-            "unavailable",
-        )
-    with service.db.transaction() as con:
-        changed = con.execute(
-            """UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation',?,'$.advice',?)
-            WHERE id=? AND factory_id=?""",
-            (status, advice[:16000], item, factory),
-        ).rowcount
-        if changed:
             service._event(
                 con,
                 factory,
                 "monitor",
-                "health.investigation_finished",
-                data={"inbox_id": item, "status": status},
+                "health.investigation_queued",
+                member_id=member,
+                data={"inbox_id": item},
             )
+            return
 
 
 def _scheduler_incident(service, *, recovered=False):
@@ -361,74 +444,35 @@ def _scheduler_incident(service, *, recovered=False):
 
 
 async def monitor(service, scheduler):
-    investigation = None
     repaired = False
     failed_loop = None
     confirming = True
-    try:
-        initialized = False
-        while True:
-            try:
-                if not initialized:
-                    with service.db.transaction() as con:
-                        con.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','interrupted')
-                            WHERE kind='operator.alert' AND json_extract(details_json,'$.investigation')='running'""")
-                    initialized = True
-                if investigation and not investigation.done():
-                    item, _, _, config = claim
-                    with service.db.connect() as con:
-                        active = con.execute(
-                            """SELECT s.value_json FROM installation_settings s, inbox_items i
-                            JOIN factories f ON f.id=i.factory_id WHERE s.key='investigator' AND i.id=?
-                            AND i.status='open' AND f.status='active'""",
-                            (item,),
-                        ).fetchone()
-                    current = json.loads(active[0]) if active else {}
-                    if (
-                        not current.get("enabled")
-                        or not is_source_available(current.get("source_dir"))
-                        or any(
-                            current.get(k) != config[k]
-                            for k in ("harness", "model", "effort", "source_dir")
-                        )
-                    ):
-                        investigation.cancel()
-                if (
-                    scheduler.loop_task is not None
-                    and scheduler.loop_task.done()
-                    and scheduler.loop_task is not failed_loop
-                ):
-                    if not scheduler.loop_task.cancelled():
-                        scheduler.loop_task.exception()
-                    _scheduler_incident(service)
-                    failed_loop = scheduler.loop_task
-                    confirming = False
-                    if not repaired:
-                        # Workers remain tracked; restart only the polling loop, never an ambiguous agent turn.
-                        scheduler.loop_task = None
-                        await scheduler.start()
-                        repaired = confirming = True
-                elif (
-                    confirming
-                    and scheduler.loop_task is not None
-                    and not scheduler.loop_task.done()
-                ):
-                    _scheduler_incident(service, recovered=True)
-                    confirming = False
-                reconcile(service)
-                if investigation is None or investigation.done():
-                    if investigation:
-                        completed, investigation = investigation, None
-                        completed.result()
-                    claim = claim_investigation(service)
-                    if claim:
-                        investigation = asyncio.create_task(
-                            investigate_one(service, claim)
-                        )
-            except Exception:
-                LOG.exception("Factory health check failed")
-            await asyncio.sleep(10)
-    finally:
-        if investigation:
-            investigation.cancel()
-            await asyncio.gather(investigation, return_exceptions=True)
+    while True:
+        try:
+            if (
+                scheduler.loop_task is not None
+                and scheduler.loop_task.done()
+                and scheduler.loop_task is not failed_loop
+            ):
+                if not scheduler.loop_task.cancelled():
+                    scheduler.loop_task.exception()
+                _scheduler_incident(service)
+                failed_loop = scheduler.loop_task
+                confirming = False
+                if not repaired:
+                    # Workers remain tracked; restart only the polling loop, never an ambiguous agent turn.
+                    scheduler.loop_task = None
+                    await scheduler.start()
+                    repaired = confirming = True
+            elif (
+                confirming
+                and scheduler.loop_task is not None
+                and not scheduler.loop_task.done()
+            ):
+                _scheduler_incident(service, recovered=True)
+                confirming = False
+            reconcile(service)
+            dispatch_investigations(service, getattr(scheduler, "workers", ()))
+        except Exception:
+            LOG.exception("Factory health check failed")
+        await asyncio.sleep(10)
