@@ -355,7 +355,7 @@ def dispatch_investigations(service, running=(), *, now=None):
             not enabled
             or active
             or con.execute("""SELECT 1 FROM events WHERE type IN ('health.investigation_started','health.investigation_queued')
-            AND julianday(ts)>julianday(COALESCE(?, 'now'),'-1 hour') LIMIT 1""", (now,)).fetchone()
+            AND julianday(ts)>julianday(COALESCE(?, 'now'),'-15 minutes') LIMIT 1""", (now,)).fetchone()
         ):
             return
         for row in con.execute(

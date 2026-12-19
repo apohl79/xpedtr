@@ -237,7 +237,11 @@ def test_monitor_resumes_its_member_retries_version_pin_once_and_respects_disabl
             "UPDATE members SET status='stopped',session_ref='saved' WHERE id=?",
             (member["id"],),
         )
-    dispatch_investigations(Service(Database(service.db.path)))
+    queued = datetime.fromisoformat(old)
+    reopened = Service(Database(service.db.path))
+    dispatch_investigations(reopened, now=(queued + timedelta(minutes=14, seconds=59)).isoformat())
+    assert len(service.events({"type": "health.investigation_queued"}, factory_id=fid)) == 1
+    dispatch_investigations(reopened, now=(queued + timedelta(minutes=15)).isoformat())
     (resumed,) = service.member_list({}, factory_id=fid)
     assert (resumed["id"], resumed["session_ref"], resumed["status"]) == (
         member["id"],
