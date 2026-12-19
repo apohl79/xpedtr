@@ -445,3 +445,21 @@ def test_terminal_member_failure_retains_one_connection_incident(factory):
     reconcile(service)
     (incident,) = service.inbox_list({"all": True}, factory_id=fid)
     assert incident["id"] == item and incident["status"] == "answered"
+
+
+def test_requested_reruns_run_serially_during_cooldown(factory):
+    service, fid = factory
+    enable_investigator(service)
+    for key in ('first', 'second'):
+        record_failure(service, fid, 'operation_failed', key)
+    with service.db.transaction() as con:
+        con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','retry_requested')")
+    dispatch_investigations(service)
+    dispatch_investigations(service)
+    queued = service.events({'type': 'health.investigation_queued'}, factory_id=fid)
+    assert len(queued) == 1
+    with service.db.transaction() as con:
+        assert con.execute("SELECT json_extract(details_json,'$.signature') FROM inbox_items WHERE json_extract(details_json,'$.investigation')='queued'").fetchone()[0] == 'first'
+        con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','complete') WHERE json_extract(details_json,'$.signature')='first'")
+    dispatch_investigations(service)
+    assert len(service.events({'type': 'health.investigation_queued'}, factory_id=fid)) == 2

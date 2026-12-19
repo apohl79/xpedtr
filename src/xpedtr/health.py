@@ -370,22 +370,22 @@ def dispatch_investigations(service, running=(), *, now=None):
                 )
             else:
                 active = True
-        if (
-            not enabled
-            or active
-            or con.execute("""SELECT 1 FROM events WHERE type IN ('health.investigation_started','health.investigation_queued')
-            AND julianday(ts)>julianday(COALESCE(?, 'now'),'-15 minutes') LIMIT 1""", (now,)).fetchone()
-        ):
+        if not enabled or active:
             return
+        cooling_down = con.execute("""SELECT 1 FROM events WHERE type IN ('health.investigation_started','health.investigation_queued')
+            AND julianday(ts)>julianday(COALESCE(?, 'now'),'-15 minutes') LIMIT 1""", (now,)).fetchone() is not None
         for row in con.execute(
             """SELECT i.*,f.policy_json FROM inbox_items i JOIN factories f ON f.id=i.factory_id
                 WHERE i.kind='operator.alert' AND f.status='active' AND
-                (COALESCE(json_extract(i.details_json,'$.investigation'),'pending')='pending' OR
+                (json_extract(i.details_json,'$.investigation')='retry_requested' OR
+                 (NOT ? AND (COALESCE(json_extract(i.details_json,'$.investigation'),'pending')='pending' OR
                  (json_extract(i.details_json,'$.investigation')='deferred' AND
                   julianday(json_extract(i.details_json,'$.deferred_at'))<=julianday(COALESCE(?, 'now'),'-15 minutes')) OR
                  (json_extract(i.details_json,'$.investigation')='unavailable'
-                 AND json_extract(i.details_json,'$.advice')=?)) ORDER BY i.created_at,i.rowid""",
-            (now, _LEGACY_PIN),
+                  AND json_extract(i.details_json,'$.advice')=?))))
+                ORDER BY CASE WHEN json_extract(i.details_json,'$.investigation')='retry_requested' THEN 0 ELSE 1 END,
+                         i.created_at,i.rowid""",
+            (cooling_down, now, _LEGACY_PIN),
         ).fetchall():
             policy = json.loads(row["policy_json"])
             model = con.execute(

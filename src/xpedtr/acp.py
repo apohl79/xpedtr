@@ -100,6 +100,7 @@ class ACPClient:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            limit=16 * 1024 * 1024,
         )
         self.reader = asyncio.create_task(self._read())
         self.usage_worker = asyncio.create_task(self._process_usage())

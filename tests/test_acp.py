@@ -452,3 +452,26 @@ for line in sys.stdin:
                            ("missing-provider", "wanted-provider"), ("mismatch", "wanted-provider"),
                            ("drift", "wanted-provider")):
         asyncio.run(scenario(mode, provider))
+
+
+def test_large_acp_frame_does_not_interrupt_prompt(tmp_path):
+    fixture = tmp_path / 'large.py'
+    fixture.write_text(FIXTURE.read_text().replace('"sessionUpdate": "fixture",', '"sessionUpdate": "fixture", "large": "A" * 262144,'))
+
+    async def scenario():
+        frames = []
+        async def update(_):
+            pass
+        async def permission(_):
+            return None
+        agent = ACPClient(sys.executable, [str(fixture)], cwd=str(tmp_path), env_allowlist=[],
+                          permission=permission, update=update, observe=lambda p: frames.append(p['update']))
+        try:
+            await agent.start()
+            await agent.open_session(mcp_stdio_command=None)
+            assert (await asyncio.wait_for(agent.prompt('report'), 5))['stopReason'] == 'end_turn'
+            assert any(len(frame.get('large', '')) == 262144 for frame in frames)
+        finally:
+            await agent.close()
+
+    asyncio.run(scenario())
