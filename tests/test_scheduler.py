@@ -537,23 +537,27 @@ def test_stopped_wake_requires_new_targeted_work_capacity_and_session(tmp_path):
     assert status() == "starting"
 
 
-@pytest.mark.parametrize('fault,can_replay', [
-    ('cannot resume model route openai/example: app-server connection is closed', True),
-    ('stream disconnected before completion', False),
+@pytest.mark.parametrize('method,fault,expected', [
+    ('session/prompt', 'cannot resume model route openai/example: app-server connection is closed', (2, 1, 1, 2, True)),
+    ('session/load', 'app-server connection is closed', (2, 0, 2, 1, True)),
+    ('session/new', 'connection reset by peer', (2, 1, 0, 0, False)),
+    ('initialize', 'connection refused', (2, 1, 0, 1, True)),
+    ('pre-write', 'ACP process exited', (2, 1, 1, 1, True)),
+    ('session/prompt', 'stream disconnected before completion', (2, 1, 1, 1, False)),
 ])
-def test_scheduler_reconnects_without_duplicating_ambiguous_prompt(tmp_path, monkeypatch, fault, can_replay):
+def test_scheduler_reconnects_without_duplicating_ambiguous_prompt(tmp_path, monkeypatch, method, fault, expected):
     repo = make_repository(tmp_path / 'repo')
     log = tmp_path / 'acp.log'
     monkeypatch.setenv('MOCK_ACP_LOG', str(log))
     monkeypatch.setattr(scheduler_module, '_RECONNECT_DELAYS', (0.01, 0.02))
     fixture = tmp_path / 'adapter.py'
     marker = tmp_path / 'interrupted'
-    fixture.write_text(FIXTURE.read_text().replace('        if pending is not None:', f'''
-        if not os.path.exists({str(marker)!r}):
-            open({str(marker)!r}, 'w').close()
-            send({{"id": message['id'], "error": {{"code": -32000, "message": {fault!r}}}}})
-            continue
-        if pending is not None:'''))
+    fixture.write_text(FIXTURE.read_text().replace('    if method == "initialize":', f'''
+    if method == {method!r} and not os.path.exists({str(marker)!r}):
+        open({str(marker)!r}, 'w').close()
+        send({{"id": message['id'], "error": {{"code": -32000, "message": {fault!r}}}}})
+        continue
+    if method == "initialize":'''))
 
     async def scenario():
         service = Service(Database(tmp_path / 'factory.db'))
@@ -565,21 +569,82 @@ def test_scheduler_reconnects_without_duplicating_ambiguous_prompt(tmp_path, mon
                 (sys.executable, json.dumps([str(fixture)])))
         factory = service.factory_create({'name': 'retry', 'repos': [str(repo)], 'worktree_root': str(tmp_path / 'trees')})
         mid = factory['bootstrap']['member_id']
+        if method == 'pre-write':
+            original = scheduler_module.ACPClient.prompt
+
+            async def close_before_write(client, text):
+                if not marker.exists():
+                    marker.touch()
+                    client.process.kill()
+                    await client.process.wait()
+                    await client.reader
+                return await original(client, text)
+
+            monkeypatch.setattr(scheduler_module.ACPClient, 'prompt', close_before_write)
+        if method == 'session/load':
+            with service.db.transaction() as con:
+                con.execute("UPDATE members SET session_ref='mock-session' WHERE id=?", (mid,))
         scheduler = Scheduler(service.db, mcp_command='xpedtr', poll_interval=0.01)
         await scheduler.start()
         try:
             def finished():
                 with service.db.connect() as con:
                     return con.execute('SELECT 1 FROM events WHERE member_id=? AND type=?',
-                                       (mid, 'scheduler.prompt_completed' if can_replay else 'member.failed')).fetchone()
+                                       (mid, 'scheduler.prompt_completed' if expected[-1] else 'member.failed')).fetchone()
             await eventually(finished)
             methods = log.read_text().splitlines()
-            assert methods.count('initialize') == 2
-            assert methods.count('session/new') == methods.count('session/load') == 1
-            assert methods.count('session/prompt') == (2 if can_replay else 1)
+            assert tuple(methods.count(name) for name in ('initialize', 'session/new', 'session/load', 'session/prompt')) == expected[:4]
             with service.db.connect() as con:
                 assert con.execute("SELECT 1 FROM inbox_items WHERE json_extract(details_json,'$.failure_reason') LIKE ?",
                                    ('%' + fault + '%',)).fetchone()
+        finally:
+            await scheduler.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('kind', ['cli-claude', 'cli-codex'])
+def test_scheduler_retries_cli_provider_refusal_on_native_session(tmp_path, monkeypatch, kind):
+    root = make_repository(tmp_path / 'repo')
+    adapter, calls = tmp_path / 'cli', tmp_path / 'calls'
+    adapter.write_text(f'''#!{sys.executable}
+import json, sys
+from pathlib import Path
+if '--help' in sys.argv:
+    raise SystemExit
+log = Path({str(calls)!r})
+first = not log.exists()
+with log.open('a') as f: print(json.dumps(sys.argv[1:]), file=f)
+def emit(**event): print(json.dumps(event))
+if {kind!r} == 'cli-claude':
+    emit(type='system', subtype='init', session_id='saved')
+    emit(type='result', is_error=first, result='ECONNREFUSED' if first else 'OK')
+else:
+    emit(type='thread.started', thread_id='saved')
+    if first: emit(type='turn.failed', error={{'message':'ECONNREFUSED'}})
+    else: emit(type='turn.completed')
+''')
+    adapter.chmod(0o700)
+    monkeypatch.setattr(scheduler_module, '_RECONNECT_DELAYS', (0.01,))
+
+    async def scenario():
+        service = Service(Database(tmp_path / 'factory.db'))
+        service.setup()
+        with service.db.transaction() as con:
+            con.execute("""INSERT INTO harnesses(id,kind,command,args_json,env_allowlist_json,supports_json,
+                authority_json,priority,installed,healthy,created_at,updated_at) VALUES
+                ('fixture',?,?,'[]','[]','{"native_resume_verified":true}','{}',0,1,1,'now','now')""", (kind, str(adapter)))
+        factory = service.factory_create({'name': 'retry', 'repos': [str(root)], 'worktree_root': str(tmp_path / 'wt')})
+        mid = factory['bootstrap']['member_id']
+        with service.db.transaction() as con:
+            con.execute("UPDATE members SET session_ref='saved' WHERE id=?", (mid,))
+        scheduler = Scheduler(service.db, mcp_command='xpedtr', poll_interval=.02)
+        await scheduler.start()
+        try:
+            await eventually(lambda: service.events({'type': 'scheduler.prompt_completed'}, factory_id=factory['id']))
+            argv = list(map(json.loads, calls.read_text().splitlines()))
+            assert len(argv) == 2 and argv[0][-1] == argv[1][-1]
+            assert all('saved' in args and ('--resume' if kind == 'cli-claude' else 'resume') in args for args in argv)
         finally:
             await scheduler.close()
 

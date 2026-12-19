@@ -31,6 +31,10 @@ class CLIHarnessError(RuntimeError):
     pass
 
 
+class CLIConnectFailed(CLIHarnessError):
+    """The provider refused the connection before the CLI reported any work."""
+
+
 UpdateHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -170,39 +174,54 @@ class CLIHarness:
                 raise CLIHarnessError("session is not open")
             process = await asyncio.create_subprocess_exec(
                 *self._argv(text), cwd=self.cwd, env=self.env, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, limit=16 * 1024 * 1024,
             )
             self.process = process
+            stderr = asyncio.create_task(_stderr_connection_error(process.stderr))
             try:
-                observed, failure = await asyncio.wait_for(self._read(process), self.turn_timeout)
+                observed, failure, progress = await asyncio.wait_for(self._read(process), self.turn_timeout)
                 await asyncio.wait_for(process.wait(), 30)
+                stderr_reason = await asyncio.wait_for(stderr, 5)
             except BaseException:
                 self._kill(process)
                 await process.wait()
                 raise
             finally:
+                stderr.cancel()
+                await asyncio.gather(stderr, return_exceptions=True)
                 self.process = None
+            if observed and self.session_id and self.session_id != observed:
+                raise CLIHarnessError("harness reported a different session id")
             if failure is not None or process.returncode != 0 or observed is None:
+                if failure and not progress and any(marker in failure.lower() for marker in (
+                    "connection refused", "econnrefused", "could not resolve host", "enotfound", "enetunreach",
+                )):
+                    if observed and self.session_id in (None, observed):
+                        self.session_id = observed
+                    raise CLIConnectFailed(failure)
+                if stderr_reason and failure in (None, "harness ended without completing the turn"):
+                    raise CLIHarnessError(f"CLI transport error: {stderr_reason}; turn outcome unknown")
                 raise CLIHarnessError(failure or "harness turn failed")
             if self.session_id is None:
                 self.session_id = observed
-            elif observed != self.session_id:
-                raise CLIHarnessError("harness reported a different session id")
             self.turn_started = True
             return {"stopReason": "end_turn"}
 
-    async def _read(self, process: asyncio.subprocess.Process) -> tuple[str | None, str | None]:
+    async def _read(self, process: asyncio.subprocess.Process) -> tuple[str | None, str | None, bool]:
         assert process.stdout is not None
         session: str | None = None
         failure: str | None = None
         completed = False
+        progress = False
         async for line in process.stdout:
             try:
                 event = json.loads(line)
             except ValueError:
+                progress = True
                 continue
             if not isinstance(event, dict):
+                progress = True
                 continue
             kind = event.get("type")
             if self.kind == "cli-claude":
@@ -212,6 +231,8 @@ class CLIHarness:
                     completed = True
                     if event.get("is_error"):
                         failure = _reason(event.get("result"))
+                else:
+                    progress = True
             else:
                 if kind == "thread.started" and isinstance(event.get("thread_id"), str):
                     session = event["thread_id"]
@@ -219,11 +240,13 @@ class CLIHarness:
                     completed = True
                 elif kind == "turn.failed":
                     failure = _reason((event.get("error") or {}).get("message"))
+                elif kind != "turn.started":
+                    progress = True
             if self.update is not None:
                 await self.update(event)
         if not completed and failure is None:
             failure = "harness ended without completing the turn"
-        return session, failure
+        return session, failure, progress
 
     @staticmethod
     def _kill(process: asyncio.subprocess.Process) -> None:
@@ -237,6 +260,20 @@ class CLIHarness:
         self.closed = True
         if self.process is not None:
             self._kill(self.process)
+
+
+async def _stderr_connection_error(stream: asyncio.StreamReader) -> str | None:
+    # CLI logs may contain credentials or task content. Retain only a known error category.
+    markers = (b"connection refused", b"connection reset", b"connection timed out", b"connection closed",
+               b"stream disconnected", b"error sending request for url", b"econnreset", b"econnrefused",
+               b"etimedout", b"network is unreachable", b"could not resolve host", b"enotfound")
+    previous = b""
+    reason = None
+    while chunk := await stream.read(8192):
+        data = previous + chunk.lower()
+        reason = next((marker.decode() for marker in markers if marker in data), reason)
+        previous = data[-32:]
+    return reason
 
 
 def _reason(message: Any) -> str:

@@ -93,3 +93,39 @@ def test_failure_reason_carries_the_harness_error_text():
     assert _reason(nested) == "harness reported an error: The 'm' model is not supported."
     assert _reason("plain failure") == "harness reported an error: plain failure"
     assert _reason(None) == "harness reported an error"
+
+
+@pytest.mark.parametrize('kind', ['cli-claude', 'cli-codex'])
+@pytest.mark.parametrize('started_work', [False, True])
+def test_provider_refusal_is_replayable_only_before_work(tmp_path, kind, started_work):
+    from xpedtr.cli_harness import CLIConnectFailed
+
+    if kind == 'cli-claude':
+        events = [{'type': 'system', 'subtype': 'init', 'session_id': 'sid'}]
+        if started_work:
+            events.append({'type': 'assistant', 'message': {'content': [{'type': 'tool_use'}]}})
+        events.append({'type': 'result', 'is_error': True, 'result': 'ECONNREFUSED'})
+    else:
+        events = [{'type': 'thread.started', 'thread_id': 'sid'}, {'type': 'turn.started'}]
+        if started_work:
+            events.append({'type': 'item.started', 'item': {'type': 'command_execution'}})
+        events.append({'type': 'turn.failed', 'error': {'message': 'ECONNREFUSED'}})
+    script = tmp_path / 'fixture'
+    script.write_text(f'#!{sys.executable}\nprint({chr(10).join(map(json.dumps, events))!r})\n')
+    script.chmod(0o700)
+    harness = CLIHarness(kind, str(script), [], cwd=str(tmp_path), env_allowlist=[])
+    harness.mcp, harness.session_id, harness.turn_started = ('x', []), 'sid', True
+    with pytest.raises(CLIHarnessError) as failure:
+        asyncio.run(harness.prompt('work'))
+    assert isinstance(failure.value, CLIConnectFailed) is (not started_work)
+
+
+def test_stderr_only_connection_error_is_classified_without_disclosing_log(tmp_path):
+    script = tmp_path / 'fixture'
+    script.write_text(f'#!{sys.executable}\nimport sys\nprint("secret: ECONNRESET", file=sys.stderr)\nsys.exit(1)\n')
+    script.chmod(0o700)
+    harness = CLIHarness('cli-codex', str(script), [], cwd=str(tmp_path), env_allowlist=[])
+    harness.mcp, harness.session_id, harness.turn_started = ('x', []), 'sid', True
+    with pytest.raises(CLIHarnessError, match='econnreset; turn outcome unknown') as failure:
+        asyncio.run(harness.prompt('work'))
+    assert 'secret' not in str(failure.value)

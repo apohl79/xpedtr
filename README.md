@@ -71,7 +71,17 @@ when its owner, deadline, prerequisite, or evidence changes. If a review leaves
 no next step, the lead’s escalation goes to the supervisor. If the supervisor
 is unavailable or the escalation is still unresolved after 15 minutes, check
 **Inbox → Factory health**. Acknowledging an alert does not grant permission,
-unblock a card, or replay a message.
+unblock a card, or replay a message. Health incidents remain in the investigator’s
+queue even after recovery or acknowledgment; the 15-minute cooldown delays
+investigation rather than dropping the incident. Resolved alerts are available with
+`xpedtr inbox list --all`.
+
+When a harness connection breaks, Xpedtr retries with backoff and loads the
+saved session when it has an ID. If Xkodr says it could not resume the model
+route, Xpedtr retries the turn. Claude Code and Codex CLI turns also retry
+a reported provider connection refusal if no work was observed. If the connection dropped after a turn or a
+new session might already have started, Xpedtr retries the connection but does
+not repeat that operation without confirmation.
 
 The monitor can repair a missing delivery receipt and restart a failed scheduler
 polling loop without a model. For other incidents it schedules a factory member

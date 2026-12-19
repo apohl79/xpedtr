@@ -13,6 +13,10 @@ class ACPError(RuntimeError):
     pass
 
 
+class ACPNotSent(ACPError):
+    """The request did not reach the output stream."""
+
+
 class ACPRequestError(ACPError):
     def __init__(self, error: Any):
         super().__init__(f"ACP request failed: {error}")
@@ -311,8 +315,10 @@ class ACPClient:
             return result
 
     async def request(self, method: str, params: dict[str, Any]) -> Any:
+        if self.closed:
+            raise ACPNotSent("ACP process is not running")
         if self.read_error:
-            raise ACPError(self.read_error)
+            raise ACPNotSent(self.read_error)
         self.next_id += 1
         request_id = self.next_id
         future = asyncio.get_running_loop().create_future()
@@ -332,7 +338,7 @@ class ACPClient:
     async def _write(self, message: dict[str, Any]) -> None:
         async with self.write_lock:
             if self.process is None or self.process.stdin is None or self.process.returncode is not None:
-                raise ACPError("ACP process is not running")
+                raise ACPNotSent("ACP process is not running")
             self.process.stdin.write((json.dumps(message, separators=(",", ":")) + "\n").encode())
             try:
                 await self.process.stdin.drain()

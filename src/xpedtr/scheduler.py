@@ -17,10 +17,10 @@ from math import isfinite
 from typing import Any
 
 from .release_admission import turn_admission
-from .acp import ACPClient, ACPError, ACPRequestError
+from .acp import ACPClient, ACPError, ACPNotSent, ACPRequestError
 from .blockers import finish_review
 from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
-from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
+from .cli_harness import CLI_KINDS, CLIConnectFailed, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .investigation_turn import IncidentTurn
@@ -48,7 +48,7 @@ _RECONNECT_DELAYS = (1, 5, 15)
 
 
 def _connection_error(error: Exception) -> bool:
-    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)):
+    if isinstance(error, (CLIConnectFailed, ConnectionError, TimeoutError, socket.gaierror)):
         return True
     if isinstance(error, OSError):
         return error.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENOTCONN}
@@ -60,7 +60,7 @@ def _connection_error(error: Exception) -> bool:
         "connection lost", "connection timed out", "connection aborted", "broken pipe",
         "stream disconnected", "error sending request for url", "network is unreachable",
         "failed to connect", "socket hang up", "network connection was lost", "connection was closed",
-        "dns error", "transport closed", "acp process exited", "acp process is not running",
+        "dns error", "could not resolve host", "enotfound", "enetunreach", "transport closed", "acp process exited", "acp process is not running",
         "acp process closed its input", "econnreset", "econnrefused", "etimedout",
     ))
 
@@ -454,7 +454,8 @@ class Scheduler:
         )
 
         if event_type == "member.failed":
-            health.queue_member_failure(self.service, connection, member["factory_id"], member["id"], event.lastrowid, data["reason"])
+            health.queue_member_failure(self.service, connection, member["factory_id"], member["id"], event.lastrowid, data["reason"],
+                                        connection_incident=data.get("connection_incident"))
         return event.lastrowid
 
     def _assignment_exception(self, connection: Any, member: dict[str, Any]) -> tuple[str, str, str] | None:
@@ -791,6 +792,7 @@ class Scheduler:
         client: ACPClient | CLIHarness | None = None
         failure: str | None = None
         transcript: Transcript | None = None
+        episode = None
         managed = False
         incident = None
         startup = ExitStack()
@@ -926,7 +928,6 @@ class Scheduler:
                             return
                     await asyncio.sleep(self.poll_interval)
                 opening_status = "busy"
-            episode = None
 
             async def connect():
                 nonlocal session_ref
@@ -950,7 +951,7 @@ class Scheduler:
                     except Exception as error:
                         if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
                             raise
-                        if attempted_open and not session_ref:
+                        if attempted_open and not session_ref and not isinstance(error, ACPNotSent):
                             session_ref = client.session_id
                             if not session_ref:
                                 # session/new may have succeeded before its response was lost.
@@ -1008,6 +1009,8 @@ class Scheduler:
                 save_usage(session, pending_usage[session])
             pending_usage.clear()
             async def reconnect(error, delay):
+                if incident:
+                    incident.capturing = False
                 await replace_connection(error, delay)
                 await connect()
                 if transcript is not None:
@@ -1016,6 +1019,11 @@ class Scheduler:
             async def send_prompt(text, investigation=None):
                 nonlocal episode
                 for attempt in range(len(_RECONNECT_DELAYS) + 1):
+                    if investigation:
+                        with self.db.connect() as connection:
+                            if not investigation.valid(connection, 'running'):
+                                return False
+                        investigation.capturing = True
                     try:
                         result = await self._prompt(client, member_id, text, investigation)
                         episode = None
@@ -1024,10 +1032,15 @@ class Scheduler:
                         if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
                             raise
                         await reconnect(error, _RECONNECT_DELAYS[attempt])
-                        if not (isinstance(error, ACPRequestError) and isinstance(error.message, str)
+                        if not isinstance(error, (ACPNotSent, CLIConnectFailed)) and not (isinstance(error, ACPRequestError) and isinstance(error.message, str)
                                 and error.message.startswith("cannot resume model route ")
                                 and error.message.endswith(": app-server connection is closed")):
-                            raise ACPError('Connection restored; prior turn outcome unknown. Inspect the session before replay.') from error
+                            detail = ('CLI session prepared for resume; provider reachability is unconfirmed'
+                                      if isinstance(client, CLIHarness) else 'Connection restored')
+                            raise ACPError(f'{detail}; prior turn outcome unknown. Inspect the session before replay.') from error
+                        if investigation:
+                            investigation.last_message = None
+                            investigation.report = ''
 
             if incident:
                 while True:
@@ -1135,7 +1148,10 @@ class Scheduler:
                             "UPDATE runs SET ended_at = ?, exit_reason = ? WHERE member_id = ? AND ended_at IS NULL",
                             (utc_now(), failure or "scheduler_shutdown", member_id),
                         )
-                        self._event(connection, member, "member.failed" if failure else "member.suspended", {"reason": failure or "scheduler_shutdown"})
+                        data = {"reason": failure or "scheduler_shutdown"}
+                        if failure and episode:
+                            data["connection_incident"] = episode
+                        self._event(connection, member, "member.failed" if failure else "member.suspended", data)
             elif failure:
                 with self.db.transaction() as connection:
                     result = connection.execute(
