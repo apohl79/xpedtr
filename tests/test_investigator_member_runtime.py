@@ -129,6 +129,8 @@ def test_monitor_incidents_resume_in_dedicated_worktree_with_session_metadata(ru
     assert service.member_show({"id": mid}, factory_id=fid)["status"] == "stopped", service.events(
         {}, factory_id=fid
     )[-5:]
+    with service.db.transaction() as con:
+        con.execute("UPDATE roles SET instructions='Old installation brief' WHERE id=(SELECT role_id FROM members WHERE id=?)", (mid,))
     reopened = Service(Database(service.db.path))
     dispatch_investigations(reopened, now="2020-01-01T00:14:59+00:00")
     assert len(service.events({"type": "health.investigation_queued"}, factory_id=fid)) == 1

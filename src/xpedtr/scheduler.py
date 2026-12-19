@@ -376,6 +376,7 @@ class Scheduler:
                 if not incident.valid(connection, 'queued'):
                     return None
                 member['effort'] = incident.config['effort']
+                member['instructions'] = investigator.ROLE_INSTRUCTIONS
             elif (member["factory_id"], member["worktree_root"], current_repos) != config:
                 raise WorktreeError("factory worktree configuration changed during provisioning")
             supports = json.loads(member["supports_json"])
