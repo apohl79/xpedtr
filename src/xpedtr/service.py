@@ -3718,7 +3718,10 @@ class Service:
             if not data.get("all", False):
                 clauses.append("status = 'open'")
             rows = connection.execute(
-                f"SELECT * FROM inbox_items WHERE {' AND '.join(clauses)} ORDER BY created_at",
+                f"""SELECT i.*, (SELECT m.body FROM messages m WHERE m.factory_id=i.factory_id AND m.to_user=1
+                    AND m.id=json_extract(i.details_json,'$.message_id') AND i.kind='user.ask'
+                    AND json_extract(i.details_json,'$.task_id') IS NULL) AS message_body
+                    FROM inbox_items i WHERE {' AND '.join(clauses)} ORDER BY created_at""",
                 values,
             )
             return [

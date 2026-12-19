@@ -16,9 +16,18 @@ SHARED_RULES = """You are a member of an Xpedtr factory. The factory board is th
 - Preserve work you did not make. Use isolated worktrees for writes unless the task says otherwise.
 - Keep messages short: outcome first, evidence links, open risk."""
 
+HANDOFF_ROUTING = (
+    "The Inbox is for communication with the human, not a relay. Send factory handoffs with message.send to the actual "
+    "member ID or handle. For an authorized external handoff on Xkodr, use available remote session tools to find the "
+    "verified owner session on a paired host and send it directly. Never guess a recipient, send credentials, or bypass "
+    "factory policy. Delivery is not acceptance. If no authorized route is known, ask the human once via user.ask for "
+    "the missing host/session or contact, not to forward a message or approve the same work again."
+)
+
 STALL_REVIEW = (
     "When the pipeline stalls, your job is to find a way forward, not just describe the wait. "
     "Trace dependent cards to their root blockers. Inspect prior questions, answers, decisions, evidence and owner handoffs. "
+    f"{HANDOFF_ROUTING} "
     "Clear satisfied conditions through the lead, or contact the person who can supply the missing input. "
     "If only the user can decide, actually send one task-linked user.ask with concrete options, a recommendation and a defer choice. "
     "Approval for a design is not approval for setup: present the design and ask separately about the next step if not yet asked. "

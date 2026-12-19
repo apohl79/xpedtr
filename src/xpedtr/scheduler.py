@@ -22,6 +22,7 @@ from .blockers import finish_review
 from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
 from .cli_harness import CLI_KINDS, CLIConnectFailed, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
+from .default_roles import HANDOFF_ROUTING
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .investigation_turn import IncidentTurn
 from . import health, investigator
@@ -572,7 +573,7 @@ class Scheduler:
                                "that separately and keep the remaining scope in intake for triage. Do not start "
                                "unauthorized work. Review intake for work with "
                                "clear acceptance criteria; unblock only resolved blockers and move eligible work to ready "
-                               "for the team lead. If nothing can start, explain the remaining blocker.\n")
+                               f"for the team lead. If nothing can start, explain the remaining blocker. {HANDOFF_ROUTING}\n")
                 prompt += f"{message['body']}\nAcknowledge this message with message.ack."
                 return ("message", message["id"], prompt)
             if event:

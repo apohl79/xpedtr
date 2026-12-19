@@ -37,7 +37,7 @@ _TOOLS = {
     "member.spawn": ("member.spawn", {"role": _STRING, "model": _STRING, "harness": _STRING, "task": _STRING, "handle": _STRING}, ["role"]),
     "member.stop": ("member.stop", {"id": _STRING}, ["id"]),
     "member.list": ("member.list", {}, []),
-    "message.send": ("message.send", {"to": _STRING, "body": _STRING, "task": _STRING,
+    "message.send": ("message.send", {"to": {**_STRING, "description": "Actual factory member ID or handle. Use user only for the human recipient, never to relay an agent handoff."}, "body": _STRING, "task": _STRING,
                                      "completion": {"type": "boolean", "description": "Supervisor only: explicitly deliver a Done task result to user in chat, once per task. Requires task. No user reply needed."},
                                      "in_reply_to": {"type": "string", "description": "Operator direct message ID for a solicited chat reply to user"}}, ["to", "body"]),
     "message.ack": ("message.ack", {"id": _STRING}, ["id"]),
