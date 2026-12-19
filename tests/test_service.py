@@ -758,6 +758,128 @@ def test_failed_assignment_retries_only_with_safe_session(service):
     assert (pending['id'], pending['status'], pending['session_ref']) == (worker, 'stopped', 'native-1')
 
 
+def test_supervisor_releases_only_failed_assignment_and_preserves_task_history(service, tmp_path):
+    fid = assignment_factory(service)
+    worktree_root = tmp_path / 'factory-worktrees'
+    service.factory_update({'patch': {'worktree_root': str(worktree_root)}}, factory_id=fid)
+    task = assignment_task(service, fid, 'recover same card')
+    supervisor = service.member_spawn({'role': 'supervisor'}, factory_id=fid)
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    worker = service.member_spawn({'role': 'implementer', 'task': task}, factory_id=fid)
+    reviewer = service.member_spawn({'role': 'reviewer'}, factory_id=fid)
+    member_worktree = worktree_root / worker['id']
+    member_worktree.mkdir(parents=True)
+    (member_worktree / 'partial.txt').write_text('preserve')
+    service.task_transition({'id': task, 'to': 'plan'}, factory_id=fid)
+    service.task_transition({'id': task, 'to': 'implement'}, factory_id=fid)
+    service.evidence_add(
+        {'task_id': task, 'kind': 'note', 'ref': 'partial-work', 'summary': 'Preserve this evidence'},
+        factory_id=fid,
+    )
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET session_ref='worker-session' WHERE id=?", (worker['id'],))
+        con.execute("UPDATE tasks SET reviewer_id=? WHERE id=?", (reviewer['id'], task))
+        service._event(
+            con, fid, 'reviewer', 'task.transitioned', task_id=task,
+            member_id=reviewer['id'], data={'from': 'review', 'to': 'implement'},
+        )
+    service.task_block(
+        {'id': task, 'on': 'member', 'owner': worker['id'], 'reason': 'worker failed'},
+        factory_id=fid,
+    )
+
+    with pytest.raises(ServiceError, match='permission denied'):
+        service.execute_member(
+            lead['member_token'], 'task.assignment.release',
+            {'id': task, 'expected_member': worker['id']},
+        )
+    beta = service.factory_create({'name': 'other factory', 'bootstrap_supervisor': False})['id']
+    other_task = service.task_create({'title': 'isolated'}, factory_id=beta)['id']
+    with pytest.raises(ServiceError, match='not found'):
+        service.execute_member(
+            supervisor['member_token'], 'task.assignment.release',
+            {'id': other_task, 'expected_member': worker['id']},
+        )
+    live_task = assignment_task(service, fid, 'live member guard')
+    live = service.member_spawn({'role': 'implementer', 'task': live_task}, factory_id=fid)
+    with pytest.raises(ServiceError, match='only failed or stopped'):
+        service.execute_member(
+            supervisor['member_token'], 'task.assignment.release',
+            {'id': live_task, 'expected_member': live['id']},
+        )
+
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (worker['id'],))
+    with pytest.raises(ServiceError, match='no longer assigned'):
+        service.execute_member(
+            supervisor['member_token'], 'task.assignment.release',
+            {'id': task, 'expected_member': 'wrong-member'},
+        )
+    released = service.execute_member(
+        supervisor['member_token'], 'task.assignment.release',
+        {'id': task, 'expected_member': worker['id']},
+    )
+    assert (released['state'], released['stage'], released['assignee_id']) == (
+        'in_progress', 'implement', None,
+    )
+    with service.db.connect() as con:
+        old_member = con.execute(
+            "SELECT status, session_ref, current_task_id FROM members WHERE id=?", (worker['id'],)
+        ).fetchone()
+        assert tuple(old_member) == ('failed', 'worker-session', None)
+        assert con.execute(
+            "SELECT 1 FROM member_assignments WHERE member_id=? AND task_id=?", (worker['id'], task)
+        ).fetchone() is None
+        assert con.execute(
+            "SELECT 1 FROM evidence WHERE task_id=? AND ref='partial-work'", (task,)
+        ).fetchone()
+    assert (member_worktree / 'partial.txt').read_text() == 'preserve'
+    with pytest.raises(ServiceError, match='no longer assigned'):
+        service.execute_member(
+            supervisor['member_token'], 'task.assignment.release',
+            {'id': task, 'expected_member': worker['id']},
+        )
+    with pytest.raises(ServiceError, match='independent reviewer'):
+        service.task_claim({'id': task, 'member_id': reviewer['id']}, factory_id=fid)
+    assert service.task_show({'id': task}, factory_id=fid)['reviewer_id'] == reviewer['id']
+    replacement = service.execute_member(
+        lead['member_token'], 'member.spawn',
+        {'role': 'implementer', 'task': task},
+    )
+    assert replacement['id'] != worker['id']
+    assert service.task_show({'id': task}, factory_id=fid)['assignee_id'] == replacement['id']
+    released_event = service.events({'type': 'task.assignment_released'}, factory_id=fid)
+    assert len(released_event) == 1
+    assert released_event[0]['task_id'] == task
+    assert released_event[0]['data'] == {'expected_member': worker['id'], 'unblocked': True}
+
+
+def test_assignment_release_preserves_non_member_blockers_and_requires_exact_owner(service):
+    fid = assignment_factory(service)
+    task = assignment_task(service, fid, 'preserve other blocker')
+    supervisor = service.member_spawn({'role': 'supervisor'}, factory_id=fid)
+    worker = service.member_spawn({'role': 'implementer', 'task': task}, factory_id=fid)
+    other_owner = service.member_spawn({'role': 'implementer'}, factory_id=fid)
+    service.task_transition({'id': task, 'to': 'plan'}, factory_id=fid)
+    service.task_transition({'id': task, 'to': 'implement'}, factory_id=fid)
+    service.task_block(
+        {'id': task, 'on': 'member', 'owner': other_owner['id'], 'reason': 'other member follow-up'},
+        factory_id=fid,
+    )
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (worker['id'],))
+    released = service.execute_member(
+        supervisor['member_token'], 'task.assignment.release',
+        {'id': task, 'expected_member': worker['id']},
+    )
+    assert (released['state'], released['blocked_on'], released['blocked_reason']) == (
+        'blocked', 'member', 'other member follow-up',
+    )
+    assert released['assignee_id'] is None
+    blocker = service.events({'type': 'task.blocked'}, factory_id=fid)[-1]
+    assert blocker['data']['owner'] == other_owner['id']
+
+
 def test_coordinators_and_worker_slots_are_separate(service):
     fid = assignment_factory(service)
     service.factory_update({'patch': {'concurrency_cap': 1}}, factory_id=fid)

@@ -96,6 +96,22 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                VALUES (?, ?, ?, ?, 'idle', ?, 'now', 'now')""",
             ("member-b", beta["id"], "reviewer", beta_role["id"], hashlib.sha256(b"beta-token").hexdigest()),
         )
+    recovery_task = service.task_create(
+        {"title": "same-card release", "acceptance_criteria": ["replacement pickup"]},
+        factory_id=alpha["id"],
+    )["id"]
+    service.task_transition({"id": recovery_task, "to": "ready"}, factory_id=alpha["id"])
+    recovery_worker = service.member_spawn(
+        {"role": "implementer", "task": recovery_task}, factory_id=alpha["id"],
+    )
+    service.task_transition({"id": recovery_task, "to": "plan"}, factory_id=alpha["id"])
+    service.task_transition({"id": recovery_task, "to": "implement"}, factory_id=alpha["id"])
+    service.task_block(
+        {"id": recovery_task, "on": "member", "reason": "worker failed"},
+        factory_id=alpha["id"],
+    )
+    with service.db.transaction() as connection:
+        connection.execute("UPDATE members SET status='failed' WHERE id=?", (recovery_worker["id"],))
 
     async def run():
         manager, endpoint = create_mcp(service)
@@ -105,6 +121,8 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                 async with streamable_http_client("http://localhost/mcp", http_client=client) as streams:
                     async with ClientSession(streams[0], streams[1]) as session:
                         await session.initialize()
+                        tool_names = {tool.name for tool in (await session.list_tools()).tools}
+                        assert "task.assignment.release" in tool_names
 
                         async def call(name, args, *, error=False):
                             result = await session.call_tool(name, args)
@@ -113,6 +131,12 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
 
                         context = await call("factory.context", {})
                         assert context["factory"]["id"] == alpha["id"]
+                        released = await call("task.assignment.release", {
+                            "id": recovery_task, "expected_member": recovery_worker["id"],
+                        })
+                        assert (released["state"], released["stage"], released["assignee_id"]) == (
+                            "in_progress", "implement", None,
+                        )
                         review = {"at": "2099-01-03T10:00:00+02:00", "reason": "Check the dependency"}
                         deferred = await call("factory.review_later", review)
                         assert deferred == {**review, "at": "2099-01-03T08:00:00.000+00:00"}
@@ -135,7 +159,7 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         await call("task.unblock", {"id": task_id})
                         assert (await call("finding.add", {"task": task_id, "severity": "major", "body": "bug"}))["task_id"] == task_id
                         assert (await call("evidence.add", {"task": task_id, "kind": "test", "ref": "test-ref", "summary": "passed"}))["task_id"] == task_id
-                        assert (await call("member.list", {}))[0]["id"] == "member-a"
+                        assert "member-a" in {member["id"] for member in await call("member.list", {})}
                         msg = await call("message.send", {"to": "agent", "body": "hello", "task": task_id})
                         assert msg["task_id"] == task_id
                         assert (await call("message.ack", {"id": msg["id"]}))["acknowledged_at"]

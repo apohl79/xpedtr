@@ -96,6 +96,7 @@ MEMBER_INPUTS = {
     "evidence.add": {"task_id", "kind", "ref", "summary"},
     "member.spawn": {"role", "model", "harness", "task", "handle"},
     "member.stop": {"id"},
+    "task.assignment.release": {"id", "expected_member"},
     "member.list": set(),
     "message.send": {"to", "body", "task_id", "in_reply_to", "completion"},
     "message.ack": {"id"},
@@ -316,6 +317,7 @@ class Service:
             "member.show": self.member_show,
             "member.spawn": self.member_spawn,
             "member.stop": self.member_stop,
+            "task.assignment.release": self.task_assignment_release,
             "member.open": self.member_open,
             "conversation.list": self.conversation_list,
             "conversation.send": self.conversation_send,
@@ -417,6 +419,8 @@ class Service:
                                 raise ServiceError("triage requires at least one acceptance criterion")
                             allowed = True
             if operation == "factory.review_later":
+                allowed = member["role_name"] == "supervisor"
+            if operation == "task.assignment.release":
                 allowed = member["role_name"] == "supervisor"
             if operation == "message.ack":
                 allowed = True
@@ -3305,6 +3309,132 @@ class Service:
             )
             self._event(connection, factory["id"], actor, "member.stopped", member_id=member["id"])
             return self.member_show({"id": member["id"]}, factory_id=factory["id"])
+
+    def task_assignment_release(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        task_id = data.get("id")
+        expected_member = data.get("expected_member")
+        if not task_id or not expected_member:
+            raise ServiceError("task id and expected member id are required")
+        if not member_id:
+            raise ServiceError("permission denied: task.assignment.release")
+
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            supervisor = connection.execute(
+                """SELECT r.name AS role_name FROM members m JOIN roles r ON r.id=m.role_id
+                   WHERE m.id=? AND m.factory_id=?""",
+                (member_id, factory["id"]),
+            ).fetchone()
+            if supervisor is None or supervisor["role_name"] != "supervisor":
+                raise ServiceError("permission denied: task.assignment.release")
+            task = connection.execute(
+                "SELECT * FROM tasks WHERE id=? AND factory_id=?",
+                (task_id, factory["id"]),
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            if task["state"] in {"backlog", "done", "rejected"}:
+                raise ServiceError("assignment cannot be released for an inactive task")
+            if task["assignee_id"] != expected_member:
+                raise ServiceError("task assignment changed; expected member is no longer assigned")
+            assigned = connection.execute(
+                "SELECT 1 FROM member_assignments WHERE member_id=? AND task_id=?",
+                (expected_member, task_id),
+            ).fetchone()
+            if assigned is None:
+                raise ServiceError("expected member is not bound to this task")
+            stale_member = connection.execute(
+                """SELECT m.status,r.name AS role_name FROM members m JOIN roles r ON r.id=m.role_id
+                   WHERE m.id=? AND m.factory_id=?""",
+                (expected_member, factory["id"]),
+            ).fetchone()
+            if stale_member is None or stale_member["role_name"] not in WORKER_ROLES:
+                raise ServiceError("expected member is not a worker in this factory")
+            if stale_member["status"] not in {"failed", "stopped"}:
+                raise ServiceError("only failed or stopped assignments can be released")
+
+            stage_field = {
+                "implement": "implementer_id",
+                "review": "reviewer_id",
+                "verify": "verifier_id",
+            }.get(task["stage"])
+            if stage_field and task[stage_field] not in {None, expected_member}:
+                raise ServiceError("task stage owner changed; expected member is no longer assigned")
+
+            has_dependency = connection.execute(
+                """SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_id
+                   WHERE d.task_id=? AND dependency.state<>'done' LIMIT 1""",
+                (task_id,),
+            ).fetchone() is not None
+            blocker = connection.execute(
+                """SELECT data_json FROM events WHERE factory_id=? AND task_id=? AND type='task.blocked'
+                   ORDER BY id DESC LIMIT 1""",
+                (factory["id"], task_id),
+            ).fetchone()
+            blocker_details = _load(blocker["data_json"], {}) if blocker else {}
+            unblock = (
+                task["state"] == "blocked"
+                and task["blocked_on"] == "member"
+                and blocker_details.get("owner") in {None, expected_member}
+                and not has_dependency
+                and not self._open_task_question(connection, factory["id"], task_id)
+            )
+            changes = ["assignee_id=NULL", "updated_at=?"]
+            values: list[Any] = [utc_now()]
+            if stage_field and task[stage_field] == expected_member:
+                changes.append(f"{stage_field}=NULL")
+            if unblock:
+                changes.extend(
+                    [
+                        "state=CASE WHEN stage IN ('new','ready') THEN stage ELSE 'in_progress' END",
+                        "blocked_on=NULL",
+                        "blocked_reason=NULL",
+                    ]
+                )
+            connection.execute(
+                f"UPDATE tasks SET {', '.join(changes)} WHERE id=? AND factory_id=? AND assignee_id=?",
+                (*values, task_id, factory["id"], expected_member),
+            )
+            connection.execute(
+                "DELETE FROM member_assignments WHERE member_id=? AND task_id=?",
+                (expected_member, task_id),
+            )
+            connection.execute(
+                "UPDATE members SET current_task_id=NULL WHERE id=? AND current_task_id=?",
+                (expected_member, task_id),
+            )
+            if unblock:
+                self._event(
+                    connection,
+                    factory["id"],
+                    actor,
+                    "task.unblocked",
+                    task_id=task_id,
+                    member_id=expected_member,
+                    data={"assignment_released": expected_member},
+                )
+            self._event(
+                connection,
+                factory["id"],
+                actor,
+                "task.assignment_released",
+                task_id=task_id,
+                member_id=expected_member,
+                data={"expected_member": expected_member, "unblocked": unblock},
+            )
+            released = connection.execute(
+                "SELECT * FROM tasks WHERE id=? AND factory_id=?",
+                (task_id, factory["id"]),
+            ).fetchone()
+            return self._task_view(connection, released)
 
     def _member_cwd(self, member: dict[str, Any]) -> str | None:
         """Directory the native session was started in; native resume only finds it from there."""

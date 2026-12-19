@@ -36,6 +36,10 @@ _TOOLS = {
     "evidence.add": ("evidence.add", {"task": _STRING, "kind": _STRING, "ref": _STRING, "summary": _STRING}, ["task", "kind", "ref", "summary"]),
     "member.spawn": ("member.spawn", {"role": _STRING, "model": _STRING, "harness": _STRING, "task": _STRING, "handle": _STRING}, ["role"]),
     "member.stop": ("member.stop", {"id": _STRING}, ["id"]),
+    "task.assignment.release": ("task.assignment.release", {
+        "id": _STRING,
+        "expected_member": {**_STRING, "description": "Failed or stopped worker member id currently assigned to this task"},
+    }, ["id", "expected_member"]),
     "member.list": ("member.list", {}, []),
     "message.send": ("message.send", {"to": {**_STRING, "description": "Actual factory member ID or handle. Use user only for the human recipient, never to relay an agent handoff."}, "body": _STRING, "task": _STRING,
                                      "completion": {"type": "boolean", "description": "Supervisor only: explicitly deliver a Done task result to user in chat, once per task. Requires task. No user reply needed."},
