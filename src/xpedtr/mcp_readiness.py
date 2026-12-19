@@ -73,6 +73,9 @@ def tool_failure(update):
     if update.get('sessionUpdate') == 'tool_call_update' and update.get('status') == 'failed':
         if str(update.get('title', '')).lower().startswith('xpedtr:'):
             output = update.get('rawOutput') or {}
+            meta = output.get('_meta') if isinstance(output, dict) else None
+            if isinstance(meta, dict) and meta.get('xpedtr/boardRejected') is True:
+                return None
             if not isinstance(output, dict) or not output.get('isError') or 'invalid or revoked member token' in str(output):
                 return 'ACP Xpedtr tool call failed'
     item = update.get('item')

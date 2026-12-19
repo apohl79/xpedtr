@@ -84,7 +84,7 @@ def create_mcp(service: Any, probes=None) -> tuple[StreamableHTTPSessionManager,
         ]
 
     @server.call_tool()
-    async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
+    async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent] | types.CallToolResult:
         request = server.request_context.request
         header = request.headers.get("authorization", "") if request else ""
         scheme, separator, token = header.partition(" ")
@@ -106,7 +106,11 @@ def create_mcp(service: Any, probes=None) -> tuple[StreamableHTTPSessionManager,
         try:
             result = execute(token, operation, payload)
         except Exception as error:
-            if probes is not None and (not isinstance(error, ServiceError) or "revoked member token" in str(error)):
+            if isinstance(error, ServiceError) and "revoked member token" not in str(error):
+                # ACP may discard isError while preserving the server's result metadata.
+                return types.CallToolResult(isError=True, _meta={"xpedtr/boardRejected": True},
+                                            content=[types.TextContent(type="text", text=str(error))])
+            if probes is not None:
                 with service.db.connect() as con:
                     owner = con.execute("""SELECT id FROM members WHERE token_hash=? UNION ALL
                         SELECT member_id FROM member_session_tokens WHERE token_hash=? LIMIT 1""",

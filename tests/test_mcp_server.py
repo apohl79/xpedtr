@@ -193,6 +193,13 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         assert result.isError and "not found" in result.content[0].text
                         result = await session.call_tool("factory.review_later", review)
                         assert result.isError and "permission denied" in result.content[0].text
+                        from xpedtr.mcp_readiness import tool_failure
+                        output = result.model_dump(by_alias=True, exclude={'isError'})
+                        update = {'sessionUpdate': 'tool_call_update', 'title': 'xpedtr: factory.review_later',
+                                  'status': 'failed', 'rawOutput': output}
+                        assert not tool_failure(update)
+                        output['_meta'] = None
+                        assert tool_failure(update)
                         assert service.execute("events", event_filter, factory_id=beta["id"]) == []
                         thread = "pair:member-b:you"
                         direct = service.execute("conversation.send", {"thread_id": thread, "body": "Status?"}, factory_id=beta["id"])
