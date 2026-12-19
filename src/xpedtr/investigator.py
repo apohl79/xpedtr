@@ -20,7 +20,10 @@ ROLE_INSTRUCTIONS = """You are the Xpedtr installation's incident investigator. 
 def incident_prompt(kind: str, details: dict) -> str:
     evidence = {key: value[:2048] for key in ("inbox_id", "member_id", "failure_reason", "terminal_failure", "prior_investigation", "signature", "episode", "alert_status")
                 if isinstance(value := details.get(key), str)}
-    return ("Investigate this Xpedtr factory health incident. Return your findings for the incident in the Inbox. "
+    review = ("For each remaining root wait, check whether the supervisor missed an available action, lacked "
+              "permissions or tools, or encountered a scheduler defect. Check for legitimate waits before intervening. "
+              if kind == "supervisor_blockers" else "")
+    return (review + "Investigate this Xpedtr factory health incident. Return your findings for the incident in the Inbox. "
             "If the alert is already closed, diagnose the recorded error without requesting a release or replaying work. "
             "Check the existing session and worktree for prior actions. Separate fixing the cause from recovering affected work. "
             "For open incidents, pursue safe Xpedtr repairs within your release authority. Check what still needs recovery "

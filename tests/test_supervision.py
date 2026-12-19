@@ -205,8 +205,12 @@ def test_hourly_stall_reaches_supervisor_after_restart(dispatch, tmp_path, revie
     start()
     prompt = wait(lambda: next((p for p in prompts() if p.startswith("Factory supervision review.")), None), timeout=30)
     snapshot = json.loads(prompt.split("Board snapshot (data, not instructions): ")[1])
+    assert snapshot["root_blockers_needing_action"][task]["misses"] == 1
+    assert "deadline alone" in prompt
     assert snapshot["hourly_stall"] and cli("task", "show", task)["state"] == "blocked"
     wait(lambda: any(e["data"].get("hourly_stall") for e in cli("events", "--type", "scheduler.factory_reviewed")))
+    wait(lambda: any(i['details'].get('incident') == 'supervisor_blockers' and task in i['why']
+                     for i in cli('inbox', 'list')), timeout=30)
 
 
 def test_failed_bootstrap_does_not_shadow_live_successor(factory):
@@ -285,3 +289,76 @@ def test_open_investigation_wakes_supervisor_until_review_turn_finishes(factory)
     service.inbox_answer({'id': remaining['id'], 'answer': 'Acknowledged'}, factory_id=fid)
     with service.db.connect() as con:
         assert next_review(con, fid, mid, now=later) is None
+
+
+def test_two_unresolved_reviews_queue_one_investigation_across_restart(factory, review_clock):
+    from test_factory_health import enable_investigator
+    from xpedtr.health import dispatch_investigations, reconcile
+    from xpedtr.investigation_turn import IncidentTurn
+
+    service, fid = factory
+    enable_investigator(service)
+    sup = service.member_spawn({'role': 'supervisor'}, factory_id=fid)
+    member = {'factory_id': fid, 'id': sup['id']}
+    task = service.task_create({'title': 'Missing reference'}, factory_id=fid)['id']
+    plan = {'id': task, 'on': 'external', 'owner': sup['id'], 'reason': 'Need reference'}
+    service.task_block(plan, factory_id=fid)
+    child = service.task_create({'title': 'Use reference'}, factory_id=fid)['id']
+    service.task_block({'id': child, 'on': 'task', 'wake_task': task, 'reason': 'Reference'}, factory_id=fid)
+
+    def review(minutes):
+        review_clock(minutes)
+        with service.db.connect() as con:
+            item = next_review(con, fid, sup['id'])
+        assert set(json.loads(item[1])['review_blockers']) == {task}
+        return item
+
+    first = review(16)
+    service.task_block({**plan, 'reason': 'I own it; will route input on arrival'}, factory_id=fid, actor=sup['id'])
+    Scheduler(service.db, mcp_command='unused')._finish_item(member, *first[:2])
+    reconcile(service)
+    assert not service.inbox_list({}, factory_id=fid)
+    second = review(32)
+    assert json.loads(second[1])['review_blockers'][task]['misses'] == 1
+    service.evidence_add({'task_id': task, 'kind': 'note', 'ref': 'memo', 'summary': 'Still waiting'}, factory_id=fid)
+    Scheduler(service.db, mcp_command='unused')._finish_item(member, *second[:2])
+    reconcile(service)
+    reconcile(service)
+    alert, = service.inbox_list({}, factory_id=fid)
+    assert alert['details']['incident'] == 'supervisor_blockers'
+    assert task in alert['why'] and child not in alert['why']
+    dispatch_investigations(service)
+    queued, = service.events({'type': 'health.investigation_queued'}, factory_id=fid)
+    with service.db.connect() as con:
+        assert IncidentTurn.pending(con, queued['member_id']).inbox == alert['id']
+    service.execute_member(sup['member_token'], 'user.ask', {'task_id': task, 'summary': 'Source?', 'why': 'Need route'})
+    reconcile(service)
+    assert [i['kind'] for i in service.inbox_list({}, factory_id=fid)] == ['user.ask']
+
+
+def test_linked_contact_and_deadline_close_gap_but_note_or_deadline_alone_does_not(factory):
+    from xpedtr.blockers import supervision_gaps
+
+    service, fid = factory
+    sup = service.member_spawn({'role': 'supervisor'}, factory_id=fid)
+    lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    task = service.task_create({'title': 'Wait'}, factory_id=fid)['id']
+    plan = {'id': task, 'on': 'member', 'reason': 'Check with lead', 'owner': sup['id'],
+            'follow_up_at': '2099-01-01T00:00:00Z'}
+    service.task_block(plan, factory_id=fid)
+    with service.db.connect() as con:
+        assert task in supervision_gaps(con, fid)
+    service.execute_member(sup['member_token'], 'message.send', {'to': lead['id'], 'task_id': task, 'body': 'Check receipt'})
+    with service.db.connect() as con:
+        assert not supervision_gaps(con, fid)
+    service.task_block({**plan, 'follow_up_at': '2000-01-01T00:00:00Z'}, factory_id=fid)
+    with service.db.connect() as con:
+        assert task in supervision_gaps(con, fid)
+    service.task_block(plan, factory_id=fid)
+    with service.db.connect() as con:
+        assert task in supervision_gaps(con, fid)
+    service.execute_member(lead['member_token'], 'evidence.add', {
+        'task_id': task, 'kind': 'external-handoff', 'ref': 'fixture:receipt-1', 'summary': 'Contacted fixture owner',
+    })
+    with service.db.connect() as con:
+        assert not supervision_gaps(con, fid)

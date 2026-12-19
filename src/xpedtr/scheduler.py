@@ -18,11 +18,11 @@ from typing import Any
 
 from .release_admission import turn_admission
 from .acp import ACPClient, ACPError, ACPNotSent, ACPRequestError
-from .blockers import finish_review
+from .blockers import finish_review, supervision_gaps
 from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
 from .cli_harness import CLI_KINDS, CLIConnectFailed, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
-from .default_roles import HANDOFF_ROUTING
+from .default_roles import BLOCKER_ACCOUNTABILITY, HANDOFF_ROUTING
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .investigation_turn import IncidentTurn
 from . import health, investigator
@@ -379,6 +379,10 @@ class Scheduler:
                 member['instructions'] = investigator.ROLE_INSTRUCTIONS
             elif (member["factory_id"], member["worktree_root"], current_repos) != config:
                 raise WorktreeError("factory worktree configuration changed during provisioning")
+            if member["role_name"] == "supervisor" and BLOCKER_ACCOUNTABILITY not in member["instructions"]:
+                updated = member["instructions"] + "\n- " + BLOCKER_ACCOUNTABILITY
+                if len(updated.encode()) <= 10_000:
+                    member["instructions"] = updated
             supports = json.loads(member["supports_json"])
             if not member["installed"] or not member["healthy"]:
                 raise RuntimeError("harness is not installed and healthy")
@@ -776,7 +780,16 @@ class Scheduler:
                 if result.rowcount:
                     self._event(connection, member, "message.delivered", {"message_id": item_id})
             elif kind == "factory_review":
-                self._event(connection, member, "scheduler.factory_reviewed", json.loads(item_id))
+                ticket = json.loads(item_id)
+                requested = ticket.pop("review_blockers", {})
+                current = supervision_gaps(connection, member["factory_id"])
+                unresolved = {}
+                for task, gap in requested.items():
+                    if current.get(task, {}).get("episode") == gap["episode"]:
+                        unresolved[task] = {**current[task], "misses": gap.get("misses", 0) + 1,
+                                            "first_review": gap.get("first_review", utc_now())}
+                ticket["unresolved_blockers"] = unresolved
+                self._event(connection, member, "scheduler.factory_reviewed", ticket)
             elif kind == "blocker_review":
                 finish_review(self.service, connection, member["factory_id"], member["id"], int(item_id))
             elif kind == "assignment":

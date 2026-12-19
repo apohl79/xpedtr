@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 
+from .blockers import supervision_gaps
 from .db import utc_now
 from .default_roles import STALL_REVIEW
 from .delivery import pending_deliveries
@@ -103,7 +104,11 @@ def next_review(con, factory, member, *, now=None):
         )
         if max(latest or 0, fresh[-1]["revision"] if fresh else 0) <= stopped:
             return None
-    if not recovery and not hourly_stall and not fresh and not due and not latest and not seen.get("more_done"):
+    previous = seen.get("unresolved_blockers", {})
+    gaps = supervision_gaps(con, factory)
+    retry = any(task in gaps and gaps[task]["episode"] == gap["episode"] and gap["misses"] == 1
+                for task, gap in previous.items())
+    if not retry and not recovery and not hourly_stall and not fresh and not due and not latest and not seen.get("more_done"):
         return None
     finished = con.execute(
         """SELECT e.id AS revision,t.id,t.title,t.parent_id,p.state AS parent_state
@@ -127,7 +132,12 @@ def next_review(con, factory, member, *, now=None):
     ):
         return None
     batch = (fresh or pending)[:12]
+    for task, gap in gaps.items():
+        prior = previous.get(task, {})
+        if prior.get("episode") == gap["episode"]:
+            gap.update(misses=prior["misses"], first_review=prior["first_review"])
     ticket = {
+        "review_blockers": gaps,
         "hourly_stall": hourly_stall,
         "through": latest or through,
         "recoveries": [row["revision"] for row in recovery],
@@ -137,6 +147,7 @@ def next_review(con, factory, member, *, now=None):
         "deferred": follow["id"] if due else seen.get("deferred", 0),
     }
     context = {
+        "root_blockers_needing_action": gaps,
         "hourly_stall": hourly_stall,
         "recent_changes": [dict(r) for r in changes],
         "newly_done": [dict(row) for row in finished],

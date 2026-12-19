@@ -24,10 +24,21 @@ HANDOFF_ROUTING = (
     "the missing host/session or contact, not to forward a message or approve the same work again."
 )
 
+BLOCKER_ACCOUNTABILITY = (
+    "Before finishing a review, reconcile each root blocker, not every dependent separately. A note, owner name, "
+    "deadline alone or promise to route future input is not action. Resolve it now or verify a live prerequisite "
+    "(wake_task), an existing linked question, or a real handoff. Have the follow-up owner contact the named source "
+    "via task-linked message.send; for external contact have the lead record evidence.add kind external-handoff "
+    "with the actual receipt ref and source. Record owner and a meaningful follow_up_at on task.block through the "
+    "lead when needed. Check again when due; never just extend the date. If only the human can supply a decision "
+    "or route, ask once. Park genuinely deferred work in Backlog with its restrictions. Do not duplicate asks, "
+    "manufacture activity, relax gates or mark work ready to silence a warning. Report missing tools to the lead."
+)
+
 STALL_REVIEW = (
     "When the pipeline stalls, your job is to find a way forward, not just describe the wait. "
     "Trace dependent cards to their root blockers. Inspect prior questions, answers, decisions, evidence and owner handoffs. "
-    f"{HANDOFF_ROUTING} "
+    f"{HANDOFF_ROUTING} {BLOCKER_ACCOUNTABILITY} "
     "Clear satisfied conditions through the lead, or contact the person who can supply the missing input. "
     "If only the user can decide, actually send one task-linked user.ask with concrete options, a recommendation and a defer choice. "
     "Approval for a design is not approval for setup: present the design and ask separately about the next step if not yet asked. "

@@ -6,7 +6,7 @@ import json
 import logging
 
 from .dispatch import _pending
-from .blockers import conditions
+from .blockers import conditions, supervision_gaps
 from .investigation_turn import IncidentTurn
 from .investigator import ROLE_INSTRUCTIONS, is_source_available
 from .policy import evaluate_model
@@ -219,6 +219,22 @@ def reconcile(service):
                         f"Inspect Activity event {deferred['id']} for the capacity, policy, or harness constraint. No limits were changed.",
                     )
                 )
+            review = con.execute(
+                """SELECT data_json FROM events WHERE factory_id=? AND type='scheduler.factory_reviewed'
+                   ORDER BY id DESC LIMIT 1""", (factory,),
+            ).fetchone()
+            missed = json.loads(review[0]).get("unresolved_blockers", {}) if review else {}
+            batches = {}
+            gaps = supervision_gaps(con, factory) if missed else None
+            if gaps:
+                for task, gap in gaps.items():
+                    prior = missed.get(task, {})
+                    if prior.get("episode") == gap["episode"] and prior["misses"] >= 2:
+                        batches.setdefault(prior["first_review"], []).append(f"{task}: {gap['missing']}")
+            for first, tasks in batches.items():
+                evidence = "Two supervisor reviews without a verified next action. " + "; ".join(tasks)
+                live.add(_alert(service, con, factory, "supervisor_blockers", first,
+                                "Supervisor review left blockers unresolved", evidence, failure_reason=evidence))
             current = None
             escalations = con.execute(
                 """SELECT e.id,e.data_json,m.to_member_id,review.data_json AS review
@@ -236,12 +252,15 @@ def reconcile(service):
                     continue
                 if current is None:
                     current = conditions(con, factory)
+                    if gaps is None:
+                        gaps = supervision_gaps(con, factory)
                 data = json.loads(escalation["data_json"])
                 seen = json.loads(escalation["review"]).get("conditions", {})
                 stalled = {
                     task
                     for task in data["tasks"]
-                    if task in current and current[task] == seen.get(task)
+                    if task in gaps and task in current and current[task] == seen.get(task)
+                    and (task not in missed or _without_supervisor(con, factory))
                 } - reported
                 if not stalled:
                     continue

@@ -118,3 +118,49 @@ def finish_review(service: Service, connection: sqlite3.Connection, factory: str
             )['id']
     service._event(connection, factory, 'scheduler', 'scheduler.blocker_escalated', member_id=lead,
                    data={'event_id': wake_id, 'tasks': stalled, 'supervisor_id': supervisor, 'message_id': message})
+
+
+def supervision_gaps(con, factory):
+    """Return missing actions by wait episode, not by the latest wording of a block."""
+    gaps = {}
+    for task, state in conditions(con, factory).items():
+        deps = state['dependencies'].values()
+        if any(s not in ('done', 'rejected', 'backlog') for s in deps) and not state['owner_unavailable']:
+            continue
+        # Rewording a wait, posting a note or changing its owner is not a new episode.
+        boundary = con.execute(
+            """SELECT coalesce(max(id),0) FROM events WHERE factory_id=? AND task_id=?
+               AND type IN ('task.created','task.transitioned','task.unblocked','inbox.answered')""",
+            (factory, task),
+        ).fetchone()[0]
+        if not state['owner'] or state['owner_unavailable']:
+            missing = 'available follow-up owner'
+        elif state['due'] is None:
+            missing = 'active prerequisite or documented contact with a next check'
+        elif state['due']:
+            missing = 'follow-up is overdue'
+        else:
+            # A newly extended deadline needs fresh contact after the previous check expired.
+            after = con.execute(
+                """SELECT coalesce(max(id),?) FROM events WHERE factory_id=? AND task_id=? AND id>?
+                   AND type='task.blocked' AND julianday(json_extract(data_json,'$.follow_up_at'))<=julianday('now')""",
+                (boundary, factory, task, boundary),
+            ).fetchone()[0]
+            contact = con.execute(
+                """SELECT 1 FROM events e JOIN messages m ON m.id=json_extract(e.data_json,'$.message_id')
+                   JOIN members recipient ON recipient.id=m.to_member_id
+                   WHERE e.factory_id=? AND e.task_id=? AND e.id>? AND e.type='message.sent'
+                   AND m.from_member_id=? AND recipient.id<>m.from_member_id
+                   AND recipient.status NOT IN ('failed','stopped')
+                   UNION ALL
+                   SELECT 1 FROM events e JOIN evidence v ON v.id=json_extract(e.data_json,'$.evidence_id')
+                   JOIN members m ON m.id=v.member_id JOIN roles r ON r.id=m.role_id
+                   WHERE e.factory_id=? AND e.task_id=? AND e.id>? AND e.type='evidence.added'
+                   AND r.name='team-lead' AND v.kind='external-handoff' AND trim(v.ref)<>'' LIMIT 1""",
+                (factory, task, after, state['owner'], factory, task, after),
+            ).fetchone()
+            if contact:
+                continue
+            missing = 'task-linked contact or external handoff receipt'
+        gaps[task] = {'episode': boundary, 'missing': missing}
+    return gaps
