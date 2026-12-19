@@ -13,6 +13,12 @@ class ACPError(RuntimeError):
     pass
 
 
+class ACPRequestError(ACPError):
+    def __init__(self, error: Any):
+        super().__init__(f"ACP request failed: {error}")
+        self.message = error.get("message") if isinstance(error, dict) else None
+
+
 PermissionHandler = Callable[[dict[str, Any]], Awaitable[str | None]]
 UpdateHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -73,6 +79,7 @@ class ACPClient:
         self.prompt_lock = asyncio.Lock()
         self.expected_model: str | None = None
         self.expected_provider: str | None = None
+        self.read_error: str | None = None
         self.model_error: str | None = None
         self.prompt_request_id: int | None = None
         self.pending_config_update: tuple[str, dict[str, Any]] | None = None
@@ -304,6 +311,8 @@ class ACPClient:
             return result
 
     async def request(self, method: str, params: dict[str, Any]) -> Any:
+        if self.read_error:
+            raise ACPError(self.read_error)
         self.next_id += 1
         request_id = self.next_id
         future = asyncio.get_running_loop().create_future()
@@ -388,7 +397,7 @@ class ACPClient:
                     future = self.pending.get(message["id"])
                     if future is not None and not future.done():
                         if "error" in message:
-                            future.set_exception(ACPError(f"ACP request failed: {message['error']}"))
+                            future.set_exception(ACPRequestError(message["error"]))
                         elif "result" in message:
                             future.set_result(message["result"])
                         else:
@@ -401,6 +410,7 @@ class ACPClient:
                 except ProcessLookupError:
                     pass
         finally:
+            self.read_error = error
             for future in tuple(self.pending.values()):
                 if not future.done():
                     future.set_exception(ACPError(error))

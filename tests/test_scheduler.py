@@ -535,3 +535,52 @@ def test_stopped_wake_requires_new_targeted_work_capacity_and_session(tmp_path):
     service.task_unblock({"id": task["id"]}, factory_id=factory_id)
     scheduler._wake_stopped(member_id)
     assert status() == "starting"
+
+
+@pytest.mark.parametrize('fault,can_replay', [
+    ('cannot resume model route openai/example: app-server connection is closed', True),
+    ('stream disconnected before completion', False),
+])
+def test_scheduler_reconnects_without_duplicating_ambiguous_prompt(tmp_path, monkeypatch, fault, can_replay):
+    repo = make_repository(tmp_path / 'repo')
+    log = tmp_path / 'acp.log'
+    monkeypatch.setenv('MOCK_ACP_LOG', str(log))
+    monkeypatch.setattr(scheduler_module, '_RECONNECT_DELAYS', (0.01, 0.02))
+    fixture = tmp_path / 'adapter.py'
+    marker = tmp_path / 'interrupted'
+    fixture.write_text(FIXTURE.read_text().replace('        if pending is not None:', f'''
+        if not os.path.exists({str(marker)!r}):
+            open({str(marker)!r}, 'w').close()
+            send({{"id": message['id'], "error": {{"code": -32000, "message": {fault!r}}}}})
+            continue
+        if pending is not None:'''))
+
+    async def scenario():
+        service = Service(Database(tmp_path / 'factory.db'))
+        service.setup()
+        with service.db.transaction() as con:
+            con.execute("""INSERT INTO harnesses(id,kind,command,args_json,env_allowlist_json,supports_json,
+                authority_json,priority,installed,healthy,created_at,updated_at) VALUES
+                ('fixture','acp',?,?,'["MOCK_ACP_LOG"]','{"native_resume_verified":true}','{}',0,1,1,'now','now')""",
+                (sys.executable, json.dumps([str(fixture)])))
+        factory = service.factory_create({'name': 'retry', 'repos': [str(repo)], 'worktree_root': str(tmp_path / 'trees')})
+        mid = factory['bootstrap']['member_id']
+        scheduler = Scheduler(service.db, mcp_command='xpedtr', poll_interval=0.01)
+        await scheduler.start()
+        try:
+            def finished():
+                with service.db.connect() as con:
+                    return con.execute('SELECT 1 FROM events WHERE member_id=? AND type=?',
+                                       (mid, 'scheduler.prompt_completed' if can_replay else 'member.failed')).fetchone()
+            await eventually(finished)
+            methods = log.read_text().splitlines()
+            assert methods.count('initialize') == 2
+            assert methods.count('session/new') == methods.count('session/load') == 1
+            assert methods.count('session/prompt') == (2 if can_replay else 1)
+            with service.db.connect() as con:
+                assert con.execute("SELECT 1 FROM inbox_items WHERE json_extract(details_json,'$.failure_reason') LIKE ?",
+                                   ('%' + fault + '%',)).fetchone()
+        finally:
+            await scheduler.close()
+
+    asyncio.run(scenario())

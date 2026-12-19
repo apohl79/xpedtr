@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import tempfile
 import time
 import uuid
@@ -15,14 +17,14 @@ from math import isfinite
 from typing import Any
 
 from .release_admission import turn_admission
-from .acp import ACPClient, ACPError
+from .acp import ACPClient, ACPError, ACPRequestError
 from .blockers import finish_review
 from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
 from .cli_harness import CLI_KINDS, CLIHarness, CLIHarnessError
 from .db import Database, utc_now
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .investigation_turn import IncidentTurn
-from . import investigator
+from . import health, investigator
 from .service import Service, can_reply_to_chat
 from .supervision import next_review
 from .transcript import Transcript
@@ -40,6 +42,27 @@ def _native_instructions(member: dict[str, Any]) -> bool:
 
 class ModelPolicyError(RuntimeError):
     pass
+
+
+_RECONNECT_DELAYS = (1, 5, 15)
+
+
+def _connection_error(error: Exception) -> bool:
+    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+    if isinstance(error, OSError):
+        return error.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENOTCONN}
+    if not isinstance(error, (ACPError, CLIHarnessError)):
+        return False
+    text = str(error).lower()
+    return any(marker in text for marker in (
+        "connection is closed", "connection closed", "connection refused", "connection reset",
+        "connection lost", "connection timed out", "connection aborted", "broken pipe",
+        "stream disconnected", "error sending request for url", "network is unreachable",
+        "failed to connect", "socket hang up", "network connection was lost", "connection was closed",
+        "dns error", "transport closed", "acp process exited", "acp process is not running",
+        "acp process closed its input", "econnreset", "econnrefused", "etimedout",
+    ))
 
 
 async def _deny_permission(member_id: str, request: dict[str, Any]) -> None:
@@ -421,14 +444,18 @@ class Scheduler:
             Path(temporary).unlink(missing_ok=True)
         return str(path)
 
-    def _event(self, connection: Any, member: dict[str, Any], event_type: str, data: dict[str, Any]) -> None:
-        connection.execute(
+    def _event(self, connection: Any, member: dict[str, Any], event_type: str, data: dict[str, Any]) -> int:
+        event = connection.execute(
             """
             INSERT INTO events(factory_id, ts, actor, type, member_id, data_json)
             VALUES (?, ?, 'scheduler', ?, ?, ?)
             """,
             (member["factory_id"], utc_now(), event_type, member["id"], json.dumps(data)),
         )
+
+        if event_type == "member.failed":
+            health.queue_member_failure(self.service, connection, member["factory_id"], member["id"], event.lastrowid, data["reason"])
+        return event.lastrowid
 
     def _assignment_exception(self, connection: Any, member: dict[str, Any]) -> tuple[str, str, str] | None:
         row = connection.execute(
@@ -840,47 +867,53 @@ class Scheduler:
                 elif session_id == active_session:
                     save_usage(session_id, snapshot)
 
-            session_name = "@" + member["handle"].lstrip("@")
-            if member["harness_kind"] in CLI_KINDS:
-                mode = member["role_mode"] or json.loads(member["policy_json"]).get("permission_mode", "ask")
-                client = CLIHarness(
-                    member["harness_kind"], member["command"], json.loads(member["args_json"]),
-                    cwd=member["cwd"], env_allowlist=json.loads(member["env_allowlist_json"]),
-                    permission_mode=mode, mcp_env=self.mcp_env, instructions=member["instructions"],
-                    session_name=session_name, update=incident.observe_cli if incident else None,
-                )
-            else:
-                launch_args = json.loads(member["args_json"])
-                is_xkodr = Path(member["command"]).name == "xkodr-acp"
-                if is_xkodr and not any(arg.split("=", 1)[0] in {"--role-instructions", "--role-instructions-file"} for arg in launch_args):
-                    # Old adapters silently ignore the session metadata. Require the matching CLI option,
-                    # but leave the process default empty: the role itself travels only on new/load.
-                    launch_args.append("--role-instructions=")
-                if member["effort"] and is_xkodr:
-                    # xkodr-acp has no effort option; it takes thread config overrides, but the app-server rejects them for a thread it already loaded, so only a new session gets one.
-                    if not member["session_ref"] and member["effort"]:
-                        launch_args += ["-c", f"model_reasoning_effort={json.dumps(member['effort'])}"]
-                    member["effort"] = None
-                if incident and is_xkodr and not member['session_ref']:
-                    roots = await asyncio.to_thread(commit_metadata_roots, workspace.cwd)
-                    launch_args += ['--sandbox', 'workspace-write', '-c', f'sandbox_workspace_write.writable_roots={json.dumps(roots)}']
-                transcript = Transcript(
-                    self.db, member["factory_id"], member_id, member["run_id"],
-                    hashlib.sha256(token.encode()).hexdigest(), member["session_ref"],
-                )
-                def observe(params):
-                    transcript.observe(params)
-                    if incident:
-                        incident.observe_acp(params, active_session)
+            session_ref = member['session_ref']
+            effort = member['effort']
 
-                client = ACPClient(
-                    member["command"], launch_args, cwd=member["cwd"],
-                    env_allowlist=json.loads(member["env_allowlist_json"]),
-                    permission=permission, update=update, observe=observe,
-                    check_role_version=not managed,
-                    xkodr_role=member["instructions"] if is_xkodr else None,
-                    xkodr_session_name=session_name if is_xkodr else None,
-                )
+            async def make_client():
+                nonlocal transcript, effort
+                session_name = "@" + member["handle"].lstrip("@")
+                if member["harness_kind"] in CLI_KINDS:
+                    mode = member["role_mode"] or json.loads(member["policy_json"]).get("permission_mode", "ask")
+                    return CLIHarness(
+                        member["harness_kind"], member["command"], json.loads(member["args_json"]),
+                        cwd=member["cwd"], env_allowlist=json.loads(member["env_allowlist_json"]),
+                        permission_mode=mode, mcp_env=self.mcp_env, instructions=member["instructions"],
+                        session_name=session_name, update=incident.observe_cli if incident else None,
+                    )
+                else:
+                    launch_args = json.loads(member["args_json"])
+                    is_xkodr = Path(member["command"]).name == "xkodr-acp"
+                    if is_xkodr and not any(arg.split("=", 1)[0] in {"--role-instructions", "--role-instructions-file"} for arg in launch_args):
+                        # Old adapters silently ignore the session metadata. Require the matching CLI option,
+                        # but leave the process default empty: the role itself travels only on new/load.
+                        launch_args.append("--role-instructions=")
+                    if member["effort"] and is_xkodr:
+                        # xkodr-acp has no effort option; it takes thread config overrides, but the app-server rejects them for a thread it already loaded, so only a new session gets one.
+                        if not session_ref and member["effort"]:
+                            launch_args += ["-c", f"model_reasoning_effort={json.dumps(member['effort'])}"]
+                        effort = None
+                    if incident and is_xkodr and not session_ref:
+                        roots = await asyncio.to_thread(commit_metadata_roots, workspace.cwd)
+                        launch_args += ['--sandbox', 'workspace-write', '-c', f'sandbox_workspace_write.writable_roots={json.dumps(roots)}']
+                    transcript = Transcript(
+                        self.db, member["factory_id"], member_id, member["run_id"],
+                        hashlib.sha256(token.encode()).hexdigest(), session_ref,
+                    )
+                    def observe(params):
+                        transcript.observe(params)
+                        if incident:
+                            incident.observe_acp(params, active_session)
+
+                    return ACPClient(
+                        member["command"], launch_args, cwd=member["cwd"],
+                        env_allowlist=json.loads(member["env_allowlist_json"]),
+                        permission=permission, update=update, observe=observe,
+                        check_role_version=not managed,
+                        xkodr_role=member["instructions"] if is_xkodr else None,
+                        xkodr_session_name=session_name if is_xkodr else None,
+                    )
+            client = await make_client()
             opening_status = "starting"
             if isinstance(client, CLIHarness) and not member["session_ref"]:
                 # A fresh CLI session needs a real model turn to obtain its native ID.
@@ -893,22 +926,62 @@ class Scheduler:
                             return
                     await asyncio.sleep(self.poll_interval)
                 opening_status = "busy"
-            self.clients[member_id] = client
-            await asyncio.wait_for(client.start(), self.startup_timeout)
-            with self.db.transaction() as connection:
-                self._event(connection, member, "member.launch_attempted", {})
-            session = await asyncio.wait_for(
-                client.open_session(
-                    mcp_stdio_command=self.mcp_command,
-                    mcp_stdio_args=[*self.mcp_args, "--member-token-file", member["token_file"]],
-                    mcp_http_url=None,
-                    session_id=member["session_ref"],
-                    model=member["provider_model"],
-                    provider=member["provider"],
-                    effort=member["effort"],
-                ),
-                max(self.startup_timeout, 240) if isinstance(client, CLIHarness) else self.startup_timeout,
-            )
+            episode = None
+
+            async def connect():
+                nonlocal session_ref
+                transport_only = False
+                for attempt in range(len(_RECONNECT_DELAYS) + 1):
+                    attempted_open = False
+                    self.clients[member_id] = client
+                    try:
+                        await asyncio.wait_for(client.start(), self.startup_timeout)
+                        if transport_only:
+                            return None
+                        with self.db.transaction() as connection:
+                            self._event(connection, member, "member.launch_attempted", {})
+                        attempted_open = True
+                        return await asyncio.wait_for(client.open_session(
+                            mcp_stdio_command=self.mcp_command,
+                            mcp_stdio_args=[*self.mcp_args, "--member-token-file", member["token_file"]],
+                            mcp_http_url=None, session_id=session_ref, model=member["provider_model"],
+                            provider=member["provider"], effort=effort,
+                        ), max(self.startup_timeout, 240) if isinstance(client, CLIHarness) else self.startup_timeout)
+                    except Exception as error:
+                        if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
+                            raise
+                        if attempted_open and not session_ref:
+                            session_ref = client.session_id
+                            if not session_ref:
+                                # session/new may have succeeded before its response was lost.
+                                transport_only = True
+                        await replace_connection(error, _RECONNECT_DELAYS[attempt])
+                raise AssertionError("unreachable")
+
+            async def replace_connection(error, delay):
+                nonlocal client, episode
+                with self.db.transaction() as connection:
+                    event_id = self._event(connection, member, 'member.connection_retry', {'reason': str(error)[:300], 'delay': delay})
+                    if not managed and episode is None:
+                        episode = health._alert(self.service, connection, member['factory_id'], 'connection_error',
+                                      [member_id, event_id], 'Harness connection interrupted',
+                                      'Xpedtr is retrying the connection.', member_id=member_id, failure_reason=str(error)[:300])
+                await client.close()
+                if transcript and transcript.active:
+                    transcript.flush()
+                await asyncio.sleep(delay)
+                with self.db.connect() as connection:
+                    if not connection.execute("""SELECT 1 FROM members m JOIN factories f ON f.id=m.factory_id
+                            WHERE m.id=? AND m.token_hash=? AND f.status='active' AND m.status NOT IN ('failed','stopped')""",
+                            (member_id, hashlib.sha256(token.encode()).hexdigest())).fetchone():
+                        raise asyncio.CancelledError
+                client = await make_client()
+
+            session = await connect()
+            if session is None:
+                raise ACPError('Reconnected, but session creation was not confirmed. Inspect the harness before retrying.')
+            session_ref = session
+            episode = None
             with self.db.transaction() as connection:
                 result = connection.execute(
                     """
@@ -934,6 +1007,28 @@ class Scheduler:
             if session in pending_usage:
                 save_usage(session, pending_usage[session])
             pending_usage.clear()
+            async def reconnect(error, delay):
+                await replace_connection(error, delay)
+                await connect()
+                if transcript is not None:
+                    transcript.activate(session)
+
+            async def send_prompt(text, investigation=None):
+                nonlocal episode
+                for attempt in range(len(_RECONNECT_DELAYS) + 1):
+                    try:
+                        result = await self._prompt(client, member_id, text, investigation)
+                        episode = None
+                        return result
+                    except Exception as error:
+                        if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
+                            raise
+                        await reconnect(error, _RECONNECT_DELAYS[attempt])
+                        if not (isinstance(error, ACPRequestError) and isinstance(error.message, str)
+                                and error.message.startswith("cannot resume model route ")
+                                and error.message.endswith(": app-server connection is closed")):
+                            raise ACPError('Connection restored; prior turn outcome unknown. Inspect the session before replay.') from error
+
             if incident:
                 while True:
                     with self.db.connect() as connection:
@@ -948,16 +1043,28 @@ class Scheduler:
                 prompt = investigator.incident_prompt(incident.details['incident'], {**incident.details, 'inbox_id': incident.inbox})
                 if not _native_instructions(member):
                     prompt = f"{member['instructions']}\n\n{prompt}"
-                if not await self._prompt(client, member_id, prompt, incident):
+                if not await send_prompt(prompt, incident):
                     return
                 incident.capturing = False
                 status, advice = await incident.outcome(self.service, member['cwd'])
                 incident.finish(self.service, status, advice)
                 return
             startup.close()
+            idle_disconnects = 0
+            healthy_since = time.monotonic()
             while True:
-                if isinstance(client, ACPClient) and client.process is not None and client.process.returncode is not None:
-                    raise RuntimeError("ACP process exited")
+                if isinstance(client, ACPClient) and (client.read_error or client.process and client.process.returncode is not None):
+                    error = ACPError(client.model_error or client.read_error or "ACP process exited")
+                    if not _connection_error(error):
+                        raise error
+                    if idle_disconnects == len(_RECONNECT_DELAYS):
+                        raise error
+                    await reconnect(error, _RECONNECT_DELAYS[idle_disconnects])
+                    idle_disconnects += 1
+                    healthy_since = time.monotonic()
+                elif idle_disconnects and time.monotonic() - healthy_since > 30:
+                    idle_disconnects = 0
+                    episode = None
                 with self.db.connect() as connection:
                     row = connection.execute(
                         """
@@ -974,7 +1081,7 @@ class Scheduler:
                             if admitted and self._set_status(member_id, "busy", ("idle",)):
                                 if transcript is not None:
                                     transcript.boundary()
-                                if not await self._prompt(client, member_id, item[2]):
+                                if not await send_prompt(item[2]):
                                     return
                                 if transcript is not None:
                                     transcript.boundary()
