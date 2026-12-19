@@ -817,7 +817,7 @@ def test_supervisor_releases_only_failed_assignment_and_preserves_task_history(s
         )
     released = service.execute_member(
         supervisor['member_token'], 'task.assignment.release',
-        {'id': task, 'expected_member': worker['id'], 'clear_member_wait': 'worker failed'},
+        {'id': task, 'expected_member': worker['id'], 'clear_member_wait': service.task_show({'id': task}, factory_id=fid)['blocker_plan']['event_id']},
     )
     assert (released['state'], released['stage'], released['assignee_id']) == (
         'in_progress', 'implement', None,
@@ -868,9 +868,11 @@ def test_assignment_release_preserves_non_member_blockers_and_requires_exact_own
     )
     with service.db.transaction() as con:
         con.execute("UPDATE members SET status='failed' WHERE id=?", (worker['id'],))
+    stale_wait = service.task_show({'id': task}, factory_id=fid)['blocker_plan']['event_id']
+    service.task_block({'id': task, 'on': 'member', 'owner': supervisor['id'], 'reason': 'other member follow-up'}, factory_id=fid)
     with pytest.raises(ServiceError, match='expected member wait'):
         service.execute_member(supervisor['member_token'], 'task.assignment.release',
-                               {'id': task, 'expected_member': worker['id'], 'clear_member_wait': 'stale reason'})
+                               {'id': task, 'expected_member': worker['id'], 'clear_member_wait': stale_wait})
     released = service.execute_member(
         supervisor['member_token'], 'task.assignment.release',
         {'id': task, 'expected_member': worker['id']},
@@ -880,7 +882,7 @@ def test_assignment_release_preserves_non_member_blockers_and_requires_exact_own
     )
     assert released['assignee_id'] is None
     blocker = service.events({'type': 'task.blocked'}, factory_id=fid)[-1]
-    assert blocker['data']['owner'] == other_owner['id']
+    assert blocker['data']['owner'] == supervisor['id']
 
 
 def test_coordinators_and_worker_slots_are_separate(service):

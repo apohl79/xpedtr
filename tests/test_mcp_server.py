@@ -132,7 +132,7 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         context = await call("factory.context", {})
                         assert context["factory"]["id"] == alpha["id"]
                         released = await call("task.assignment.release", {
-                            "id": recovery_task, "expected_member": recovery_worker["id"], "clear_member_wait": "worker failed",
+                            "id": recovery_task, "expected_member": recovery_worker["id"], "clear_member_wait": (await call("task.get", {"id": recovery_task}))["blocker_plan"]["event_id"],
                         })
                         assert (released["state"], released["stage"], released["assignee_id"]) == (
                             "in_progress", "implement", None,

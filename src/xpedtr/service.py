@@ -2261,11 +2261,12 @@ class Service:
         ]
         if row["state"] == "blocked":
             event = connection.execute(
-                "SELECT data_json FROM events WHERE factory_id=? AND task_id=? AND type='task.blocked' ORDER BY id DESC LIMIT 1",
+                "SELECT data_json,id FROM events WHERE factory_id=? AND task_id=? AND type='task.blocked' ORDER BY id DESC LIMIT 1",
                 (row["factory_id"], row["id"]),
             ).fetchone()
             plan = json.loads(event[0]) if event else {}
-            result["blocker_plan"] = {"owner": plan.get("owner") or row["assignee_id"] or "team-lead",
+            result["blocker_plan"] = {"event_id": event["id"] if event else None,
+                                      "owner": plan.get("owner") or row["assignee_id"] or "team-lead",
                                       "wake_task": plan.get("wake_task"), "follow_up_at": plan.get("follow_up_at")}
         result["depends_on"] = [
             item[0]
@@ -3384,8 +3385,11 @@ class Service:
             wait = data.get("clear_member_wait")
             unblock = wait is not None
             if unblock and not (
-                isinstance(wait, str) and wait and task["state"] == "blocked"
-                and task["blocked_on"] == "member" and task["blocked_reason"] == wait
+                type(wait) is int and task["state"] == "blocked" and task["blocked_on"] == "member"
+                and connection.execute(
+                    "SELECT MAX(id) FROM events WHERE factory_id=? AND task_id=? AND type='task.blocked'",
+                    (factory["id"], task_id),
+                ).fetchone()[0] == wait
                 and not has_dependency and not self._open_task_question(connection, factory["id"], task_id)
             ):
                 raise ServiceError("the expected member wait cannot be cleared")
