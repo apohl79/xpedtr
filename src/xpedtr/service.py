@@ -3448,13 +3448,13 @@ class Service:
                     raise ServiceError("only the supervisor may deliver a completed result to the user")
             if not to_user:
                 to_member = connection.execute(
-                    """SELECT m.id,m.status,r.name AS role_name FROM members m JOIN roles r ON r.id=m.role_id
+                    """SELECT m.id,m.status,r.name AS role_name,r.source AS role_source FROM members m LEFT JOIN roles r ON r.id=m.role_id
                        WHERE m.factory_id=? AND (m.id=? OR m.handle=?)""",
                     (factory["id"], recipient, recipient),
                 ).fetchone()
                 if to_member is None:
                     raise ServiceError(f"member not found: {recipient}")
-                if to_member["role_name"] == "investigator":
+                if to_member["role_name"] == "investigator" and to_member["role_source"] == "monitor":
                     raise ServiceError("the investigator accepts health incidents, not direct messages")
             task_id = data.get("task_id")
             if task_id:
