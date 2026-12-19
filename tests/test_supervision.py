@@ -306,11 +306,16 @@ def test_two_unresolved_reviews_queue_one_investigation_across_restart(factory, 
     child = service.task_create({'title': 'Use reference'}, factory_id=fid)['id']
     service.task_block({'id': child, 'on': 'task', 'wake_task': task, 'reason': 'Reference'}, factory_id=fid)
 
+    parked = service.task_create({'title': 'Deferred'}, factory_id=fid)['id']
+    service.task_transition({'id': parked, 'to': 'backlog', 'note': 'Deferred'}, factory_id=fid)
+    mixed = service.task_create({'title': 'Mixed', 'depends_on': [task, parked]}, factory_id=fid)['id']
+    service.task_block({'id': mixed, 'on': 'task', 'reason': 'Both needed'}, factory_id=fid)
+
     def review(minutes):
         review_clock(minutes)
         with service.db.connect() as con:
             item = next_review(con, fid, sup['id'])
-        assert set(json.loads(item[1])['review_blockers']) == {task}
+        assert set(json.loads(item[1])['review_blockers']) == {task, mixed}
         return item
 
     first = review(16)
@@ -326,11 +331,12 @@ def test_two_unresolved_reviews_queue_one_investigation_across_restart(factory, 
     reconcile(service)
     alert, = service.inbox_list({}, factory_id=fid)
     assert alert['details']['incident'] == 'supervisor_blockers'
-    assert task in alert['why'] and child not in alert['why']
+    assert task in alert['why'] and mixed in alert['why'] and child not in alert['why']
     dispatch_investigations(service)
     queued, = service.events({'type': 'health.investigation_queued'}, factory_id=fid)
     with service.db.connect() as con:
         assert IncidentTurn.pending(con, queued['member_id']).inbox == alert['id']
+    service.task_transition({'id': mixed, 'to': 'backlog', 'note': 'Deferred with dependency'}, factory_id=fid)
     service.execute_member(sup['member_token'], 'user.ask', {'task_id': task, 'summary': 'Source?', 'why': 'Need route'})
     reconcile(service)
     assert [i['kind'] for i in service.inbox_list({}, factory_id=fid)] == ['user.ask']
@@ -351,7 +357,16 @@ def test_linked_contact_and_deadline_close_gap_but_note_or_deadline_alone_does_n
     service.execute_member(sup['member_token'], 'message.send', {'to': lead['id'], 'task_id': task, 'body': 'Check receipt'})
     with service.db.connect() as con:
         assert not supervision_gaps(con, fid)
-    service.task_block({**plan, 'follow_up_at': '2000-01-01T00:00:00Z'}, factory_id=fid)
+    service.task_unblock({'id': task}, factory_id=fid)
+    # The contact followed the plan but preceded its deadline. Advancing only the date is not a new check.
+    from unittest.mock import patch
+
+    with patch('xpedtr.service.utc_now', return_value='2020-01-01T10:00:00Z'):
+        service.task_block({**plan, 'follow_up_at': '2020-01-01T11:00:00Z'}, factory_id=fid)
+    with patch('xpedtr.service.utc_now', return_value='2020-01-01T10:05:00Z'):
+        service.execute_member(sup['member_token'], 'message.send', {
+            'to': lead['id'], 'task_id': task, 'body': 'Request receipt before deadline',
+        })
     with service.db.connect() as con:
         assert task in supervision_gaps(con, fid)
     service.task_block(plan, factory_id=fid)

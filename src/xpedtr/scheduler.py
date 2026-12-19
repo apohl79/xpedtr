@@ -784,10 +784,11 @@ class Scheduler:
                 requested = ticket.pop("review_blockers", {})
                 current = supervision_gaps(connection, member["factory_id"])
                 unresolved = {}
+                reviewed_at = utc_now()
                 for task, gap in requested.items():
                     if current.get(task, {}).get("episode") == gap["episode"]:
                         unresolved[task] = {**current[task], "misses": gap.get("misses", 0) + 1,
-                                            "first_review": gap.get("first_review", utc_now())}
+                                            "first_review": gap.get("first_review", reviewed_at)}
                 ticket["unresolved_blockers"] = unresolved
                 self._event(connection, member, "scheduler.factory_reviewed", ticket)
             elif kind == "blocker_review":
