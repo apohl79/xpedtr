@@ -92,7 +92,8 @@ Xpedtr checkout, not a factory product repository. Find the session in **Team**
 and its findings on the **Inbox** health alert. If the alert is still open when the
 investigation finishes, the current supervisor gets a recovery review on its next
 available turn. The supervisor coordinates safe pickup with the lead, schedules a
-follow-up if needed, or asks for a decision. A report alone does not clear a blocker.
+follow-up if needed, or asks for a decision. If the alert is still open an hour
+later, the supervisor reviews it again. A report alone does not clear a blocker.
 
 For an external failure, expect a diagnosis rather than a speculative patch or
 a replay of an ambiguous turn. Risky or complex repairs go to the operator. For a proven, low-risk Xpedtr defect the investigator can

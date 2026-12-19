@@ -41,15 +41,24 @@ def next_review(con, factory, member, *, now=None):
     pending = sorted(pending_deliveries(con, factory), key=lambda r: r["revision"])
     fresh = [r for r in pending if r["revision"] > last_delivery]
     recovery = con.execute(
-        """SELECT max(e.id) AS revision,i.id AS incident,i.summary,
-                  json_extract(i.details_json,'$.member_id') AS affected_member,
-                  substr(json_extract(i.details_json,'$.advice'),1,3000) AS findings
-           FROM events e JOIN inbox_items i ON i.id=json_extract(e.data_json,'$.inbox_id') AND i.factory_id=e.factory_id
-           WHERE e.factory_id=? AND e.type='health.investigation_finished' AND e.actor='scheduler' AND e.id>?
-             AND i.kind='operator.alert' AND i.status='open' AND json_extract(i.details_json,'$.investigation')
-                 IN ('complete','unavailable','interrupted')
-           GROUP BY i.id ORDER BY revision LIMIT 4""",
-        (factory, seen.get("recovery", 0)),
+        """WITH reports AS (
+               SELECT max(e.id) AS revision,i.id AS incident,i.summary,
+                      json_extract(i.details_json,'$.member_id') AS affected_member,
+                      json_extract(i.details_json,'$.advice') AS advice
+               FROM events e JOIN inbox_items i ON i.id=json_extract(e.data_json,'$.inbox_id') AND i.factory_id=e.factory_id
+               WHERE e.factory_id=? AND e.type='health.investigation_finished' AND e.actor='scheduler'
+                 AND i.kind='operator.alert' AND i.status='open' AND json_extract(i.details_json,'$.investigation')
+                     IN ('complete','unavailable','interrupted') GROUP BY i.id
+           ), reviewed AS (
+               SELECT j.value AS revision,max(e.ts) AS last_seen FROM events e,json_each(e.data_json,'$.recoveries') j
+               WHERE e.factory_id=? AND e.type='scheduler.factory_reviewed' AND e.actor='scheduler' GROUP BY j.value
+           ) SELECT reports.revision,incident,summary,affected_member,
+                    CASE WHEN length(advice)>3000 THEN substr(advice,1,1000)||' […] '||substr(advice,-2000)
+                         ELSE advice END AS findings
+             FROM reports LEFT JOIN reviewed USING(revision)
+             WHERE last_seen IS NULL OR julianday(last_seen)<=julianday(?,'-1 hour')
+             ORDER BY last_seen,reports.revision LIMIT 4""",
+        (factory, factory, now.isoformat()),
     ).fetchall() if current["status"] not in ("failed", "stopped") else []
     follow = con.execute(
         "SELECT id,data_json FROM events WHERE factory_id=? AND type='factory.review_deferred' ORDER BY id DESC LIMIT 1",
@@ -121,7 +130,7 @@ def next_review(con, factory, member, *, now=None):
     ticket = {
         "hourly_stall": hourly_stall,
         "through": latest or through,
-        "recovery": recovery[-1]["revision"] if recovery else seen.get("recovery", 0),
+        "recoveries": [row["revision"] for row in recovery],
         "done_through": finished[-1]["revision"] if finished else seen.get("done_through", 0),
         "more_done": more_done,
         "delivery": max([last_delivery] + [r["revision"] for r in batch]),

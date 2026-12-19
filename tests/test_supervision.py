@@ -279,3 +279,9 @@ def test_open_investigation_wakes_supervisor_until_review_turn_finishes(factory)
     scheduler._finish_item({'factory_id': fid, 'id': mid}, *turn[:2])
     with service.db.connect() as con:
         assert next_review(con, fid, mid) is None
+        later = (datetime.now(UTC) + timedelta(minutes=61)).isoformat()
+        assert 'still-open' in next_review(con, fid, mid, now=later)[2]
+    remaining, = service.inbox_list({}, factory_id=fid)
+    service.inbox_answer({'id': remaining['id'], 'answer': 'Acknowledged'}, factory_id=fid)
+    with service.db.connect() as con:
+        assert next_review(con, fid, mid, now=later) is None
