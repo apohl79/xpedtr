@@ -543,6 +543,7 @@ def test_stopped_wake_requires_new_targeted_work_capacity_and_session(tmp_path):
     ('session/new', 'connection reset by peer', (2, 1, 0, 0, False)),
     ('initialize', 'connection refused', (2, 1, 0, 1, True)),
     ('pre-write', 'ACP process exited', (2, 1, 1, 1, True)),
+    ('pre-config', 'ACP process exited', (2, 1, 1, 1, True)),
     ('session/prompt', 'stream disconnected before completion', (2, 1, 1, 1, False)),
 ])
 def test_scheduler_reconnects_without_duplicating_ambiguous_prompt(tmp_path, monkeypatch, method, fault, expected):
@@ -569,6 +570,19 @@ def test_scheduler_reconnects_without_duplicating_ambiguous_prompt(tmp_path, mon
                 (sys.executable, json.dumps([str(fixture)])))
         factory = service.factory_create({'name': 'retry', 'repos': [str(repo)], 'worktree_root': str(tmp_path / 'trees')})
         mid = factory['bootstrap']['member_id']
+        if method == 'pre-config':
+            original_open = scheduler_module.ACPClient.open_session
+
+            async def fail_config(client, **kwargs):
+                session = await original_open(client, **kwargs)
+                if not kwargs['session_id']:
+                    client.process.kill()
+                    await client.process.wait()
+                    await client.reader
+                    await client.request('session/set_config_option', {'sessionId': session})
+                return session
+
+            monkeypatch.setattr(scheduler_module.ACPClient, 'open_session', fail_config)
         if method == 'pre-write':
             original = scheduler_module.ACPClient.prompt
 

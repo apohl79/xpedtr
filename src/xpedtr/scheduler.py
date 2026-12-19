@@ -949,13 +949,21 @@ class Scheduler:
                             provider=member["provider"], effort=effort,
                         ), max(self.startup_timeout, 240) if isinstance(client, CLIHarness) else self.startup_timeout)
                     except Exception as error:
-                        if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
+                        if not _connection_error(error):
                             raise
-                        if attempted_open and not session_ref and not isinstance(error, ACPNotSent):
+                        if attempted_open and not session_ref:
                             session_ref = client.session_id
-                            if not session_ref:
+                            if session_ref and isinstance(client, ACPClient):
+                                # session/new succeeded; only subsequent configuration failed.
+                                with self.db.transaction() as connection:
+                                    connection.execute("""UPDATE members SET session_ref=? WHERE id=?
+                                        AND session_ref IS NULL AND token_hash=?""",
+                                        (session_ref, member_id, hashlib.sha256(token.encode()).hexdigest()))
+                            elif not session_ref and not isinstance(error, ACPNotSent):
                                 # session/new may have succeeded before its response was lost.
                                 transport_only = True
+                        if attempt == len(_RECONNECT_DELAYS):
+                            raise
                         await replace_connection(error, _RECONNECT_DELAYS[attempt])
                 raise AssertionError("unreachable")
 
