@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from xpedtr.db import Database
 from xpedtr.health import dispatch_investigations, record_failure, _scheduler_incident
 from xpedtr.investigator import ROLE_INSTRUCTIONS
@@ -11,7 +13,8 @@ from xpedtr.scheduler import Scheduler
 from xpedtr.service import Service
 
 
-def test_monitor_incidents_resume_in_dedicated_worktree_with_session_metadata(tmp_path, monkeypatch):
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     source = tmp_path / "xpedtr-source"
     subprocess.run(["git", "clone", "-q", "--local", str(root), str(source)], check=True)
@@ -27,6 +30,13 @@ def test_monitor_incidents_resume_in_dedicated_worktree_with_session_metadata(tm
 def send(message):
     print(json.dumps({'jsonrpc':'2.0', **message}), flush=True)
 
+def chunk(text):
+    send({'method':'session/update','params':{'sessionId':'same-investigator','update':{
+        'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
+
+def closed(request):
+    send({'id':request,'error':{'code':-32000,'message':'cannot resume model route fixture/test: app-server connection is closed'}})
+
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get('method'); params = message.get('params',{})
@@ -34,13 +44,19 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'protocolVersion':1,'agentCapabilities':{'loadSession':True}}
     elif method in ('session/new','session/load'):
+        if method == 'session/load':
+            if os.path.exists(LOG + '.load-error'):
+                closed(message['id']); continue
+            chunk('Old investigator report from session history.')
         result = {'sessionId':'same-investigator', 'configOptions':[
             {'id':'model','category':'model','type':'select','currentValue':'diagnostic','options':[{'value':'diagnostic'}]}]}
     elif method == 'session/prompt':
         text = params['prompt'][0]['text']
         if 'hang-test' in text: time.sleep(120)
-        send({'method':'session/update','params':{'sessionId':'same-investigator','update':{
-            'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'External provider disconnected.'}}}})
+        if 'retry-test' in text and not os.path.exists(LOG + '.failed'):
+            open(LOG + '.failed','w').close()
+            closed(message['id']); continue
+        chunk('External provider disconnected.')
         result = {'stopReason':'end_turn'}
     else: continue
     send({'id':message['id'],'result':result})
@@ -90,6 +106,11 @@ for line in sys.stdin:
         (member,) = service.member_list({}, factory_id=fid)
         return member["id"]
 
+    return service, fid, scheduler, log, enqueue
+
+
+def test_monitor_incidents_resume_in_dedicated_worktree_with_session_metadata(runtime, tmp_path):
+    service, fid, scheduler, log, enqueue = runtime
     mid = enqueue("first")
     first, = service.inbox_list({}, factory_id=fid)
     service.inbox_answer({"id": first["id"], "answer": "Acknowledged"}, factory_id=fid)
@@ -148,3 +169,50 @@ for line in sys.stdin:
     asyncio.run(disable_during_turn())
     assert service.member_show({"id": mid}, factory_id=fid)["status"] == "stopped"
     assert any(a["details"]["investigation"] == "interrupted" for a in service.inbox_list({}, factory_id=fid))
+
+
+@pytest.mark.parametrize("disable", [False, True])
+def test_investigator_reconnect_rechecks_authorization_and_excludes_replayed_history(runtime, monkeypatch, disable):
+    service, fid, scheduler, log, enqueue = runtime
+    monkeypatch.setattr("xpedtr.scheduler._RECONNECT_DELAYS", (0.25,))
+    mid = enqueue("retry-test")
+
+    async def scenario():
+        worker = asyncio.create_task(scheduler._member(mid))
+        if disable:
+            async with asyncio.timeout(10):
+                while not service.events({"type": "member.connection_retry"}, factory_id=fid):
+                    await asyncio.sleep(0.01)
+                service.installation_update({"patch": {"investigator": {"enabled": False}}})
+        await worker
+
+    asyncio.run(scenario())
+    calls = [json.loads(line)[0] for line in log.read_text().splitlines()]
+    (alert,) = service.inbox_list({"all": True}, factory_id=fid)
+    if disable:
+        assert calls.count("session/prompt") == 1 and alert["details"]["investigation"] == "interrupted"
+    else:
+        assert calls.count("session/prompt") == 2 and calls.count("session/load") == 1
+        assert alert["details"]["investigation"] == "complete"
+        assert alert["details"]["advice"] == "External provider disconnected."
+
+
+def test_investigator_load_failure_defers_unstarted_incident_until_harness_recovers(runtime, monkeypatch):
+    service, fid, scheduler, log, enqueue = runtime
+    monkeypatch.setattr("xpedtr.scheduler._RECONNECT_DELAYS", (0,))
+    mid = enqueue("first")
+    asyncio.run(scheduler._member(mid))
+    assert enqueue("second") == mid
+    fail_load = Path(str(log) + ".load-error")
+    fail_load.touch()
+    asyncio.run(scheduler._member(mid))
+    alerts = service.inbox_list({"all": True}, factory_id=fid)
+    assert len(alerts) == 2
+    second, = [a for a in alerts if a["details"].get("signature") == "second"]
+    assert second["details"]["investigation"] == "deferred"
+    fail_load.unlink()
+    dispatch_investigations(service, now="2100-01-01T00:00:00Z")
+    asyncio.run(scheduler._member(mid))
+    assert all(a["details"]["investigation"] == "complete" for a in service.inbox_list({"all": True}, factory_id=fid))
+    calls = [json.loads(line)[0] for line in log.read_text().splitlines()]
+    assert calls.count("session/prompt") == 2

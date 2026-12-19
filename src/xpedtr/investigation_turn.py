@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from . import investigator
 from .cli_harness import event_text
+from .db import utc_now
 from .policy import evaluate_model
 
 
@@ -86,21 +87,26 @@ class IncidentTurn:
         with service.db.transaction() as con:
             if status == "complete" and not self.valid(con, "running"):
                 status, advice = "interrupted", "The incident or investigator configuration changed."
-            changed = con.execute(
-                """UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation',?,'$.advice',?) WHERE id=?
-                   AND factory_id=? AND json_extract(details_json,'$.investigator_member_id')=?
-                   AND json_extract(details_json,'$.investigation') IN ('queued','running')""",
-                (status, advice[:16000], self.inbox, self.factory, self.member),
-            ).rowcount
-            if changed:
-                service._event(
-                    con,
-                    self.factory,
-                    "scheduler",
-                    "health.investigation_finished",
-                    member_id=self.member,
-                    data={"inbox_id": self.inbox, "status": status},
-                )
+            current = con.execute(
+                """SELECT json_extract(details_json,'$.investigation') FROM inbox_items WHERE id=? AND factory_id=?
+                   AND json_extract(details_json,'$.investigator_member_id') IS ?""",
+                (self.inbox, self.factory, self.member),
+            ).fetchone()
+            if not current or current[0] not in ('queued', 'running'):
+                return
+            if current[0] == 'queued' and status in ('interrupted', 'unavailable'):
+                # No prompt was started. Retain the incident for safe admission after cooldown.
+                status = 'deferred'
+            con.execute(
+                """UPDATE inbox_items SET details_json=json_patch(details_json, json(?)) WHERE id=?""",
+                (json.dumps({"investigation": status, "advice": advice[:16000],
+                             "deferred_at": utc_now() if status == 'deferred' else None}), self.inbox),
+            )
+            service._event(
+                con, self.factory, "scheduler", "health.investigation_deferred" if status == 'deferred'
+                else "health.investigation_finished", member_id=self.member,
+                data={"inbox_id": self.inbox, "status": status},
+            )
 
     def observe_acp(self, params, session):
         if not self.capturing or not session or params.get("sessionId") != session:

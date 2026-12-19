@@ -257,7 +257,7 @@ def test_monitor_resumes_its_member_retries_version_pin_once_and_respects_disabl
     assert {
         item["details"]["investigation"]
         for item in service.inbox_list({}, factory_id=fid)
-    } == {"complete", "interrupted"}
+    } == {"complete", "deferred"}
 
 
 def test_admission_failure_stays_pending_across_ack_and_harness_recovery(factory):
@@ -399,3 +399,49 @@ def test_monitor_dispatches_its_own_health_check_error(factory, monkeypatch):
     (item,) = service.inbox_list({}, factory_id=fid)
     assert item["details"]["signature"] == "health.reconcile: RuntimeError"
     assert item["details"]["investigation"] == "queued"
+
+
+def test_failed_supervisor_alert_changes_guidance_after_replacement(factory):
+    from xpedtr.health import queue_member_failure
+
+    service, fid = factory
+    sup = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    service.message_send({"to": sup, "body": "pending work"}, factory_id=fid)
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (sup,))
+        con.execute("UPDATE factory_bootstrap SET member_id=? WHERE factory_id=?", (sup, fid))
+        service._event(con, fid, "scheduler", "member.failed", member_id=sup, data={"reason": "original"})
+        event = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+        item = queue_member_failure(service, con, fid, sup, event, "original")
+    assert service.inbox_list({}, factory_id=fid)[0]["details"]["incident"] == "supervisor_unavailable"
+    service.member_spawn({"role": "supervisor"}, factory_id=fid)
+    reconcile(service)
+    (updated,) = service.inbox_list({"all": True}, factory_id=fid)
+    assert updated["id"] == item and updated["details"]["incident"] == "member_failed"
+    assert "Resume supervisor" not in updated["why"]
+
+
+def test_terminal_member_failure_retains_one_connection_incident(factory):
+    from xpedtr.health import _alert, queue_member_failure
+
+    service, fid = factory
+    mid = service.member_spawn({"role": "team-lead"}, factory_id=fid)["id"]
+    with service.db.transaction() as con:
+        item = _alert(service, con, fid, "connection_error", [mid, 1], "Disconnected", "Retrying",
+                      member_id=mid, failure_reason="socket closed")
+    reconcile(service)
+    assert not service.inbox_list({}, factory_id=fid)
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (mid,))
+        service._event(con, fid, "scheduler", "member.failed", member_id=mid,
+                       data={"reason": "resume attempts exhausted", "connection_incident": item})
+        last = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+        assert queue_member_failure(service, con, fid, mid, last, "resume attempts exhausted", item) == item
+    reconcile(service)
+    (incident,) = service.inbox_list({}, factory_id=fid)
+    assert incident["details"]["terminal_failure"] == "resume attempts exhausted"
+    assert incident["details"]["failure_reason"] == "socket closed"
+    service.inbox_answer({"id": item, "answer": "Acknowledged"}, factory_id=fid)
+    reconcile(service)
+    (incident,) = service.inbox_list({"all": True}, factory_id=fid)
+    assert incident["id"] == item and incident["status"] == "answered"

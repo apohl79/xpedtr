@@ -7,6 +7,7 @@ import logging
 
 from .dispatch import _pending
 from .blockers import conditions
+from .investigation_turn import IncidentTurn
 from .investigator import ROLE_INSTRUCTIONS, is_source_available
 from .policy import evaluate_model
 from .service import ServiceError, _id
@@ -46,7 +47,15 @@ def _alert(service, con, factory, kind, episode, title, action, **facts):
     return item
 
 
-def queue_member_failure(service, con, factory, member_id, failure_event_id, reason):
+def _without_supervisor(con, factory):
+    return not con.execute(
+        """SELECT 1 FROM members m JOIN roles r ON r.id=m.role_id WHERE m.factory_id=?
+        AND r.name='supervisor' AND m.status NOT IN ('failed','stopped')""", (factory,),
+    ).fetchone()
+
+
+def queue_member_failure(service, con, factory, member_id, failure_event_id, reason,
+                         connection_incident=None, *, managed=None):
     """Record the failure before a resume or reassignment can hide it from polling."""
     member = con.execute(
         """SELECT m.handle, b.member_id AS supervisor FROM members m JOIN roles r ON r.id=m.role_id
@@ -56,19 +65,40 @@ def queue_member_failure(service, con, factory, member_id, failure_event_id, rea
     ).fetchone()
     if not member:
         return None
-    # A supervisor can be replaced while its failed member still owns undelivered work.
-    episode = [member_id, failure_event_id]
-    managed = member_id == member["supervisor"]
-    alternate = "member_failed" if managed else "supervisor_unavailable"
-    if con.execute("SELECT 1 FROM inbox_items WHERE id=?", (_alert_id(factory, alternate, episode),)).fetchone():
-        managed = not managed
-    return _alert(
-        service, con, factory, "supervisor_unavailable" if managed else "member_failed",
-        episode, "Supervisor unavailable" if managed else f"{member['handle']} is unavailable",
+    if managed is None:
+        managed = member_id == member["supervisor"] and _without_supervisor(con, factory)
+    title = "Supervisor unavailable" if managed else f"{member['handle']} is unavailable"
+    action = (
         "Check the harness, then use Resume supervisor if a saved session is available. A failed prompt may already have run."
-        if managed else "Inspect the failed member and arrange recovery or reassignment.",
+        if managed else "Inspect the failed member and arrange recovery or reassignment."
+    )
+    if connection_incident and (old := con.execute(
+        """SELECT json_extract(details_json,'$.terminal_event') FROM inbox_items WHERE id=? AND factory_id=?
+        AND kind='operator.alert' AND json_extract(details_json,'$.incident')='connection_error'
+        AND json_extract(details_json,'$.member_id')=?""", (connection_incident, factory, member_id),
+    ).fetchone()):
+        if old[0] != failure_event_id:
+            con.execute(
+                """UPDATE inbox_items SET status=CASE WHEN status='withdrawn' THEN 'open' ELSE status END,
+                resolved_at=CASE WHEN status='withdrawn' THEN NULL ELSE resolved_at END,summary=?,why=?,
+                details_json=json_set(details_json,'$.terminal_event',?,'$.terminal_failure',?) WHERE id=?""",
+                (title, action, failure_event_id, str(reason)[:2048], connection_incident),
+            )
+        return connection_incident
+    episode = [member_id, failure_event_id]
+    kind = "supervisor_unavailable" if managed else "member_failed"
+    alternate = "member_failed" if managed else "supervisor_unavailable"
+    other = _alert_id(factory, alternate, episode)
+    item = other if con.execute("SELECT 1 FROM inbox_items WHERE id=?", (other,)).fetchone() else _alert(
+        service, con, factory, kind, episode, title, action,
         member_id=member_id, failure_reason=str(reason)[:2048] if reason else None,
     )
+    con.execute(
+        """UPDATE inbox_items SET summary=?, why=?, details_json=json_set(details_json,'$.incident',?)
+        WHERE id=? AND status='open' AND json_extract(details_json,'$.incident')!=?""",
+        (title, action, kind, item, kind),
+    )
+    return item
 
 
 def record_failure(service, factory, kind, signature):
@@ -143,14 +173,7 @@ def reconcile(service):
                 WHERE m.factory_id=? AND m.status='failed' AND NOT (r.name='investigator' AND r.source='monitor')""",
                 (factory,),
             ):
-                managed = (
-                    member["id"] == member["managed"]
-                    and not con.execute(
-                        """SELECT 1 FROM members s JOIN roles r ON r.id=s.role_id
-                    WHERE s.factory_id=? AND r.name='supervisor' AND s.status NOT IN ('failed','stopped')""",
-                        (factory,),
-                    ).fetchone()
-                )
+                managed = member["id"] == member["managed"] and _without_supervisor(con, factory)
                 if not (
                     managed
                     or member["pending"]
@@ -164,11 +187,12 @@ def reconcile(service):
                     continue
                 unavailable.add(member["id"])
                 reason = con.execute(
-                    "SELECT json_extract(data_json,'$.reason') FROM events WHERE id=?",
+                    "SELECT json_extract(data_json,'$.reason'),json_extract(data_json,'$.connection_incident') FROM events WHERE id=?",
                     (member["failure"],),
                 ).fetchone()
                 live.add(queue_member_failure(
                     service, con, factory, member["id"], member["failure"], reason[0] if reason else None,
+                    reason[1] if reason else None, managed=managed,
                 ))
             deferred = con.execute(
                 """SELECT id,type,ts FROM events WHERE factory_id=? AND type IN
@@ -341,18 +365,8 @@ def dispatch_investigations(service, running=(), *, now=None):
             elif work["member_status"] in (None, "stopped", "failed"):
                 reason = "The investigator stopped before reporting. Inspect its last activity before retrying."
             if reason:
-                con.execute(
-                    """UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','interrupted','$.advice',?)
-                    WHERE id=?""",
-                    (reason, work["id"]),
-                )
-                service._event(
-                    con,
-                    work["factory_id"],
-                    "monitor",
-                    "health.investigation_finished",
-                    member_id=info.get("investigator_member_id"),
-                    data={"inbox_id": work["id"], "status": "interrupted"},
+                IncidentTurn(work["id"], work["factory_id"], info.get("investigator_member_id"), info).finish(
+                    service, "interrupted", reason,
                 )
             else:
                 active = True
