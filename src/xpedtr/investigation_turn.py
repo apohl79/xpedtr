@@ -41,6 +41,10 @@ class IncidentTurn:
         return self.details["investigator_config"]
 
     def valid(self, con, state):
+        if self.details.get('incident') == 'stage_stalled':
+            from .stage_accountability import live_alerts
+            if self.inbox not in live_alerts(con, self.factory):
+                return False
         row = con.execute(
             """SELECT s.value_json, f.policy_json, m.harness_id, model.id, model.cost_class FROM installation_settings s, inbox_items i JOIN factories f ON f.id=i.factory_id
                JOIN members m ON m.factory_id=f.id AND m.id=json_extract(i.details_json,'$.investigator_member_id')

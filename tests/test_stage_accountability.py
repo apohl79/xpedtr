@@ -77,9 +77,23 @@ def test_acked_handoff_is_not_a_disposition(tmp_path, stage):
     assert levels(service) == ['team-lead', 'supervisor', 'investigator']
     with service.db.connect() as con:
         assert len(stages.live_alerts(con, lead['factory_id'])) == 1
+    from test_factory_health import enable_investigator
+    from xpedtr import health
+    from xpedtr.investigation_turn import IncidentTurn
+    enable_investigator(service)
+    if stage == 'integrate':
+        health.dispatch_investigations(service)
+        with service.db.connect() as con:
+            turn = IncidentTurn.pending(con, events(service, 'health.investigation_queued')[0]['member_id'])
+            assert turn.valid(con, 'queued')
     service.task_block({'id': task, 'on': 'external', 'reason': 'awaiting hardware'}, factory_id=lead['factory_id'])
     with service.db.connect() as con:
         assert not stages.live_alerts(con, lead['factory_id'])
+    if stage == 'integrate':
+        assert not turn.start(service)
+    else:
+        health.dispatch_investigations(service)
+        assert not events(service, 'health.investigation_queued')
 
 
 def test_busy_and_changed_owner_do_not_get_stale_interventions(tmp_path):

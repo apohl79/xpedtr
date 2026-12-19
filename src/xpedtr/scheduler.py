@@ -937,6 +937,8 @@ class Scheduler:
                     await asyncio.sleep(self.poll_interval)
 
             async def check_board():
+                with self.db.connect() as con:
+                    before = con.execute('SELECT COALESCE(MAX(id),0) FROM events').fetchone()[0]
                 probe = mcp_readiness.Probe(member_id)
                 self.probes[key] = probe
                 try:
@@ -945,12 +947,15 @@ class Scheduler:
                     if not probe.confirmed:
                         raise ACPError("MCP readiness: no authenticated factory.context call")
                     with self.db.transaction() as con:
+                        if con.execute("SELECT 1 FROM events WHERE member_id=? AND type='mcp.failed' AND id>?",
+                                       (member_id, before)).fetchone():
+                            raise ACPError("MCP failure during verification")
                         self._event(con, member, "mcp.verified", {"run_id": member["run_id"]})
                 finally:
                     self.probes.pop(key, None)
 
             async def connect():
-                nonlocal session_ref
+                nonlocal session_ref, episode
                 transport_only = False
                 for attempt in range(len(_RECONNECT_DELAYS) + 1):
                     attempted_open = False
@@ -976,13 +981,13 @@ class Scheduler:
                             try:
                                 await check_board()
                             except Exception as error:
-                                mcp_readiness.report(self.service, member_id, f"Readiness failed: {type(error).__name__}")
+                                episode = mcp_readiness.report(self.service, member_id, f"Readiness failed: {type(error).__name__}")
                                 raise ACPError("MCP readiness check failed") from error
                         return opened
                     except Exception as error:
                         mcp_error = "mcp" in str(error).lower()
                         if mcp_error and verify and not str(error).startswith("MCP readiness"):
-                            mcp_readiness.report(self.service, member_id, "Harness failed to start MCP")
+                            episode = mcp_readiness.report(self.service, member_id, "Harness failed to start MCP")
                         if not _connection_error(error) and not (mcp_error and session_ref):
                             raise
                         if attempted_open and not session_ref:
@@ -1081,7 +1086,7 @@ class Scheduler:
                         return result
                     except Exception as error:
                         if verify and 'mcp' in str(error).lower():
-                            mcp_readiness.report(self.service, member_id, 'Harness reported MCP failure during a turn')
+                            episode = mcp_readiness.report(self.service, member_id, 'Harness reported MCP failure during a turn')
                         if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
                             raise
                         await reconnect(error, _RECONNECT_DELAYS[attempt])

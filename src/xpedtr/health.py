@@ -74,7 +74,7 @@ def queue_member_failure(service, con, factory, member_id, failure_event_id, rea
     )
     if connection_incident and (old := con.execute(
         """SELECT json_extract(details_json,'$.terminal_event') FROM inbox_items WHERE id=? AND factory_id=?
-        AND kind='operator.alert' AND json_extract(details_json,'$.incident')='connection_error'
+        AND kind='operator.alert' AND json_extract(details_json,'$.incident') IN ('connection_error','mcp_failure')
         AND json_extract(details_json,'$.member_id')=?""", (connection_incident, factory, member_id),
     ).fetchone()):
         if old[0] != failure_event_id:
@@ -408,6 +408,10 @@ def dispatch_investigations(service, running=(), *, now=None):
                          i.created_at,i.rowid""",
             (cooling_down, now, _LEGACY_PIN),
         ).fetchall():
+            if json.loads(row['details_json']).get('incident') == 'stage_stalled':
+                from .stage_accountability import live_alerts
+                if row['id'] not in live_alerts(con, row['factory_id']):
+                    continue
             policy = json.loads(row["policy_json"])
             model = con.execute(
                 "SELECT cost_class FROM models WHERE id=? AND harness_id=?",

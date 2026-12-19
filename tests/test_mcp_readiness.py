@@ -3,6 +3,7 @@ import json
 import sys
 
 import httpx
+import pytest
 
 from test_dispatch import events, factory
 from test_factory_health import enable_investigator
@@ -39,7 +40,8 @@ def test_probe_requires_live_member_and_current_challenge(factory):
     asyncio.run(scenario())
 
 
-def test_unverified_harness_never_gets_work_and_investigation_is_durable(factory, tmp_path, monkeypatch):
+@pytest.mark.parametrize('inject_failure', [False, True])
+def test_unverified_harness_never_gets_work_and_investigation_is_durable(factory, tmp_path, monkeypatch, inject_failure):
     service, fid = factory
     enable_investigator(service)
     source = make_repository(tmp_path / 'repo')
@@ -54,19 +56,29 @@ def test_unverified_harness_never_gets_work_and_investigation_is_durable(factory
 
     async def scenario():
         scheduler = Scheduler(service.db, service=service, mcp_command=sys.executable, probes={}, poll_interval=.02)
+        async def probe_turn(*args):
+            if inject_failure:
+                probe, = scheduler.probes.values()
+                probe.confirmed = True
+                mcp_readiness.report(service, member['id'], 'Lost bridge after confirmation')
+            return True
+        if inject_failure:
+            monkeypatch.setattr(scheduler, '_prompt', probe_turn)
         await scheduler.start()
         try:
             await eventually(lambda: events(service, 'member.failed'))
         finally:
             await scheduler.close()
     asyncio.run(scenario())
-    assert len(events(service, 'mcp.failed')) == 2
+    assert len(events(service, 'mcp.failed')) == (4 if inject_failure else 2)
+    assert not events(service, 'mcp.verified')
     assert not events(service, 'member.started') and not events(service, 'scheduler.prompt_completed')
     assert service.member_show({'id': member['id']}, factory_id=fid)['session_ref'] == 'mock-session'
     health.reconcile(service)
     health.dispatch_investigations(service)
-    alerts = [i['details'] for i in service.inbox_list({}, factory_id=fid) if i['details']['incident'] == 'mcp_failure']
+    alerts = [i['details'] for i in service.inbox_list({}, factory_id=fid)]
     assert len(alerts) == 1 and alerts[0]['investigation'] == 'queued'
+    assert alerts[0]['incident'] == 'mcp_failure' and alerts[0]['terminal_event']
 
 
 def test_runtime_failure_survives_recovery_and_next_failure_queues_again(factory):
