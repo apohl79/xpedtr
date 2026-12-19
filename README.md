@@ -129,11 +129,11 @@ ID and open their details. Archiving does not delete tasks or change their state
 
 Run `sh formal/check.sh` with Java 21+, Python 3.12+, `uv`, `curl` and `shasum`
 on PATH. CI runs the same command. It downloads checksum-pinned TLC, checks
-[the bounded scheduler model](formal/scheduler/Scheduler.tla), then runs
+[dispatch](formal/scheduler/Scheduler.tla) and [stage accountability](formal/scheduler/Accountability.tla), then runs
 Hypothesis traces against the Python service and the dispatch regression tests.
 No live factory or model credentials are needed.
 
-The model covers one active factory, three implementation tasks, two worker
+The dispatch model covers one active factory, three implementation tasks, two worker
 slots, two concurrent dispatchers and a cap of one or two. `Read` is the
 unlocked preflight in `dispatch_ready`; `Commit` repeats the query inside
 `BEGIN IMMEDIATE`. A full factory queues work. Reaching capacity invalidates
@@ -151,6 +151,28 @@ it does not assign a worker.
 - To test the checker, in a disposable copy replace `LET emit == Pending` with
   `LET emit == reads[i]` and run the command. Expect `ValidNotifications` to
   fail. Replay unexpected traces against the service before treating them as bugs.
+
+The accountability model follows one assigned Ready or WIP card through two
+revisions (claim, stage transition or unblock). It explores each worker role
+and a lead-owned card. A finished task turn leaves the owner responsible;
+acknowledging a handoff does not advance the card or reset a deadline.
+
+- A continuously idle, unresolved owner triggers a lead wake, then supervisor
+  escalation after five minutes, then a durable investigation incident after
+  another five minutes. Unavailable recipients and self-notification of the
+  lead are skipped. Busy owners pause interventions, not the clock. A scheduler
+  snapshot must still match the revision and escalation level at delivery.
+- TLC assumes eventual uptime, a stable eligible revision, weakly fair scans
+  and timer expiry. `FiveMinutes` models a deadline crossing, not wall-clock
+  latency. Restart between turns preserves obligations and deadlines, but a
+  scheduled board member must pass an authenticated MCP probe before work.
+  A detected failure closes that gate and queues an investigation. Failures for
+  that member coalesce until a run starts; a later failure queues again.
+- The model abstracts the probe result and stage events. It does not prove
+  harness delivery, detection of unreported errors, investigator execution,
+  or successful resolution. The investigator is not gated on board MCP.
+  To reproduce a silent stall in a disposable copy, add `/\ ~ack` to
+  `Escalate` and run the checker. Expect a temporal counterexample after `Ack`.
 
 For incident review, include the failing trace, the matching service behavior
 and any proposed model or assumption change. Changes under `formal/` require
