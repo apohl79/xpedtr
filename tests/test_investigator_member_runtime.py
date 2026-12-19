@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 from xpedtr.db import Database
-from xpedtr.health import dispatch_investigations, record_failure
+from xpedtr.health import dispatch_investigations, record_failure, _scheduler_incident
 from xpedtr.investigator import ROLE_INSTRUCTIONS
 from xpedtr.scheduler import Scheduler
 from xpedtr.service import Service
@@ -91,6 +91,13 @@ for line in sys.stdin:
         return member["id"]
 
     mid = enqueue("first")
+    first, = service.inbox_list({}, factory_id=fid)
+    service.inbox_answer({"id": first["id"], "answer": "Acknowledged"}, factory_id=fid)
+    # The next outage comes and goes before the existing investigation or cooldown is over.
+    _scheduler_incident(service)
+    _scheduler_incident(service, recovered=True)
+    dispatch_investigations(service)
+    assert service.inbox_list({}, factory_id=fid) == []
     # Even a pre-existing, undelivered message cannot become investigator work.
     with service.db.transaction() as con:
         con.execute(
@@ -101,10 +108,13 @@ for line in sys.stdin:
     assert service.member_show({"id": mid}, factory_id=fid)["status"] == "stopped", service.events(
         {}, factory_id=fid
     )[-5:]
-    assert enqueue("second") == mid
+    reopened = Service(Database(service.db.path))
+    dispatch_investigations(reopened, now="2020-01-01T00:14:59+00:00")
+    assert len(service.events({"type": "health.investigation_queued"}, factory_id=fid)) == 1
+    dispatch_investigations(reopened, now="2020-01-01T00:15:00+00:00")
     asyncio.run(scheduler._member(mid))
-    alerts = service.inbox_list({}, factory_id=fid)
-    assert len(alerts) == 2
+    alerts = service.inbox_list({"all": True}, factory_id=fid)
+    assert {a["status"] for a in alerts} == {"answered", "withdrawn"}
     assert all(
         a["details"]["advice"] == "External provider disconnected." and a["details"]["investigation"] == "complete"
         for a in alerts
@@ -123,6 +133,8 @@ for line in sys.stdin:
     assert any('model_reasoning_effort="low"' == a for a in sessions[0][2])
     prompts = [params["prompt"][0]["text"] for method, params, _ in calls if method == "session/prompt"]
     assert len(prompts) == 2 and not any("untrusted chat" in p for p in prompts)
+    assert '"alert_status": "answered"' in prompts[0]
+    assert '"alert_status": "withdrawn"' in prompts[1]
     assert enqueue("hang-test") == mid
 
     async def disable_during_turn():

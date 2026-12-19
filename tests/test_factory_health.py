@@ -260,6 +260,26 @@ def test_monitor_resumes_its_member_retries_version_pin_once_and_respects_disabl
     } == {"complete", "interrupted"}
 
 
+def test_admission_failure_stays_pending_across_ack_and_harness_recovery(factory):
+    service, fid = factory
+    enable_investigator(service)
+    record_failure(service, fid, "operation_failed", "durable")
+    (alert,) = service.inbox_list({}, factory_id=fid)
+    with service.db.transaction() as con:
+        con.execute("UPDATE harnesses SET healthy=0 WHERE id='fixture'")
+    dispatch_investigations(service, now="2020-01-01T00:00:00Z")
+    service.inbox_answer({"id": alert["id"], "answer": "Acknowledged"}, factory_id=fid)
+    (deferred,) = service.inbox_list({"all": True}, factory_id=fid)
+    assert deferred["details"]["investigation"] == "deferred"
+    with service.db.transaction() as con:
+        con.execute("UPDATE harnesses SET healthy=1 WHERE id='fixture'")
+    dispatch_investigations(service, now="2020-01-01T00:14:59Z")
+    assert not service.member_list({}, factory_id=fid)
+    dispatch_investigations(service, now="2020-01-01T00:15:00Z")
+    (queued,) = service.inbox_list({"all": True}, factory_id=fid)
+    assert queued["status"] == "answered" and queued["details"]["investigation"] == "queued"
+
+
 def test_investigator_is_not_a_factory_assignment_or_chat_target(factory):
     service, fid = factory
     enable_investigator(service)
@@ -357,3 +377,25 @@ def test_healthy_polling_after_restart_clears_previous_outage(factory, monkeypat
         assert not service.inbox_list({}, factory_id=fid)
 
     asyncio.run(scenario())
+
+
+def test_monitor_dispatches_its_own_health_check_error(factory, monkeypatch):
+    import xpedtr.health as health
+    from types import SimpleNamespace
+
+    service, fid = factory
+    enable_investigator(service)
+
+    def fail(_service):
+        raise RuntimeError("reconcile failed")
+
+    async def end_tick(_seconds):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(health, "reconcile", fail)
+    monkeypatch.setattr(health.asyncio, "sleep", end_tick)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(health.monitor(service, SimpleNamespace(loop_task=None)))
+    (item,) = service.inbox_list({}, factory_id=fid)
+    assert item["details"]["signature"] == "health.reconcile: RuntimeError"
+    assert item["details"]["investigation"] == "queued"

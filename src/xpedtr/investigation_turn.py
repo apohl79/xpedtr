@@ -25,7 +25,7 @@ class IncidentTurn:
     @classmethod
     def pending(cls, con, member):
         row = con.execute(
-            """SELECT i.id, i.factory_id, i.details_json FROM inbox_items i
+            """SELECT i.id, i.factory_id, i.status, i.details_json FROM inbox_items i
                JOIN events e ON e.factory_id=i.factory_id AND e.type='health.investigation_queued'
                     AND e.actor='monitor' AND e.member_id=? AND json_extract(e.data_json,'$.inbox_id')=i.id
                WHERE i.kind='operator.alert' AND json_extract(i.details_json,'$.investigator_member_id')=e.member_id
@@ -33,7 +33,7 @@ class IncidentTurn:
                ORDER BY e.id LIMIT 1""",
             (member,),
         ).fetchone()
-        return cls(row["id"], row["factory_id"], member, json.loads(row["details_json"])) if row else None
+        return cls(row["id"], row["factory_id"], member, {**json.loads(row["details_json"]), "alert_status": row["status"]}) if row else None
 
     @property
     def config(self):
@@ -44,7 +44,7 @@ class IncidentTurn:
             """SELECT s.value_json, f.policy_json, m.harness_id, model.id, model.cost_class FROM installation_settings s, inbox_items i JOIN factories f ON f.id=i.factory_id
                JOIN members m ON m.factory_id=f.id AND m.id=json_extract(i.details_json,'$.investigator_member_id')
                JOIN models model ON model.id=m.model_id AND model.harness_id=m.harness_id
-               WHERE s.key='investigator' AND i.id=? AND f.id=? AND m.id=? AND i.status='open' AND f.status='active'
+               WHERE s.key='investigator' AND i.id=? AND f.id=? AND m.id=? AND f.status='active'
                  AND m.status NOT IN ('failed','stopped') AND json_extract(i.details_json,'$.investigation')=?""",
             (self.inbox, self.factory, self.member, state),
         ).fetchone()
