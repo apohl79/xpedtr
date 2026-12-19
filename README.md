@@ -156,12 +156,16 @@ The accountability model follows one assigned Ready or WIP card through two
 revisions (claim, stage transition or unblock). It explores each worker role
 and a lead-owned card. A finished task turn leaves the owner responsible;
 acknowledging a handoff does not advance the card or reset a deadline.
+A same-owner stage change invalidates the old wake but retains evidence of a
+finished turn. A new claim or unblock starts a fresh evidence window.
 
 - A continuously idle, unresolved owner triggers a lead wake, then supervisor
   escalation after five minutes, then a durable investigation incident after
   another five minutes. Unavailable recipients and self-notification of the
   lead are skipped. Busy owners pause interventions, not the clock. A scheduler
   snapshot must still match the revision and escalation level at delivery.
+  A completed intervention cannot be delivered again at that revision and
+  level, even after restart. An interrupted prompt is not a completion.
 - TLC assumes eventual uptime, a stable eligible revision, weakly fair scans
   and timer expiry. `FiveMinutes` models a deadline crossing, not wall-clock
   latency. Restart between turns preserves obligations and deadlines, but a
