@@ -20,7 +20,7 @@ from .release_admission import turn_admission
 from .acp import ACPClient, ACPError, ACPNotSent, ACPRequestError
 from .blockers import finish_review, supervision_gaps
 from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
-from .cli_harness import CLI_KINDS, CLIConnectFailed, CLIHarness, CLIHarnessError
+from .cli_harness import CLI_KINDS, CLIConnectFailed, CLIHarness, CLIHarnessError, event_text
 from .db import Database, utc_now
 from .default_roles import BLOCKER_ACCOUNTABILITY, HANDOFF_ROUTING
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
@@ -877,6 +877,8 @@ class Scheduler:
             effort = member['effort']
 
             async def cli_update(event):
+                if verify and (probe := self.probes.get(key)):
+                    probe.observe(event_text(event))
                 if verify and (reason := mcp_readiness.tool_failure(event)):
                     mcp_readiness.report(self.service, member_id, reason)
 
@@ -911,6 +913,10 @@ class Scheduler:
                         hashlib.sha256(token.encode()).hexdigest(), session_ref,
                     )
                     def observe(params):
+                        if verify and params.get('sessionId') == session_ref and (probe := self.probes.get(key)):
+                            change = params.get('update') or {}
+                            if change.get('sessionUpdate') == 'agent_message_chunk':
+                                probe.observe((change.get('content') or {}).get('text'))
                         if (verify and params.get('sessionId') == active_session and transcript.active
                                 and isinstance(params.get('update'), dict)
                                 and (reason := mcp_readiness.tool_failure(params['update']))):

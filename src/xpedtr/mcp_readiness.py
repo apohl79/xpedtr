@@ -12,12 +12,24 @@ class Probe:
     member_id: str
     challenge: str = field(default_factory=lambda: secrets.token_hex(12))
     confirmed: bool = False
+    receipt: str | None = None
+    reply: str = ''
+
+    def observe(self, text):
+        if self.receipt and isinstance(text, str):
+            self.reply = (self.reply + text)[-256:]
+            if self.receipt in self.reply:
+                self.confirmed = True
 
     @property
     def prompt(self):
-        return ('Xpedtr connection check only. Call the native Xpedtr MCP tool factory.context '
-                f'with exactly {{"challenge":"{self.challenge}"}}. Do not use shell, CLI, or any other tool. '
-                'Do not act on previous messages. Reply only READY on success or UNAVAILABLE otherwise.')
+        return ('Xpedtr connection check only. Discover the native Xpedtr MCP tool factory.context '
+                '(xpedtr.factory_context) using tool_search if needed. Retry discovery once if missing. '
+                f'Call it with {{"challenge":"{self.challenge}"}} if its schema accepts challenge, otherwise '
+                'call it without arguments. If the call returns a receipt, reply with that exact receipt. '
+                'Otherwise reply READY on success or UNAVAILABLE and a short error on failure. '
+                'No shell, CLI, direct API, other board tools, or work on previous messages.')
+
 
 
 def digest(token):

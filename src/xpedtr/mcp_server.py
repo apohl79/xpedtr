@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from typing import Any
 
 from .mcp_readiness import digest, report
@@ -100,7 +101,7 @@ def create_mcp(service: Any, probes=None) -> tuple[StreamableHTTPSessionManager,
             payload["task_id"] = payload.pop("task")
         probe = probes.get(digest(token)) if probes is not None else None
         challenge = payload.pop("challenge", None) if name == "factory.context" else None
-        if probe and (name != "factory.context" or challenge != probe.challenge):
+        if probe and (name != "factory.context" or challenge not in (None, probe.challenge)):
             raise ValueError("MCP readiness check pending")
         try:
             result = execute(token, operation, payload)
@@ -116,8 +117,13 @@ def create_mcp(service: Any, probes=None) -> tuple[StreamableHTTPSessionManager,
         if probe:
             if result["member_id"] != probe.member_id:
                 raise ValueError("Wrong MCP member")
-            probe.confirmed = True
-            result = {"member_id": probe.member_id, "ready": True}
+            if challenge is None:
+                # Older loaded harnesses may still advertise the no-argument schema.
+                probe.receipt = probe.receipt or secrets.token_hex(12)
+                result = {"receipt": probe.receipt}
+            else:
+                probe.confirmed = True
+                result = {"member_id": probe.member_id, "ready": True}
         if name == "member.spawn" and isinstance(result, dict):
             result = {key: value for key, value in result.items() if key != "member_token"}
         return [types.TextContent(type="text", text=json.dumps(result))]

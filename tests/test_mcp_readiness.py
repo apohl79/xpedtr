@@ -32,6 +32,15 @@ def test_probe_requires_live_member_and_current_challenge(factory):
             assert (await call(token, 'previous'))['isError']
             assert (await call(token, None, 'member.list'))['isError']
             assert not probe.confirmed
+            legacy = await call(token, None)
+            receipt = json.loads(legacy['content'][0]['text'])['receipt']
+            assert receipt not in probe.prompt and 'tool_search' in probe.prompt
+            probe.observe('READY')
+            probe.observe(receipt[:8])
+            assert not probe.confirmed
+            probe.observe(receipt[8:])
+            assert probe.confirmed
+            probe.confirmed = False
             result = await call(token, probe.challenge)
             assert probe.confirmed and json.loads(result['content'][0]['text']) == {'member_id': first['id'], 'ready': True}
             service.member_stop({'id': first['id']}, factory_id=fid)
