@@ -124,3 +124,34 @@ pending until the supervisor sends the result to the user with a task-linked
 Done tasks leave the board seven days after completion, unless a user delivery
 is still pending. Open **Board → View archive** to search them by title or task
 ID and open their details. Archiving does not delete tasks or change their state.
+
+## Verify dispatch
+
+Run `sh formal/check.sh` with Java 21+, Python 3.12+, `uv`, `curl` and `shasum`
+on PATH. CI runs the same command. It downloads checksum-pinned TLC, checks
+[the bounded scheduler model](formal/scheduler/Scheduler.tla), then runs
+Hypothesis traces against the Python service and the dispatch regression tests.
+No live factory or model credentials are needed.
+
+The model covers one active factory, three implementation tasks, two worker
+slots, two concurrent dispatchers and a cap of one or two. `Read` is the
+unlocked preflight in `dispatch_ready`; `Commit` repeats the query inside
+`BEGIN IMMEDIATE`. A full factory queues work. Reaching capacity invalidates
+prior wakes even when no tick sees the factory full. A wake notifies the lead;
+it does not assign a worker.
+
+- TLC checks capacity, unique assignment, and valid, nonduplicate notifications.
+  With fair ticks, eventual uptime, a runnable lead and continuously available
+  capacity, a continuously waiting task eventually gets a wake.
+- Restart drops uncommitted reads but preserves jobs and notification history.
+  The Python check reopens SQLite between operations, not mid-transaction.
+  Release combines worker stop and supervisor release. The model excludes
+  lowering the cap below occupancy, lead replacement, blocked work and delivery
+  to a harness. It does not prove the Python implementation or human ownership.
+- To test the checker, in a disposable copy replace `LET emit == Pending` with
+  `LET emit == reads[i]` and run the command. Expect `ValidNotifications` to
+  fail. Replay unexpected traces against the service before treating them as bugs.
+
+For incident review, include the failing trace, the matching service behavior
+and any proposed model or assumption change. Changes under `formal/` require
+operator review; the investigator's automatic repair path cannot publish them.

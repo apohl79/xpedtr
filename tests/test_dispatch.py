@@ -9,6 +9,10 @@ from xpedtr.service import Service, ServiceError
 
 @pytest.fixture
 def factory(tmp_path):
+    return make_dispatch_factory(tmp_path)
+
+
+def make_dispatch_factory(tmp_path):
     service = Service(Database(tmp_path / 'factory.db'))
     service.setup()
     with service.db.transaction() as con:
