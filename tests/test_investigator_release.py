@@ -118,15 +118,25 @@ def test_release_from_tested_commit_or_restore(installation, monkeypatch, fault)
     runtime = Path(os.environ['XPEDTR_HOME']) / 'daemon.json'
     runtime.write_text(json.dumps({'pid': 100, 'port': port, 'token': 'test-token'}))
     monkeypatch.setattr(release, 'HEALTH_TIMEOUT', 0.4)
-    monkeypatch.setattr(release.manager, 'stop', lambda: calls.append('stop'))
+    def stop():
+        calls.append('stop')
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    monkeypatch.setattr(release.manager, 'stop', stop)
     monkeypatch.setattr(release.manager, 'status', lambda: {'running': bool(calls and calls[-1] == 'start')})
 
     def start():
-        nonlocal healthy
+        nonlocal healthy, server, thread
+        assert (runtime.parent / 'ui-port').read_text() == str(port)
         calls.append('start')
         first = calls.count('start') == 1
         if fault == 'start' and first:
             raise RuntimeError('test service would not start')
+        server = HTTPServer(('127.0.0.1', port), Endpoint)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         healthy = not (fault == 'health' and first)
         runtime.write_text(json.dumps({'pid': 100 + len(calls), 'port': port, 'token': 'test-token'}))
 

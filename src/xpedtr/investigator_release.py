@@ -20,7 +20,7 @@ from pathlib import Path
 from . import service_manager as manager
 from .release_admission import turn_admission
 from .client import Client
-from .daemon import home_path
+from .daemon import _bind, home_path
 from .investigator import is_source_available
 
 
@@ -170,6 +170,20 @@ def _verify_install(python, wheel):
 HEALTH_TIMEOUT = 30
 
 
+def _start_on_port(port):
+    home = home_path()
+    deadline = time.monotonic() + HEALTH_TIMEOUT
+    while True:
+        try:
+            _bind('127.0.0.1', home, port).close()
+            break
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise
+    (home / 'ui-port').write_text(str(port))
+    manager.start()
+
+
 def _healthy(old_pid, port):
     deadline = time.monotonic() + HEALTH_TIMEOUT
     while time.monotonic() < deadline:
@@ -278,14 +292,14 @@ def _release(commit, job, *, wait=300, incident=None):
                     manager.stop()
                     _run('uv', 'pip', 'install', '--no-deps', '--reinstall', '--python', str(python), str(new))
                     _verify_install(python, new)
-                    manager.start()
+                    _start_on_port(runtime['port'])
                     _healthy(runtime['pid'], runtime['port'])
                 except Exception as error:
                     if manager.status()['running']:
                         manager.stop()
                     _run('uv', 'pip', 'install', '--no-deps', '--reinstall', '--python', str(python), str(old))
                     _verify_install(python, old)
-                    manager.start()
+                    _start_on_port(runtime['port'])
                     _healthy(runtime['pid'], runtime['port'])
                     raise RuntimeError(f'{error}; prior local release restored (published commit unchanged)') from error
 
