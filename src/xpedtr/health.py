@@ -135,6 +135,8 @@ def record_failure(service, factory, kind, signature):
 
 
 def reconcile(service):
+    from .stage_accountability import live_alerts
+
     with service.db.transaction() as con:
         for (factory,) in con.execute(
             "SELECT id FROM factories WHERE status='active'"
@@ -158,7 +160,7 @@ def reconcile(service):
                     member_id=recipient,
                     data={"message_id": message, "repair": "confirmed_member_ack"},
                 )
-            live = set()
+            live = live_alerts(con, factory)
             unavailable = set()
             for member in con.execute(
                 """SELECT m.id,m.handle,r.name AS role,b.member_id AS managed,
@@ -278,7 +280,7 @@ def reconcile(service):
                 )
             for row in con.execute(
                 """SELECT id FROM inbox_items WHERE factory_id=? AND kind='operator.alert' AND status='open'
-                AND json_extract(details_json,'$.incident') NOT IN ('scheduler_stopped','operation_failed')""",
+                AND json_extract(details_json,'$.incident') NOT IN ('scheduler_stopped','operation_failed','mcp_failure')""",
                 (factory,),
             ).fetchall():
                 if row["id"] not in live:

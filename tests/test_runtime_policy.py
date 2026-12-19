@@ -403,3 +403,22 @@ def test_real_acp_subprocess_awaits_the_persisted_user_decision(tmp_path):
             await agent.close()
 
     asyncio.run(scenario())
+
+
+def test_xkodr_board_approval_requires_structured_server_identity(tmp_path):
+    service, _ = setup_service(tmp_path)
+    with service.db.transaction() as con:
+        con.execute("""INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+            supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+            VALUES ('xkodr','acp','xkodr-acp','[]','[]','{}','{}',0,1,1,'now','now')""")
+        con.execute("UPDATE members SET harness_id='xkodr' WHERE id='member-1'")
+    request = permission(title='Allow the xpedtr MCP server to run tool "factory.context"?')
+    tool = request['toolCall']
+    tool.pop('_meta')
+    tool.update(kind='other', rawInput={'server': 'xpedtr'},
+                toolCallId='mcp-approval-01a29034-d754-7b81-98bf-3680cf5fcf1f-xpedtr')
+    policy = RuntimePolicy(service.db)
+    assert asyncio.run(policy('member-1', request)) == 'yes'
+    for change in ({'kind': 'execute'}, {'toolCallId': 'other'}, {'rawInput': {'server': 'other'}},
+                   {'rawInput': {'server': 'xpedtr', 'command': 'shell'}}):
+        assert asyncio.run(policy('member-1', {**request, 'toolCall': {**tool, **change}})) == 'no'

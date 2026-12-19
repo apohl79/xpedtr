@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .mcp_readiness import digest, report
+from .service import ServiceError
+
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -16,7 +19,7 @@ _LIST = {"type": "array", "items": _STRING}
 
 # MCP names are stable even where the service uses a different operation name.
 _TOOLS = {
-    "factory.context": ("factory.context", {}, []),
+    "factory.context": ("factory.context", {"challenge": {**_STRING, "description": "Only for a scheduled connection check"}}, []),
     "factory.review_later": ("factory.review_later", {
         "at": {"type": "string", "description": "Future review time as an ISO timestamp with timezone"},
         "reason": {"type": "string", "description": "Why the supervisor should review the factory then"},
@@ -55,7 +58,7 @@ _TOOLS = {
 }
 
 
-def create_mcp(service: Any) -> tuple[StreamableHTTPSessionManager, Any]:
+def create_mcp(service: Any, probes=None) -> tuple[StreamableHTTPSessionManager, Any]:
     """Return a session manager and mountable ASGI endpoint.
 
     The host must run ``manager.run()`` for its lifespan. Member operations
@@ -95,7 +98,26 @@ def create_mcp(service: Any) -> tuple[StreamableHTTPSessionManager, Any]:
             payload = payload.get("filter", {})
         if "task" in payload and name != "member.spawn":
             payload["task_id"] = payload.pop("task")
-        result = execute(token, operation, payload)
+        probe = probes.get(digest(token)) if probes is not None else None
+        challenge = payload.pop("challenge", None) if name == "factory.context" else None
+        if probe and (name != "factory.context" or challenge != probe.challenge):
+            raise ValueError("MCP readiness check pending")
+        try:
+            result = execute(token, operation, payload)
+        except Exception as error:
+            if probes is not None and (not isinstance(error, ServiceError) or "revoked member token" in str(error)):
+                with service.db.connect() as con:
+                    owner = con.execute("""SELECT id FROM members WHERE token_hash=? UNION ALL
+                        SELECT member_id FROM member_session_tokens WHERE token_hash=? LIMIT 1""",
+                        (digest(token), digest(token))).fetchone()
+                if owner:
+                    report(service, owner[0], f"{operation} failed: {type(error).__name__}")
+            raise
+        if probe:
+            if result["member_id"] != probe.member_id:
+                raise ValueError("Wrong MCP member")
+            probe.confirmed = True
+            result = {"member_id": probe.member_id, "ready": True}
         if name == "member.spawn" and isinstance(result, dict):
             result = {key: value for key, value in result.items() if key != "member_token"}
         return [types.TextContent(type="text", text=json.dumps(result))]

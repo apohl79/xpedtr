@@ -100,4 +100,4 @@ def next_intervention(con, member):
               "from the owner if needed. Do not repeat work, bypass gates or treat a handoff as success.")
     if missing:
         return 'handoff', str(row['episode']), prompt
-    return 'event', str(row['id']), prompt
+    return 'stage', str(row['id']), prompt

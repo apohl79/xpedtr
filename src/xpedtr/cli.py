@@ -705,10 +705,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.yes = common["yes"]
         if getattr(args, "_runner", None) == "mcp_stdio":
             mcp_stdio = import_module("xpedtr.mcp_stdio")
-            home = (mcp_stdio.member_home(args.member_token_file) if args.member_token_file is not None
-                    else import_module("xpedtr.daemon").home_path())
+            endpoint = None if args.member_token_file is not None else mcp_stdio.daemon_endpoint(import_module("xpedtr.daemon").home_path())
             token = args.token_file.read_text().strip() if args.token_file is not None else args.token
-            return mcp_stdio.run(mcp_stdio.daemon_endpoint(home), token, args.member_token_file)
+            return mcp_stdio.run(endpoint, token, args.member_token_file)
         result = _execute(args)
         if getattr(args, "_operation", None) == "__ui_token" and not args.no_open:
             import webbrowser

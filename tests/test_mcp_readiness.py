@@ -1,0 +1,104 @@
+import asyncio
+import json
+import sys
+
+import httpx
+
+from test_dispatch import events, factory
+from test_factory_health import enable_investigator
+from test_scheduler import FIXTURE, eventually, make_repository
+from xpedtr import health, mcp_readiness
+from xpedtr.mcp_server import create_mcp
+from xpedtr.scheduler import Scheduler
+
+
+def test_probe_requires_live_member_and_current_challenge(factory):
+    service, fid = factory
+    first, other = (service.member_spawn({'role': role}, factory_id=fid) for role in ('team-lead', 'implementer'))
+    token = first['member_token']
+    probe = mcp_readiness.Probe(first['id'])
+    manager, endpoint = create_mcp(service, {mcp_readiness.digest(token): probe})
+
+    async def scenario():
+        async with manager.run(), httpx.AsyncClient(transport=httpx.ASGITransport(app=endpoint)) as client:
+            async def call(bearer, challenge, name='factory.context'):
+                response = await client.post('http://localhost/mcp/', headers={
+                    'authorization': 'Bearer ' + bearer, 'accept': 'application/json, text/event-stream'},
+                    json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+                        'name': name, 'arguments': {'challenge': challenge} if challenge else {}}})
+                return response.json()['result']
+            await call(other['member_token'], probe.challenge)
+            assert (await call(token, 'previous'))['isError']
+            assert (await call(token, None, 'member.list'))['isError']
+            assert not probe.confirmed
+            result = await call(token, probe.challenge)
+            assert probe.confirmed and json.loads(result['content'][0]['text']) == {'member_id': first['id'], 'ready': True}
+            service.member_stop({'id': first['id']}, factory_id=fid)
+            probe.confirmed = False
+            assert (await call(token, probe.challenge))['isError'] and not probe.confirmed
+    asyncio.run(scenario())
+
+
+def test_unverified_harness_never_gets_work_and_investigation_is_durable(factory, tmp_path, monkeypatch):
+    service, fid = factory
+    enable_investigator(service)
+    source = make_repository(tmp_path / 'repo')
+    service.repo_add({'path': str(source)}, factory_id=fid)
+    fake = tmp_path / 'unavailable.py'
+    fake.write_text(FIXTURE.read_text().replace('check_board(servers[0], message["params"]["prompt"][0]["text"])', 'pass'))
+    with service.db.transaction() as con:
+        con.execute('UPDATE harnesses SET command=?,args_json=? WHERE id=\'fixture\'', (sys.executable, json.dumps([str(fake)])))
+        con.execute('UPDATE factories SET worktree_root=? WHERE id=?', (str(tmp_path / 'trees'), fid))
+    member = service.member_spawn({'role': 'team-lead'}, factory_id=fid)
+    monkeypatch.setattr('xpedtr.scheduler._RECONNECT_DELAYS', (0,))
+
+    async def scenario():
+        scheduler = Scheduler(service.db, service=service, mcp_command=sys.executable, probes={}, poll_interval=.02)
+        await scheduler.start()
+        try:
+            await eventually(lambda: events(service, 'member.failed'))
+        finally:
+            await scheduler.close()
+    asyncio.run(scenario())
+    assert len(events(service, 'mcp.failed')) == 2
+    assert not events(service, 'member.started') and not events(service, 'scheduler.prompt_completed')
+    assert service.member_show({'id': member['id']}, factory_id=fid)['session_ref'] == 'mock-session'
+    health.reconcile(service)
+    health.dispatch_investigations(service)
+    alerts = [i['details'] for i in service.inbox_list({}, factory_id=fid) if i['details']['incident'] == 'mcp_failure']
+    assert len(alerts) == 1 and alerts[0]['investigation'] == 'queued'
+
+
+def test_runtime_failure_survives_recovery_and_next_failure_queues_again(factory):
+    service, fid = factory
+    mid = service.member_spawn({'role': 'implementer'}, factory_id=fid)['id']
+    enable_investigator(service)
+    failure = {'sessionUpdate': 'tool_call_update', 'title': 'xpedtr: message.ack', 'status': 'failed',
+               'rawOutput': {'isError': True, 'content': [{'text': 'invalid or revoked member token'}]}}
+    reason = mcp_readiness.tool_failure(failure)
+    assert reason and not mcp_readiness.tool_failure({**failure, 'rawOutput': {'isError': True, 'content': []}})
+    first = mcp_readiness.report(service, mid, reason)
+    with service.db.transaction() as con:
+        assert mcp_readiness.needs_check(con, mid)
+        service._event(con, fid, 'scheduler', 'mcp.verified', member_id=mid)
+        assert not mcp_readiness.needs_check(con, mid)
+    health.reconcile(service)
+    health.dispatch_investigations(service)
+    assert len(events(service, 'health.investigation_queued')) == 1
+    with service.db.transaction() as con:
+        con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','running') WHERE id=?", (first,))
+    assert mcp_readiness.report(service, mid, reason) != first
+
+
+def test_bridge_failure_before_daemon_is_reachable(factory, tmp_path):
+    from xpedtr.mcp_stdio import run
+
+    service, fid = factory
+    member = service.member_spawn({'role': 'implementer'}, factory_id=fid)
+    path = tmp_path / 'mcp-tokens' / 'members' / member['id']
+    path.parent.mkdir(parents=True)
+    path.write_text(member['member_token'])
+    assert run(None, None, path) == 1
+    fault, = events(service, 'mcp.failed')
+    assert fault['member_id'] == member['id'] and member['member_token'] not in str(fault)
+    assert service.inbox_list({}, factory_id=fid)[0]['details']['incident'] == 'mcp_failure'

@@ -1,0 +1,73 @@
+"""Proof of board access for one scheduled harness connection."""
+
+import hashlib
+import secrets
+from dataclasses import dataclass, field
+
+from . import health
+
+
+@dataclass
+class Probe:
+    member_id: str
+    challenge: str = field(default_factory=lambda: secrets.token_hex(12))
+    confirmed: bool = False
+
+    @property
+    def prompt(self):
+        return ('Xpedtr connection check only. Call the native Xpedtr MCP tool factory.context '
+                f'with exactly {{"challenge":"{self.challenge}"}}. Do not use shell, CLI, or any other tool. '
+                'Do not act on previous messages. Reply only READY on success or UNAVAILABLE otherwise.')
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def report(service, member_id, reason):
+    """Keep every observed fault, coalescing only while a diagnosis is pending."""
+    with service.db.transaction() as con:
+        row = con.execute('''SELECT m.factory_id, r.name, r.source FROM members m JOIN roles r ON r.id=m.role_id
+                             WHERE m.id=?''', (member_id,)).fetchone()
+        if not row:
+            return
+        factory = row['factory_id']
+        service._event(con, factory, 'mcp', 'mcp.failed', member_id=member_id, data={'reason': reason})
+        if row['name'] == 'investigator' and row['source'] == 'monitor':
+            return
+        event = con.execute('SELECT last_insert_rowid()').fetchone()[0]
+        pending = con.execute('''SELECT id FROM inbox_items WHERE factory_id=? AND kind='operator.alert'
+            AND json_extract(details_json,'$.incident')='mcp_failure' AND json_extract(details_json,'$.member_id')=?
+            AND json_extract(details_json,'$.investigation') IN ('pending','deferred','queued','retry_requested')
+            ORDER BY rowid DESC LIMIT 1''', (factory, member_id)).fetchone()
+        if pending:
+            con.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.failure_reason',?) WHERE id=?""",
+                        (f'{reason}. Inspect mcp.failed events through {event}.', pending[0]))
+            return pending[0]
+        return health._alert(service, con, factory, 'mcp_failure', [member_id, event], 'MCP connection failed',
+                             'Check session discovery, authentication and the board bridge. Do not replay ambiguous work.',
+                             member_id=member_id, failure_reason=reason)
+
+
+def needs_check(con, member_id):
+    row = con.execute("""SELECT type FROM events WHERE member_id=?
+        AND type IN ('mcp.verified','mcp.failed') ORDER BY id DESC LIMIT 1""", (member_id,)).fetchone()
+    return row and row[0] == 'mcp.failed'
+
+
+def tool_failure(update):
+    """Classify structured harness errors without retaining tool input or output."""
+    if update.get('sessionUpdate') == 'tool_call_update' and update.get('status') == 'failed':
+        if str(update.get('title', '')).lower().startswith('xpedtr:'):
+            output = update.get('rawOutput') or {}
+            if not isinstance(output, dict) or not output.get('isError') or 'invalid or revoked member token' in str(output):
+                return 'ACP Xpedtr tool call failed'
+    item = update.get('item')
+    if (update.get('type') == 'item.completed' and isinstance(item, dict)
+            and item.get('type') == 'mcp_tool_call' and item.get('server') == 'xpedtr' and item.get('error')):
+        return 'Codex Xpedtr tool call failed'
+    if update.get('type') == 'system' and update.get('subtype') == 'init':
+        for server in update.get('mcp_servers') or []:
+            if isinstance(server, dict) and server.get('name') == 'xpedtr' and server.get('status') == 'failed':
+                return 'Claude Xpedtr server failed'
+    return None

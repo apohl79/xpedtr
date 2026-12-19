@@ -131,3 +131,21 @@ def test_message_turn_starts_deadline_even_if_lead_never_acts(tmp_path):
         assert stages.next_intervention(con, supervisor) is None
     stages.reconcile(service, now=after(service, 305))
     assert levels(service) == ['team-lead', 'supervisor']
+
+
+def test_send_rechecks_selected_stage_after_admission_or_reconnect(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    service, task, lead, _, worker, scheduler = setup_stage(tmp_path, 'ready')
+    scheduler._finish_item(worker, *scheduler._next(worker)[:2])
+    stages.reconcile(service)
+    selected = scheduler._next(lead)
+    service.task_transition({'id': task, 'to': 'plan'}, factory_id=lead['factory_id'])
+    stages.reconcile(service)
+    client = AsyncMock()
+    assert asyncio.run(scheduler._send_turn(client, selected[2], (lead, selected))) is None
+    client.prompt.assert_not_called()
+    current = scheduler._next(lead)
+    asyncio.run(scheduler._send_turn(client, current[2], (lead, current)))
+    client.prompt.assert_awaited_once_with(current[2])

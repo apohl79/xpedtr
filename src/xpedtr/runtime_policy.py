@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -74,6 +75,13 @@ def _classify(
     request: dict[str, Any], policy: dict[str, Any], harness_id: str | None, root: Path
 ) -> tuple[set[str], str]:
     tool = request.get("toolCall")
+    # Xkodr identifies the server (not the operation) in structured approval
+    # metadata. The member-scoped MCP endpoint authorizes each board operation.
+    if (harness_id == "xkodr" and isinstance(tool, dict) and tool.get("kind") == "other"
+            and tool.get("rawInput") == {"server": "xpedtr"}
+            and re.fullmatch(r"mcp-approval-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-xpedtr",
+                             str(tool.get("toolCallId")))):
+        return {"ordinary"}, "Access the Xpedtr board with this member's permissions."
     if not isinstance(tool, dict) or harness_id != "claude":
         return {"unknown"}, "Unrecognized harness tool."
     meta = tool.get("_meta")

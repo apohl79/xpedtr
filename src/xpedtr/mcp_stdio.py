@@ -73,6 +73,31 @@ def _bearer(token: str | None) -> str:
     return f"Bearer {token}"
 
 
+def _bridge_fault(path: Path | None, reason: str) -> None:
+    if path is None:
+        return
+    try:
+        from .db import Database
+        from .mcp_readiness import digest, report
+        from .service import Service
+
+        db = Database(member_home(path) / 'factory.db')
+        if not db.path.is_file():
+            return
+        # A restarted supervisor may share a token path with its predecessor.
+        try:
+            key = digest(path.read_text(encoding='ascii').strip())
+        except (OSError, ValueError):
+            key = None
+        with db.connect() as con:
+            row = con.execute("""SELECT id FROM members WHERE token_hash=? OR id=?
+                ORDER BY token_hash=? DESC LIMIT 1""", (key, path.name, key)).fetchone()
+        if row:
+            report(Service(db), row[0], reason)
+    except Exception:
+        print('Could not record MCP bridge fault', file=sys.stderr)
+
+
 async def bridge(endpoint: str, token: str | None, member_token_file: Path | None = None) -> None:
     _validate_endpoint(endpoint)
 
@@ -100,6 +125,11 @@ async def bridge(endpoint: str, token: str | None, member_token_file: Path | Non
                             async for message in source:
                                 if isinstance(message, Exception):
                                     raise RuntimeError("MCP transport failed")
+                                if source is remote[0] and member_token_file is not None:
+                                    response = message.message
+                                    result = getattr(response.root, 'result', None)
+                                    if isinstance(result, dict) and result.get('isError') and 'invalid or revoked member token' in str(result.get('content')):
+                                        await anyio.to_thread.run_sync(_bridge_fault, member_token_file, 'MCP credential rejected')
                                 await destination.send(message)
                         finally:
                             tasks.cancel_scope.cancel()
@@ -108,10 +138,13 @@ async def bridge(endpoint: str, token: str | None, member_token_file: Path | Non
                     tasks.start_soon(forward, remote[0], local[1])
 
 
-def run(endpoint: str, token: str | None, member_token_file: Path | None = None) -> int:
+def run(endpoint: str | None, token: str | None, member_token_file: Path | None = None) -> int:
     try:
+        if member_token_file is not None:
+            endpoint = daemon_endpoint(member_home(member_token_file))
         anyio.run(bridge, endpoint, token, member_token_file)
     except Exception:
+        _bridge_fault(member_token_file, "MCP stdio bridge failed")
         print("MCP stdio bridge failed", file=sys.stderr)
         return 1
     return 0

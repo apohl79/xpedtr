@@ -123,7 +123,7 @@ def test_usage_observations_through_daemon_restart(daemon, tmp_path: Path) -> No
     subprocess.run(["git", "-C", str(source), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "-c", "commit.gpgsign=false", "commit", "-m", "initial"], check=True, capture_output=True)
     fixture = tmp_path / "usage_acp.py"
-    fixture.write_text('''
+    fixture.write_text((Path(__file__).parent / 'fixtures/mock_xkodr_acp.py').read_text().split('def send(')[0] + '''
 import json, sys
 mode = sys.argv[1]
 def send(value):
@@ -139,6 +139,7 @@ for line in sys.stdin:
     if method == "initialize":
         send({"id": message["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method in ("session/new", "session/load"):
+        server = message["params"]["mcpServers"][0]
         if mode == "usage":
             usage("other-session", 999)
             usage("fixture-session", 30 if method == "session/load" else 7)
@@ -147,7 +148,7 @@ for line in sys.stdin:
             result["sessionId"] = "fixture-session"
         send({"id": message["id"], "result": result})
     elif method == "session/prompt":
-        if mode == "usage":
+        if not check_board(server, message["params"]["prompt"][0]["text"]) and mode == "usage":
             text = message["params"]["prompt"][0]["text"]
             if "no-cost" in text:
                 usage("fixture-session", 21)

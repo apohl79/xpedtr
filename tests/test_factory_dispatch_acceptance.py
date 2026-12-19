@@ -74,7 +74,7 @@ def test_intake_to_worker_through_member_mcp(dispatch, tmp_path):
     process.terminate()
     process.communicate(timeout=10)
     process, _ = start()
-    wait(lambda: credential.read_bytes() != previous_token)
+    wait(lambda: credential.read_bytes() != previous_token and cli('member', 'show', lead['id'])['status'] == 'idle')
     for stage in ['plan', 'implement']:
         assert member_call(lead['id'], 'task.transition', id=tid, to=stage)['stage'] == stage
     worker = member_call(lead['id'], 'member.spawn', role='implementer', task=tid)
@@ -321,3 +321,26 @@ def test_parked_worker_releases_slot_and_resumes_original_session(dispatch, tmp_
     cli('task', 'unblock', task)
     wait(lambda: show()['status'] == 'failed')
     assert any(e['member_id'] == worker and 'resume' in e['data']['reason'] for e in cli('events', '--type', 'member.failed'))
+
+
+def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp_path):
+    cli, _, prompts, wait, db, *_ = dispatch
+    fixture = tmp_path / 'lost_board.py'
+    fixture.write_text(FIXTURE.read_text().replace('        pending = message', '''        pending = message
+        if pending['params']['prompt'][0]['text'].startswith('Triage the intake backlog'):
+            send({'method': 'session/update', 'params': {'sessionId': session, 'update': {
+                'sessionUpdate': 'tool_call_update', 'title': 'xpedtr: task.list',
+                'status': 'failed', 'rawOutput': {'message': 'connection lost'}}}})'''))
+    with db.transaction() as con:
+        con.execute("UPDATE harnesses SET args_json=? WHERE id='fixture'", (json.dumps([str(fixture)]),))
+    source = make_repository(tmp_path / 'source')
+    factory = cli('factory', 'create', 'lost-board', '--repo', str(source), '--worktree-root', str(tmp_path / 'trees'))
+    mid = factory['bootstrap']['member_id']
+    cli('task', 'create', '--title', 'Check recovery', '--acceptance', 'No replay')
+    wait(lambda: any(p.startswith('Xpedtr event: MCP restored.') for p in prompts()), timeout=25)
+    assert sum(p.startswith('Triage the intake backlog') for p in prompts()) == 1
+    with db.connect() as con:
+        assert [r[0] for r in con.execute("SELECT type FROM events WHERE member_id=? AND type LIKE 'mcp.%' ORDER BY id",
+                                         (mid,))] == ['mcp.verified', 'mcp.failed', 'mcp.verified']
+        assert con.execute("""SELECT 1 FROM inbox_items WHERE json_extract(details_json,'$.incident')='mcp_failure'
+                              AND json_extract(details_json,'$.member_id')=?""", (mid,)).fetchone()

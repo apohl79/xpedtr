@@ -25,7 +25,7 @@ from .db import Database, utc_now
 from .default_roles import BLOCKER_ACCOUNTABILITY, HANDOFF_ROUTING
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .investigation_turn import IncidentTurn
-from . import health, investigator
+from . import health, investigator, mcp_readiness, stage_accountability
 from .service import Service, can_reply_to_chat
 from .supervision import next_review
 from .transcript import Transcript
@@ -136,6 +136,7 @@ class Scheduler:
         *,
         mcp_command: str,
         service: Service | None = None,
+        probes: dict[str, mcp_readiness.Probe] | None = None,
         mcp_args: Sequence[str] = ("mcp-stdio",),
         permission: PermissionHandler = _deny_permission,
         mcp_http_url: str | None = None,
@@ -145,6 +146,7 @@ class Scheduler:
     ) -> None:
         self.db = db
         self.service = service or Service(db)
+        self.probes = probes
         self.mcp_command = mcp_command
         self.mcp_args = list(mcp_args)
         self.permission = permission
@@ -206,6 +208,7 @@ class Scheduler:
                 if row["id"] not in self.workers:
                     self._wake_stopped(row["id"])
             dispatch_ready(self.service, self.workers)
+            stage_accountability.reconcile(self.service)
             for row in members:
                 member_id = row["id"]
                 if member_id not in self.workers:
@@ -503,6 +506,9 @@ class Scheduler:
 
     def _next(self, member: dict[str, Any]) -> tuple[str, str, str] | None:
         with self.db.connect() as connection:
+            if member["role_name"] in {"team-lead", "supervisor"}:
+                if intervention := stage_accountability.next_intervention(connection, member):
+                    return intervention
             message = connection.execute(
                 """
                 SELECT m.id, m.body, m.task_id, m.created_at, t.state FROM messages m
@@ -657,37 +663,6 @@ class Scheduler:
                 member["next_handoff_check"] = time.monotonic() + 30
                 if issue := self._assignment_exception(connection, member):
                     return issue
-                stalled = connection.execute(
-                    """SELECT claim.id, t.id AS task, t.title, t.stage, owner.id AS owner FROM tasks t
-                       JOIN members owner ON owner.id=t.assignee_id AND owner.factory_id=t.factory_id
-                       JOIN events claim ON claim.id=(SELECT MAX(c.id) FROM events c WHERE c.factory_id=t.factory_id
-                           AND c.task_id=t.id AND c.type='task.claimed')
-                       WHERE t.factory_id=:factory AND t.state IN ('ready','in_progress') AND owner.status='idle'
-                         AND claim.member_id=owner.id AND COALESCE(json_extract(claim.data_json,'$.assigned_by'),claim.actor)=:lead AND owner.id<>:lead
-                         AND EXISTS (SELECT 1 FROM events wake JOIN events done ON done.factory_id=wake.factory_id
-                             AND done.member_id=wake.member_id AND done.type='scheduler.prompt_completed'
-                             AND json_extract(done.data_json,'$.event_id')=wake.id
-                             WHERE wake.factory_id=t.factory_id AND wake.task_id=t.id AND wake.member_id=owner.id
-                               AND wake.id>=claim.id AND wake.type IN ('task.claimed','member.spawn_requested'))
-                         AND NOT EXISTS (SELECT 1 FROM events sent JOIN messages m
-                             ON m.id=json_extract(sent.data_json,'$.message_id') WHERE sent.factory_id=t.factory_id
-                             AND sent.type='message.sent' AND sent.task_id=t.id AND sent.id>claim.id
-                             AND ((m.from_member_id=owner.id AND m.to_member_id=:lead)
-                                 OR (m.from_member_id=:lead AND m.to_member_id=owner.id)))
-                         AND NOT EXISTS (SELECT 1 FROM events checked WHERE checked.factory_id=t.factory_id
-                             AND checked.type='scheduler.handoff_checked'
-                             AND json_extract(checked.data_json,'$.claim_id')=claim.id)
-                       ORDER BY claim.id LIMIT 1""", {"factory": member["factory_id"], "lead": member["id"]},
-                ).fetchone()
-                if stalled:
-                    return ("handoff", str(stalled["id"]),
-                            f"Xpedtr event: missing assignment handoff. Task {stalled['task']}: {stalled['title']}. "
-                            f"Owner {stalled['owner']} finished an assignment turn and is idle, but this card is "
-                            f"still at {stalled['stage']} without a task-linked handoff. If already assigned during ready "
-                            "or plan, finish coordination and advance authorized work so the owner can start. Check board evidence. "
-                            "If the outcome is unclear, reach out to that owner with a task-linked message.send "
-                            "for the artifact, checks or concrete blocker. Coordinate independent review if ready. "
-                            "Do not repeat implementation or treat an idle turn as success.")
             if member["role_name"] == "supervisor" and any(
                 scope in ("task.triage", "task.*") for scope in json.loads(member["permissions_json"])
             ):
@@ -751,8 +726,17 @@ class Scheduler:
                 return
             await asyncio.sleep(self.poll_interval)
 
-    async def _prompt(self, client: ACPClient | CLIHarness, member_id: str, text: str, incident: IncidentTurn | None = None) -> bool:
-        turn = asyncio.create_task(client.prompt(text))
+    async def _send_turn(self, client, text, intervention=None):
+        if intervention:
+            member, selected = intervention
+            with self.db.connect() as con:
+                if stage_accountability.next_intervention(con, member) != selected:
+                    return None
+        return await client.prompt(text)
+
+    async def _prompt(self, client: ACPClient | CLIHarness, member_id: str, text: str, incident: IncidentTurn | None = None,
+                      intervention=None) -> bool | None:
+        turn = asyncio.create_task(self._send_turn(client, text, intervention))
         stop = asyncio.create_task(self._watch_stop(member_id, incident))
         try:
             done, _ = await asyncio.wait((turn, stop), return_when=asyncio.FIRST_COMPLETED)
@@ -761,6 +745,8 @@ class Scheduler:
                 await asyncio.gather(turn, return_exceptions=True)
                 return False
             result = await turn
+            if result is None:
+                return None
             if incident and result.get('stopReason') != 'end_turn':
                 raise ACPError(f"Investigation did not finish: {result.get('stopReason')}")
             return True
@@ -843,6 +829,8 @@ class Scheduler:
             if started is None:
                 return
             member, token = started
+            verify = self.probes is not None and not managed
+            key = mcp_readiness.digest(token)
             active_session: str | None = None
             pending_usage: dict[str, dict[str, Any]] = {}
 
@@ -888,6 +876,10 @@ class Scheduler:
             session_ref = member['session_ref']
             effort = member['effort']
 
+            async def cli_update(event):
+                if verify and (reason := mcp_readiness.tool_failure(event)):
+                    mcp_readiness.report(self.service, member_id, reason)
+
             async def make_client():
                 nonlocal transcript, effort
                 session_name = "@" + member["handle"].lstrip("@")
@@ -897,7 +889,7 @@ class Scheduler:
                         member["harness_kind"], member["command"], json.loads(member["args_json"]),
                         cwd=member["cwd"], env_allowlist=json.loads(member["env_allowlist_json"]),
                         permission_mode=mode, mcp_env=self.mcp_env, instructions=member["instructions"],
-                        session_name=session_name, update=incident.observe_cli if incident else None,
+                        session_name=session_name, update=incident.observe_cli if incident else cli_update,
                     )
                 else:
                     launch_args = json.loads(member["args_json"])
@@ -919,6 +911,10 @@ class Scheduler:
                         hashlib.sha256(token.encode()).hexdigest(), session_ref,
                     )
                     def observe(params):
+                        if (verify and params.get('sessionId') == active_session and transcript.active
+                                and isinstance(params.get('update'), dict)
+                                and (reason := mcp_readiness.tool_failure(params['update']))):
+                            mcp_readiness.report(self.service, member_id, reason)
                         transcript.observe(params)
                         if incident:
                             incident.observe_acp(params, active_session)
@@ -932,18 +928,26 @@ class Scheduler:
                         xkodr_session_name=session_name if is_xkodr else None,
                     )
             client = await make_client()
-            opening_status = "starting"
-            if isinstance(client, CLIHarness) and not member["session_ref"]:
-                # A fresh CLI session needs a real model turn to obtain its native ID.
+            async def reserve_turn():
                 while not self._set_status(member_id, "busy", ("starting",)):
-                    with self.db.connect() as connection:
-                        if not connection.execute(
-                            """SELECT 1 FROM members m JOIN factories f ON f.id=m.factory_id
-                               WHERE m.id=? AND m.status='starting' AND f.status!='archived'""", (member_id,)
-                        ).fetchone():
-                            return
+                    with self.db.connect() as con:
+                        if not con.execute("SELECT 1 FROM members WHERE id=? AND status='starting' AND token_hash=?",
+                                           (member_id, key)).fetchone():
+                            raise asyncio.CancelledError
                     await asyncio.sleep(self.poll_interval)
-                opening_status = "busy"
+
+            async def check_board():
+                probe = mcp_readiness.Probe(member_id)
+                self.probes[key] = probe
+                try:
+                    if not await asyncio.wait_for(self._prompt(client, member_id, probe.prompt), 120):
+                        raise asyncio.CancelledError
+                    if not probe.confirmed:
+                        raise ACPError("MCP readiness: no authenticated factory.context call")
+                    with self.db.transaction() as con:
+                        self._event(con, member, "mcp.verified", {"run_id": member["run_id"]})
+                finally:
+                    self.probes.pop(key, None)
 
             async def connect():
                 nonlocal session_ref
@@ -958,14 +962,28 @@ class Scheduler:
                         with self.db.transaction() as connection:
                             self._event(connection, member, "member.launch_attempted", {})
                         attempted_open = True
-                        return await asyncio.wait_for(client.open_session(
+                        opened = await asyncio.wait_for(client.open_session(
                             mcp_stdio_command=self.mcp_command,
                             mcp_stdio_args=[*self.mcp_args, "--member-token-file", member["token_file"]],
                             mcp_http_url=None, session_id=session_ref, model=member["provider_model"],
                             provider=member["provider"], effort=effort,
                         ), max(self.startup_timeout, 240) if isinstance(client, CLIHarness) else self.startup_timeout)
+                        if verify:
+                            session_ref = opened
+                            with self.db.transaction() as con:
+                                con.execute("UPDATE members SET session_ref=? WHERE id=? AND token_hash=?",
+                                            (opened, member_id, key))
+                            try:
+                                await check_board()
+                            except Exception as error:
+                                mcp_readiness.report(self.service, member_id, f"Readiness failed: {type(error).__name__}")
+                                raise ACPError("MCP readiness check failed") from error
+                        return opened
                     except Exception as error:
-                        if not _connection_error(error):
+                        mcp_error = "mcp" in str(error).lower()
+                        if mcp_error and verify and not str(error).startswith("MCP readiness"):
+                            mcp_readiness.report(self.service, member_id, "Harness failed to start MCP")
+                        if not _connection_error(error) and not (mcp_error and session_ref):
                             raise
                         if attempted_open and not session_ref:
                             session_ref = client.session_id
@@ -987,7 +1005,7 @@ class Scheduler:
                 nonlocal client, episode
                 with self.db.transaction() as connection:
                     event_id = self._event(connection, member, 'member.connection_retry', {'reason': str(error)[:300], 'delay': delay})
-                    if not managed and episode is None:
+                    if not managed and episode is None and "mcp" not in str(error).lower():
                         episode = health._alert(self.service, connection, member['factory_id'], 'connection_error',
                                       [member_id, event_id], 'Harness connection interrupted',
                                       'Xpedtr is retrying the connection.', member_id=member_id, failure_reason=str(error)[:300])
@@ -1002,6 +1020,10 @@ class Scheduler:
                         raise asyncio.CancelledError
                 client = await make_client()
 
+            opening_status = "starting"
+            if verify or (isinstance(client, CLIHarness) and not member["session_ref"]):
+                await reserve_turn()
+                opening_status = "busy"
             session = await connect()
             if session is None:
                 raise ACPError('Reconnected, but session creation was not confirmed. Inspect the harness before retrying.')
@@ -1035,12 +1057,17 @@ class Scheduler:
             async def reconnect(error, delay):
                 if incident:
                     incident.capturing = False
+                idle = verify and self._set_status(member_id, 'starting', ('idle',))
                 await replace_connection(error, delay)
+                if idle:
+                    await reserve_turn()
                 await connect()
+                if idle:
+                    self._set_status(member_id, 'idle', ('busy',))
                 if transcript is not None:
                     transcript.activate(session)
 
-            async def send_prompt(text, investigation=None):
+            async def send_prompt(text, investigation=None, intervention=None):
                 nonlocal episode
                 for attempt in range(len(_RECONNECT_DELAYS) + 1):
                     if investigation:
@@ -1049,10 +1076,12 @@ class Scheduler:
                                 return False
                         investigation.capturing = True
                     try:
-                        result = await self._prompt(client, member_id, text, investigation)
+                        result = await self._prompt(client, member_id, text, investigation, intervention)
                         episode = None
                         return result
                     except Exception as error:
+                        if verify and 'mcp' in str(error).lower():
+                            mcp_readiness.report(self.service, member_id, 'Harness reported MCP failure during a turn')
                         if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
                             raise
                         await reconnect(error, _RECONNECT_DELAYS[attempt])
@@ -1112,17 +1141,46 @@ class Scheduler:
                 if row is None or row["status"] in {"stopped", "failed"} or row["factory_status"] == "archived":
                     return
                 if row["factory_status"] == "active" and row["status"] == "idle":
+                    if verify:
+                        with self.db.connect() as con:
+                            fault = mcp_readiness.needs_check(con, member_id)
+                        if fault:
+                            with turn_admission(self.db.path.parent) as admitted:
+                                if admitted:
+                                    await reconnect(ACPError('MCP verification lost'), 1)
+                                else:
+                                    await asyncio.sleep(self.poll_interval)
+                            continue
                     item = self._next(member)
                     if item:
                         with turn_admission(self.db.path.parent) as admitted:
                             if admitted and self._set_status(member_id, "busy", ("idle",)):
                                 if transcript is not None:
                                     transcript.boundary()
-                                if not await send_prompt(item[2]):
+                                guard = (member, item) if item[0] in ('stage', 'handoff') else None
+                                sent = await send_prompt(item[2], intervention=guard)
+                                if sent is None:
+                                    self._set_status(member_id, 'idle', ('busy',))
+                                    continue
+                                if not sent:
                                     return
                                 if transcript is not None:
                                     transcript.boundary()
                                     transcript.flush()
+                                if verify:
+                                    with self.db.connect() as con:
+                                        fault = mcp_readiness.needs_check(con, member_id)
+                                    if fault:
+                                        await reconnect(ACPError('MCP verification lost'), _RECONNECT_DELAYS[0])
+                                        if not await send_prompt(
+                                            'Xpedtr event: MCP restored. Check the preceding work turn against current '
+                                            'board state and reconcile anything still outstanding within your role. '
+                                            'Do not replay completed or uncertain actions. Record any remaining blocker.'
+                                        ):
+                                            return
+                                        with self.db.connect() as con:
+                                            if mcp_readiness.needs_check(con, member_id):
+                                                raise ACPError('MCP recovery failed; inspect before replay.')
                                 self._finish_item(member, item[0], item[1])
                                 self._set_status(member_id, "idle", ("busy",))
                                 continue
