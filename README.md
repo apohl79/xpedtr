@@ -98,6 +98,9 @@ later, the supervisor reviews it again. A report alone does not clear a blocker.
 For an external failure, expect a diagnosis rather than a speculative patch or
 a replay of an ambiguous turn. Risky or complex repairs go to the operator. For a proven, low-risk Xpedtr defect the investigator can
 commit a tested repair and request automatic release of that exact commit.
+After a successful deployment for the current supervisor failure, the monitor
+requests one resume of the saved session. A report, pending release, or failed
+release does not trigger a resume. Normal bootstrap and MCP checks still apply.
 
 ## Project status
 

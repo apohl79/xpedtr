@@ -21,7 +21,8 @@ def wait_for(predicate):
     raise AssertionError("bootstrap did not reach expected state")
 
 
-def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, tmp_path):
+@pytest.mark.parametrize("repair", [False, True])
+def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, tmp_path, monkeypatch, repair):
     env, start = daemon
     process, _ = start()
     factory = command(env, "factory", "create", "bootstrap", "--budget-usd", "1")
@@ -90,7 +91,29 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
     marker.touch()
     message = command(env, "message", "send", "--to", member_id, "--body", "acknowledge this update")
     wait_for(lambda: command(env, "factory", "show")["bootstrap"]["status"] == "failed_resumable")
-    assert command(env, "factory", "bootstrap-retry")["bootstrap"]["member_id"] == member_id
+    if repair:
+        from xpedtr.health import reconcile
+        from xpedtr.investigator_release import _record
+
+        monkeypatch.setenv("XPEDTR_HOME", env["XPEDTR_HOME"])
+        service = Service(database)
+        reconcile(service)
+        receipt = {"status": "scheduled", "commit": "a" * 40, "result": str(tmp_path / "result.json")}
+        with database.transaction() as con:
+            incident = con.execute("""SELECT id FROM inbox_items WHERE kind='operator.alert'
+                AND json_extract(details_json,'$.member_id')=? ORDER BY rowid DESC LIMIT 1""", (member_id,)).fetchone()[0]
+            con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.release',json(?)) WHERE id=?",
+                        (json.dumps(receipt), incident))
+        reconcile(service)
+        assert command(env, "factory", "show")["bootstrap"]["status"] == "failed_resumable"
+        _record(tmp_path, {**receipt, "status": "deployed"}, incident)
+        reconcile(service)
+        reconcile(service)
+        with database.connect() as con:
+            assert con.execute("""SELECT count(*) FROM events WHERE type='factory.bootstrap_retried'
+                AND actor='monitor' AND member_id=?""", (member_id,)).fetchone()[0] == 1
+    else:
+        assert command(env, "factory", "bootstrap-retry")["bootstrap"]["member_id"] == member_id
     def delivered():
         with database.connect() as connection:
             return connection.execute("SELECT delivered_at FROM messages WHERE id=? AND to_member_id=?",

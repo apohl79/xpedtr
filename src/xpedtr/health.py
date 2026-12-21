@@ -134,6 +134,27 @@ def record_failure(service, factory, kind, signature):
         )
 
 
+def _resume_after_repair(service, con, factory, incident, member):
+    # Consume the release once, in the same transaction as the bootstrap retry.
+    if not con.execute(
+        """UPDATE inbox_items SET details_json=json_set(details_json,'$.resume_attempted',1)
+           WHERE id=? AND factory_id=? AND kind='operator.alert'
+             AND json_extract(details_json,'$.release.status')='deployed'
+             AND json_extract(details_json,'$.resume_attempted') IS NULL""",
+        (incident, factory),
+    ).rowcount:
+        return
+    try:
+        bootstrap = service.factory_bootstrap_retry({}, factory_id=factory, actor="monitor")["bootstrap"]
+        if bootstrap["status"] == "starting":
+            return
+        reason = bootstrap["reason"]
+    except ServiceError as error:
+        reason = str(error)
+    service._event(con, factory, "monitor", "health.resume_rejected", member_id=member,
+                   data={"inbox_id": incident, "reason": reason})
+
+
 def reconcile(service):
     from .stage_accountability import live_alerts
 
@@ -163,7 +184,7 @@ def reconcile(service):
             live = live_alerts(con, factory)
             unavailable = set()
             for member in con.execute(
-                """SELECT m.id,m.handle,r.name AS role,b.member_id AS managed,
+                """SELECT m.id,m.handle,m.session_ref,r.name AS role,b.member_id AS managed,
                     (SELECT max(e.id) FROM events e WHERE e.factory_id=m.factory_id AND e.member_id=m.id AND e.type='member.failed') AS failure,
                     (SELECT count(*) FROM messages msg WHERE msg.factory_id=m.factory_id AND msg.to_member_id=m.id
                        AND msg.acknowledged_at IS NULL AND (msg.delivered_at IS NULL OR EXISTS (SELECT 1 FROM events escalation
@@ -192,10 +213,13 @@ def reconcile(service):
                     "SELECT json_extract(data_json,'$.reason'),json_extract(data_json,'$.connection_incident') FROM events WHERE id=?",
                     (member["failure"],),
                 ).fetchone()
-                live.add(queue_member_failure(
+                incident = queue_member_failure(
                     service, con, factory, member["id"], member["failure"], reason[0] if reason else None,
                     reason[1] if reason else None, managed=managed,
-                ))
+                )
+                live.add(incident)
+                if managed and member["session_ref"] and member["failure"]:
+                    _resume_after_repair(service, con, factory, incident, member["id"])
             deferred = con.execute(
                 """SELECT id,type,ts FROM events WHERE factory_id=? AND type IN
                 ('scheduler.dispatch_deferred','scheduler.ready_work','scheduler.blocker_review') ORDER BY id DESC LIMIT 1""",
