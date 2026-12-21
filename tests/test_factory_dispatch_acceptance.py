@@ -378,3 +378,27 @@ def test_monitor_recovers_saved_lead_and_delivers_pending_handoff(dispatch, tmp_
     wait(recovered, timeout=35)
     assert sum('fresh handoff' in p for p in prompts()) == 1
     assert [m['id'] for m in cli('member', 'list')] == [mid]
+
+
+@pytest.mark.parametrize('abrupt', [False, True])
+def test_restart_does_not_repeat_unconfirmed_work(dispatch, tmp_path, abrupt):
+    cli, _, prompts, wait, db, process, start = dispatch
+    fixture = tmp_path / 'hang.py'
+    fixture.write_text(FIXTURE.read_text().replace('        pending = message', '''        if 'unknown outcome' in message['params']['prompt'][0]['text']:
+            continue
+        pending = message'''))
+    with db.transaction() as con:
+        con.execute("UPDATE harnesses SET args_json=? WHERE id='fixture'", (json.dumps([str(fixture)]),))
+    cli('factory', 'create', 'interrupt', '--no-supervisor', '--repo', str(make_repository(tmp_path / 'repo')),
+        '--worktree-root', str(tmp_path / 'trees'))
+    mid = cli('member', 'spawn', 'team-lead')['id']
+    wait(lambda: cli('member', 'show', mid)['status'] == 'idle')
+    cli('message', 'send', '--to', mid, '--body', 'unknown outcome')
+    wait(lambda: any('unknown outcome' in p for p in prompts()))
+    (process.kill if abrupt else process.terminate)()
+    process.communicate(timeout=10)
+    start()
+    wait(lambda: cli('member', 'show', mid)['status'] == 'failed' or sum('unknown outcome' in p for p in prompts()) > 1)
+    assert sum('unknown outcome' in p for p in prompts()) == 1
+    with db.connect() as con:
+        assert con.execute("SELECT json_extract(data_json,'$.safe_resume') FROM events WHERE member_id=? AND type='member.failed'", (mid,)).fetchone()[0] == 0

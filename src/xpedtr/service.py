@@ -3105,8 +3105,6 @@ class Service:
                 if resumed:
                     self._event(connection, factory["id"], actor, "scheduler.lead_resuming" if role_name == "team-lead" else "health.investigator_resuming", member_id=resume_member)
                     return {"id": resume_member}
-                if actor == 'monitor' and role_name == 'team-lead':
-                    raise ServiceError('saved lead no longer matches the configured role, model or harness')
             handle = data.get("handle")
             if not handle:
                 taken = {row["handle"] for row in connection.execute(

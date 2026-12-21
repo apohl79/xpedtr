@@ -80,7 +80,9 @@ Investigator prompts time out after one hour. Interrupted or unavailable investi
 for a fresh diagnostic turn after cooldown, never a repeated release.
 
 Every 15 minutes the monitor can retry a saved managed supervisor or current
-lead after a confirmed setup failure. It does not replay uncertain work. The
+lead after a confirmed setup failure. If the configured lead no longer matches,
+a new lead starts without inheriting the old mailbox. Restart during unconfirmed
+work queues an investigation instead of automatically repeating that prompt. The
 supervisor revisits released, unassigned cards, undelivered handoffs to unavailable
 members and open incidents in batches of four, hourly while unresolved. Human
 gates still require a human answer.
@@ -195,7 +197,7 @@ Recovery models one saved coordinator, one released card with an optional human
 question, one pending handoff and two competing investigations. With eventual
 uptime, eligible configuration, fair scans, advancing deadlines and returning
 turns, TLC checks repeated retry and review, queue rotation and handoff pickup
-if verification stays healthy. Review assumes an available supervisor. The model
+if verification stays healthy. Review assumes an available supervisor; ordinary traffic cannot take two consecutive turns once review has priority. The model
 does not assume consent, successful probes, reassignment or eventual repair.
 
 For incident review, include the failing trace, the matching service behavior

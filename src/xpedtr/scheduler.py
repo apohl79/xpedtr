@@ -507,6 +507,10 @@ class Scheduler:
 
     def _next(self, member: dict[str, Any]) -> tuple[str, str, str] | None:
         with self.db.connect() as connection:
+            # Alternate overdue reviews with regular work under continuous traffic.
+            if member["role_name"] == "supervisor" and member.get("review_next"):
+                if review := self._review(connection, member["factory_id"], member["id"]):
+                    return review
             if member["role_name"] in {"team-lead", "supervisor"}:
                 if intervention := stage_accountability.next_intervention(connection, member):
                     return intervention
@@ -790,6 +794,8 @@ class Scheduler:
             else:
                 self._event(connection, member, "scheduler.prompt_completed", {"event_id": int(item_id)})
 
+        member["review_next"] = kind != "factory_review"
+
     async def _member(self, member_id: str) -> None:
         member: dict[str, Any] | None = None
         client: ACPClient | CLIHarness | None = None
@@ -814,6 +820,11 @@ class Scheduler:
                     incident = IncidentTurn.pending(connection, member_id)
                     if not incident or not incident.valid(connection, 'queued'):
                         return  # Do not replay a possibly side-effecting interrupted turn.
+                elif connection.execute("""SELECT 1 FROM members m JOIN runs r ON r.member_id=m.id
+                        WHERE m.id=? AND m.status='busy' AND r.ended_at IS NULL AND r.transcript_ref IS NOT NULL""",
+                                        (member_id,)).fetchone():
+                    work_in_flight = True
+                    raise WorktreeError('Daemon restarted during work; inspect the session before replay.')
             config = self._workspace_config(member_id, incident)
             if config is None:
                 return
@@ -1208,6 +1219,8 @@ class Scheduler:
                         return
                 await asyncio.sleep(self.poll_interval)
         except asyncio.CancelledError:
+            if work_in_flight:
+                failure = 'Scheduler interrupted during work; inspect the session before replay.'
             raise
         except WorktreeError as error:
             failure = str(error)
@@ -1270,4 +1283,4 @@ class Scheduler:
                             (utc_now(), failure, member_id),
                         )
                         row = connection.execute("SELECT factory_id FROM members WHERE id = ?", (member_id,)).fetchone()
-                        self._event(connection, {"id": member_id, "factory_id": row["factory_id"]}, "member.failed", {"reason": failure, "safe_resume": True})
+                        self._event(connection, {"id": member_id, "factory_id": row["factory_id"]}, "member.failed", {"reason": failure, "safe_resume": not work_in_flight})

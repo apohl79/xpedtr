@@ -96,3 +96,38 @@ def test_release_reopens_review_without_deciding_a_question(factory):
         assert ask['id'] in next_review(con, fid, sup['id'])[2]
         assert not pending_review(con, fid)[1]
     assert service.task_show({'id': task}, factory_id=fid)['state'] == 'blocked'
+
+
+def test_changed_model_allows_replacement_without_replaying_old_handoff(factory):
+    service, fid = factory
+    mid = service.member_spawn({'role': 'team-lead'}, factory_id=fid)['id']
+    with service.db.transaction() as con:
+        service._event(con, fid, 'scheduler', 'member.started', member_id=mid)
+        con.execute("INSERT INTO models(id,harness_id,provider_model,cost_class) VALUES ('new','fixture','new','subscription')")
+    fail(service, fid, mid)
+    msg = service.message_send({'to': mid, 'body': 'old handoff'}, factory_id=fid)
+    service.role_configure({'name': 'team-lead', 'model': 'new'}, factory_id=fid)
+    ready(service, fid, 'fresh')
+    for _ in range(2):
+        health.reconcile(service)
+        dispatch_ready(service)
+    new, = [m for m in service.member_list({}, factory_id=fid) if m['id'] != mid]
+    assert new['model_id'] == 'new' and events(service, 'scheduler.ready_work')[-1]['member_id'] == new['id']
+    with service.db.connect() as con:
+        assert tuple(con.execute('SELECT to_member_id,delivered_at FROM messages WHERE id=?', (msg['id'],)).fetchone()) == (mid, None)
+
+
+def test_overdue_recovery_gets_a_turn_despite_continuous_messages(factory):
+    service, fid = factory
+    mid = service.member_spawn({'role': 'supervisor'}, factory_id=fid)['id']
+    member = service.member_show({'id': mid}, factory_id=fid)
+    scheduler = Scheduler(service.db, mcp_command='unused')
+    scheduler._finish_item(member, 'event', str(events(service, 'member.spawn_requested')[0]['id']))
+    with patch('xpedtr.service.utc_now', return_value=(datetime.now(UTC) - timedelta(hours=2)).isoformat()):
+        health.record_failure(service, fid, 'operation_failed', 'still waiting')
+    for _ in range(3):
+        service.message_send({'to': mid, 'body': 'chatter'}, factory_id=fid)
+        turn = scheduler._next(member)
+        scheduler._finish_item(member, *turn[:2])
+    assert len(events(service, 'scheduler.factory_reviewed')) == 1
+    assert len(events(service, 'message.delivered')) == 2
