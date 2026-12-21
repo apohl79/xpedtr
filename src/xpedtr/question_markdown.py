@@ -29,9 +29,12 @@ _parser = _QuestionMarkdown("commonmark", {"html": False, "breaks": True})
 
 def render_question(item, *, file_urls: set[str] | None = None) -> dict[str, str]:
     result = {}
-    for field, parse in (("summary", _parser.parseInline), ("why", _parser.parse)):
+    fields = [("summary", item["summary"], _parser.parseInline), ("why", item["why"], _parser.parse)]
+    if item["kind"] == "operator.alert" and (advice := item.get("details", {}).get("advice")):
+        fields.append(("advice", advice, _parser.parse))
+    for field, text, parse in fields:
         env = {}
-        tokens = parse(item[field], env)
+        tokens = parse(text, env)
         for block in tokens:
             tag = "a"
             for token in block.children or ():

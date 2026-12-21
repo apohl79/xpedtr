@@ -207,6 +207,12 @@ details.instructions > div { white-space:pre-wrap; margin-top:10px; padding:12px
 .question-text a,.question-text button[data-action="reveal-inbox-file"] { color:var(--accent); text-decoration:underline; text-underline-offset:.15em; }
 .question-text button[data-action="reveal-inbox-file"] { display:inline; background:none; border:0; padding:0; font:inherit; text-align:inherit; transform:none; }
 .inbox-message .question-text p { white-space:normal; }
+.inbox-message details > summary { cursor:pointer; margin-top:8px; }
+.investigation-report { margin-top:10px; line-height:1.55; color:var(--muted); }
+.investigation-report :is(ul,ol) { margin:0; padding-inline-start:1.4em; }
+.investigation-report li + li { margin-top:8px; }
+.investigation-report strong { color:var(--text); }
+.investigation-report :not(pre) > code { font-size:.9em; color:var(--accent); background:var(--raised); padding:1px 4px; border-radius:4px; }
 .inbox-message small { display:block; font-size:12px; font-weight:600; color:var(--accent); margin-bottom:4px; }
 .inbox-message h3 { margin:0; font-size:16px; line-height:1.45; font-weight:650; }
 .inbox-message p { margin:6px 0 0; white-space:pre-line; color:light-dark(#5d6572,#a3abb8); }

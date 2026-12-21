@@ -64,6 +64,8 @@ def test_browser_can_only_reveal_linked_files_in_the_question_factory(tmp_path, 
         connection.execute("INSERT INTO inbox_items(id, factory_id, kind, summary, why, options_json, created_at) "
                            "VALUES ('note', ?, 'operator.alert', 'Alert', ?, '[]', 'now')",
                            (factory, f"[local]({url})"))
+        connection.execute("UPDATE inbox_items SET details_json=json_object('advice', ?) WHERE id='note'",
+                           (f"- **Cause:** `task.get` [local]({url}) <img src=x> ![pixel](https://example.org/pixel)",))
     listing = {"operation": "inbox.list", "factory_id": factory}
     items = {item["id"]: item for item in client.post("/api/execute", json=listing).json()}
     markdown = items[question]["markdown"]
@@ -76,6 +78,7 @@ def test_browser_can_only_reveal_linked_files_in_the_question_factory(tmp_path, 
     assert not any(tag == "img" or attrs.get("data-url") == unlinked.as_uri() for tag, attrs in tags)
     assert ("a", {"href": "https://example.org", "target": "_blank", "rel": "noopener noreferrer"}) in tags
     assert Markup(items["note"]["markdown"]["why"]).tags == [("p", {}), ("span", {})]
+    assert [tag for tag, _ in Markup(items["note"]["markdown"]["advice"]).tags] == ["ul", "li", "strong", "code", "span"]
     assert reveal(url, item="note").status_code == 400
     admin_items = client.post("/api/execute", json=listing, headers={"Authorization": "Bearer admin"}).json()
     assert all("markdown" not in item for item in admin_items)

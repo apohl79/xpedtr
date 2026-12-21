@@ -269,7 +269,7 @@ function inbox() {
     return `<article class="card inbox-item">
       <div class="inbox-message"><small>${esc(alert ? "Factory health" : item.is_message ? "Message" : kinds[item.kind] || item.kind)}</small><h3 class="question-text">${questionText(item, "summary")}</h3>
         ${why && why !== item.summary.trim() ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}
-        ${alert && item.details?.investigation ? (item.details.advice ? `<details data-detail="investigation:${esc(item.id)}"><summary>Investigation · ${esc(item.details.investigation)}</summary><pre>${esc(item.details.advice)}</pre></details>` : `<p class="muted">Investigation · ${esc(item.details.investigation)}</p>`) : ""}
+        ${alert && item.details?.investigation ? (item.details.advice ? `<details data-detail="investigation:${esc(item.id)}"><summary>Investigation · ${esc(item.details.investigation)}</summary><div class="question-text investigation-report">${item.markdown?.advice ?? esc(item.details.advice)}</div></details>` : `<p class="muted">Investigation · ${esc(item.details.investigation)}</p>`) : ""}
         ${alert && item.details?.release ? `<p>Release · ${esc(item.details.release.status)}${item.details.release.reason ? `: ${esc(item.details.release.reason)}` : ""}</p>` : ""}
         ${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}
       </div>
