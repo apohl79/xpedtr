@@ -344,3 +344,37 @@ def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp
                                          (mid,))] == ['mcp.verified', 'mcp.failed', 'mcp.verified']
         assert con.execute("""SELECT 1 FROM inbox_items WHERE json_extract(details_json,'$.incident')='mcp_failure'
                               AND json_extract(details_json,'$.member_id')=?""", (mid,)).fetchone()
+
+
+def test_monitor_recovers_saved_lead_and_delivers_pending_handoff(dispatch, tmp_path):
+    from test_recovery import fail
+    from xpedtr.service import Service
+
+    cli, _, prompts, wait, db, process, start = dispatch
+    factory = cli('factory', 'create', 'recover', '--no-supervisor', '--repo', str(make_repository(tmp_path / 'repo')),
+                  '--worktree-root', str(tmp_path / 'trees'))
+    task = cli('task', 'create', '--title', 'First batch', '--acceptance', 'Verify the task')['id']
+    cli('task', 'transition', task, '--to', 'ready')
+    wait(lambda: any('scheduler.ready_work' in p for p in prompts()))
+    lead, = cli('member', 'list')
+    mid = lead['id']
+    wait(lambda: cli('member', 'show', mid)['status'] == 'idle')
+    process.terminate()
+    process.communicate(timeout=10)
+    service = Service(db)
+    incident = fail(service, factory['id'], mid, session=lead['session_ref'])
+    msg = service.message_send({'to': mid, 'body': 'fresh handoff'}, factory_id=factory['id'])
+    start()
+
+    def recovered():
+        with db.connect() as con:
+            return con.execute("""SELECT 1 FROM messages msg JOIN inbox_items i ON i.id=?
+                JOIN members m ON m.id=msg.to_member_id WHERE msg.id=? AND msg.delivered_at IS NOT NULL
+                AND i.status='withdrawn' AND m.session_ref=? AND m.id=? AND EXISTS (
+                SELECT 1 FROM events WHERE member_id=m.id AND type='mcp.verified' AND id>
+                (SELECT max(id) FROM events WHERE member_id=m.id AND type='member.failed'))""",
+                               (incident, msg['id'], lead['session_ref'], mid)).fetchone()
+
+    wait(recovered, timeout=35)
+    assert sum('fresh handoff' in p for p in prompts()) == 1
+    assert [m['id'] for m in cli('member', 'list')] == [mid]

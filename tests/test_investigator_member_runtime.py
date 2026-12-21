@@ -52,7 +52,7 @@ for line in sys.stdin:
             {'id':'model','category':'model','type':'select','currentValue':'diagnostic','options':[{'value':'diagnostic'}]}]}
     elif method == 'session/prompt':
         text = params['prompt'][0]['text']
-        if 'hang-test' in text: time.sleep(120)
+        if 'hang-test' in text and not os.path.exists(LOG + '.fixed'): time.sleep(120)
         if 'retry-test' in text and not os.path.exists(LOG + '.failed'):
             open(LOG + '.failed','w').close()
             closed(message['id']); continue
@@ -218,3 +218,21 @@ def test_investigator_load_failure_defers_unstarted_incident_until_harness_recov
     assert all(a["details"]["investigation"] == "complete" for a in service.inbox_list({"all": True}, factory_id=fid))
     calls = [json.loads(line)[0] for line in log.read_text().splitlines()]
     assert calls.count("session/prompt") == 2
+
+
+def test_hung_investigator_yields_then_returns_to_old_incident(runtime, monkeypatch):
+    service, fid, scheduler, log, enqueue = runtime
+    mid = enqueue('hang-test')
+    record_failure(service, fid, 'operation_failed', 'second')
+    with monkeypatch.context() as patch:
+        patch.setattr('xpedtr.scheduler._INVESTIGATION_TIMEOUT', 0.5)
+        asyncio.run(scheduler._member(mid))
+    Path(str(log) + '.fixed').touch()
+    for now in ('2099-01-01T00:00:00+00:00', '2099-01-01T01:00:00+00:00'):
+        dispatch_investigations(Service(Database(service.db.path)), now=now)
+        asyncio.run(scheduler._member(mid))
+    prompts = [params['prompt'][0]['text'] for method, params, _ in map(json.loads, log.read_text().splitlines())
+               if method == 'session/prompt']
+    assert len(prompts) == 3 and 'hang-test' in prompts[0] and 'second' in prompts[1]
+    assert 'hang-test' in prompts[2] and 'Investigation timed out' in prompts[2]
+    assert all(a['details']['investigation'] == 'complete' for a in service.inbox_list({}, factory_id=fid))

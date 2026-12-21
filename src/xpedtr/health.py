@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 
-from .dispatch import _pending
+from .dispatch import _pending, _previous_lead
 from .blockers import conditions, supervision_gaps
 from .investigation_turn import IncidentTurn
 from .investigator import ROLE_INSTRUCTIONS, is_source_available
@@ -134,28 +134,53 @@ def record_failure(service, factory, kind, signature):
         )
 
 
-def _resume_after_repair(service, con, factory, incident, member):
-    # Consume the release once, in the same transaction as the bootstrap retry.
-    if not con.execute(
-        """UPDATE inbox_items SET details_json=json_set(details_json,'$.resume_attempted',1)
-           WHERE id=? AND factory_id=? AND kind='operator.alert'
-             AND json_extract(details_json,'$.release.status')='deployed'
-             AND json_extract(details_json,'$.resume_attempted') IS NULL""",
-        (incident, factory),
-    ).rowcount:
+def _recover_coordinator(service, con, factory, incident, member, managed, running):
+    mid = member['id']
+    if mid in running or not member['session_ref'] or not member['failure']:
         return
-    try:
-        bootstrap = service.factory_bootstrap_retry({}, factory_id=factory, actor="monitor")["bootstrap"]
-        if bootstrap["status"] == "starting":
+    if not managed:
+        lead = _previous_lead(con, factory)
+        if not lead or lead['id'] != mid or con.execute(
+            """SELECT 1 FROM members m JOIN roles r ON r.id=m.role_id WHERE m.factory_id=?
+               AND r.name='team-lead' AND m.status NOT IN ('failed','stopped')""", (factory,),
+        ).fetchone():
             return
-        reason = bootstrap["reason"]
+    # A failed readiness probe is not a work turn. Never infer that a lost work prompt was unsent.
+    due = con.execute(
+        """SELECT json_extract(i.details_json,'$.release.status')='deployed'
+                   AND json_extract(i.details_json,'$.resume_attempted') IS NULL
+                   AND COALESCE(json_extract(e.data_json,'$.safe_resume'),
+                           json_extract(e.data_json,'$.reason')='ACPError: MCP readiness check failed') AS repaired,
+                  COALESCE(json_extract(e.data_json,'$.safe_resume'),
+                           json_extract(e.data_json,'$.reason')='ACPError: MCP readiness check failed')
+                   AND julianday(e.ts)<=julianday('now','-15 minutes')
+                   AND COALESCE(julianday(json_extract(i.details_json,'$.last_resume')),0)
+                       <=julianday('now','-15 minutes') AS retry
+           FROM inbox_items i JOIN events e ON e.id=? WHERE i.id=? AND i.factory_id=?
+           AND NOT EXISTS (SELECT 1 FROM events a WHERE a.member_id=e.member_id AND a.type='member.attached')""",
+        (member['failure'], incident, factory),
+    ).fetchone()
+    if not due or not (due['repaired'] or due['retry']):
+        return
+    con.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.last_resume',?,
+                '$.resume_attempted',CASE WHEN ? THEN 1 ELSE json_extract(details_json,'$.resume_attempted') END)
+                WHERE id=?""", (utc_now(), due['repaired'], incident))
+    try:
+        if not managed:
+            service.member_spawn({'role': 'team-lead'}, factory_id=factory, actor='monitor',
+                                 automatic=True, resume_member=mid)
+            return
+        bootstrap = service.factory_bootstrap_retry({}, factory_id=factory, actor='monitor')['bootstrap']
+        if bootstrap['status'] == 'starting':
+            return
+        reason = bootstrap['reason']
     except ServiceError as error:
         reason = str(error)
-    service._event(con, factory, "monitor", "health.resume_rejected", member_id=member,
-                   data={"inbox_id": incident, "reason": reason})
+    service._event(con, factory, 'monitor', 'health.resume_rejected', member_id=mid,
+                   data={'inbox_id': incident, 'reason': reason})
 
 
-def reconcile(service):
+def reconcile(service, running=()):
     from .stage_accountability import live_alerts
 
     with service.db.transaction() as con:
@@ -218,8 +243,8 @@ def reconcile(service):
                     reason[1] if reason else None, managed=managed,
                 )
                 live.add(incident)
-                if managed and member["session_ref"] and member["failure"]:
-                    _resume_after_repair(service, con, factory, incident, member["id"])
+                if managed or member['role'] == 'team-lead':
+                    _recover_coordinator(service, con, factory, incident, member, managed, running)
             deferred = con.execute(
                 """SELECT id,type,ts FROM events WHERE factory_id=? AND type IN
                 ('scheduler.dispatch_deferred','scheduler.ready_work','scheduler.blocker_review') ORDER BY id DESC LIMIT 1""",
@@ -304,7 +329,16 @@ def reconcile(service):
                 )
             for row in con.execute(
                 """SELECT id FROM inbox_items WHERE factory_id=? AND kind='operator.alert' AND status='open'
-                AND json_extract(details_json,'$.incident') NOT IN ('scheduler_stopped','operation_failed','mcp_failure')""",
+                AND json_extract(details_json,'$.incident') NOT IN ('scheduler_stopped','operation_failed')
+                AND (json_extract(details_json,'$.incident')!='mcp_failure' OR EXISTS (
+                    SELECT 1 FROM events verified WHERE verified.factory_id=inbox_items.factory_id
+                    AND verified.member_id=json_extract(inbox_items.details_json,'$.member_id')
+                    AND verified.type='mcp.verified' AND verified.actor='scheduler'
+                    AND verified.id>COALESCE(json_extract(inbox_items.details_json,'$.terminal_event'),
+                        (SELECT max(opened.id) FROM events opened WHERE opened.type='health.opened'
+                         AND json_extract(opened.data_json,'$.inbox_id')=inbox_items.id))
+                    AND NOT EXISTS (SELECT 1 FROM events fault WHERE fault.member_id=verified.member_id
+                        AND fault.type='mcp.failed' AND fault.id>verified.id)))""",
                 (factory,),
             ).fetchall():
                 if row["id"] not in live:
@@ -322,7 +356,6 @@ def reconcile(service):
 
 
 _CONFIG_KEYS = ("harness", "model", "effort", "source_dir")
-_LEGACY_PIN = "Isolated diagnostics require verified Xkodr 2.10.2. Check for an Xpedtr compatibility update."
 
 
 def _schedule_member(service, con, factory, config, running):
@@ -424,13 +457,14 @@ def dispatch_investigations(service, running=(), *, now=None):
                 WHERE i.kind='operator.alert' AND f.status='active' AND
                 (json_extract(i.details_json,'$.investigation')='retry_requested' OR
                  (NOT ? AND (COALESCE(json_extract(i.details_json,'$.investigation'),'pending')='pending' OR
-                 (json_extract(i.details_json,'$.investigation')='deferred' AND
-                  julianday(json_extract(i.details_json,'$.deferred_at'))<=julianday(COALESCE(?, 'now'),'-15 minutes')) OR
-                 (json_extract(i.details_json,'$.investigation')='unavailable'
-                  AND json_extract(i.details_json,'$.advice')=?))))
+                 (json_extract(i.details_json,'$.investigation') IN ('deferred','interrupted','unavailable')
+                  AND json_extract(i.details_json,'$.release') IS NULL
+                  AND COALESCE(julianday(json_extract(i.details_json,'$.deferred_at')),0)
+                       <=julianday(COALESCE(?, 'now'),'-15 minutes')))))
                 ORDER BY CASE WHEN json_extract(i.details_json,'$.investigation')='retry_requested' THEN 0 ELSE 1 END,
-                         i.created_at,i.rowid""",
-            (cooling_down, now, _LEGACY_PIN),
+                         julianday(COALESCE(json_extract(i.details_json,'$.deferred_at'),i.created_at)),
+                         json_extract(i.details_json,'$.deferred_at') IS NOT NULL,i.rowid""",
+            (cooling_down, now),
         ).fetchall():
             if json.loads(row['details_json']).get('incident') == 'stage_stalled':
                 from .stage_accountability import live_alerts
@@ -476,7 +510,8 @@ def dispatch_investigations(service, running=(), *, now=None):
                 continue
             con.execute(
                 """UPDATE inbox_items SET details_json=json_set(json_remove(details_json,'$.advice','$.deferred_at'),
-                '$.investigation','queued','$.investigator_member_id',?,'$.investigator_config',json(?)) WHERE id=?""",
+                '$.investigation','queued','$.investigator_member_id',?,'$.investigator_config',json(?),
+                '$.prior_investigation',substr(json_extract(details_json,'$.advice'),1,2048)) WHERE id=?""",
                 (member, json.dumps(config), item),
             )
             service._event(
@@ -552,7 +587,7 @@ async def monitor(service, scheduler):
             ):
                 _scheduler_incident(service, recovered=True)
                 confirming = False
-            reconcile(service)
+            reconcile(service, getattr(scheduler, "workers", ()))
         except Exception as error:
             _monitor_failure(service, "reconcile", error)
         try:

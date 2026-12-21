@@ -46,6 +46,7 @@ class ModelPolicyError(RuntimeError):
 
 
 _RECONNECT_DELAYS = (1, 5, 15)
+_INVESTIGATION_TIMEOUT = 3600
 
 
 def _connection_error(error: Exception) -> bool:
@@ -796,6 +797,7 @@ class Scheduler:
         transcript: Transcript | None = None
         episode = None
         managed = False
+        work_in_flight = False
         incident = None
         startup = ExitStack()
         try:
@@ -1120,8 +1122,12 @@ class Scheduler:
                 prompt = investigator.incident_prompt(incident.details['incident'], {**incident.details, 'inbox_id': incident.inbox})
                 if not _native_instructions(member):
                     prompt = f"{member['instructions']}\n\n{prompt}"
-                if not await send_prompt(prompt, incident):
-                    return
+                try:
+                    async with asyncio.timeout(_INVESTIGATION_TIMEOUT):
+                        if not await send_prompt(prompt, incident):
+                            return
+                except TimeoutError as error:
+                    raise ACPError('Investigation timed out; inspect prior actions before continuing.') from error
                 incident.capturing = False
                 status, advice = await incident.outcome(self.service, member['cwd'])
                 incident.finish(self.service, status, advice)
@@ -1169,8 +1175,10 @@ class Scheduler:
                                 if transcript is not None:
                                     transcript.boundary()
                                 guard = (member, item) if item[0] in ('stage', 'handoff') else None
+                                work_in_flight = True
                                 sent = await send_prompt(item[2], intervention=guard)
                                 if sent is None:
+                                    work_in_flight = False
                                     self._set_status(member_id, 'idle', ('busy',))
                                     continue
                                 if not sent:
@@ -1193,6 +1201,7 @@ class Scheduler:
                                             if mcp_readiness.needs_check(con, member_id):
                                                 raise ACPError('MCP recovery failed; inspect before replay.')
                                 self._finish_item(member, item[0], item[1])
+                                work_in_flight = False
                                 self._set_status(member_id, "idle", ("busy",))
                                 continue
                     if item is None and self._retire_assignment(member):
@@ -1242,6 +1251,8 @@ class Scheduler:
                             (utc_now(), failure or "scheduler_shutdown", member_id),
                         )
                         data = {"reason": failure or "scheduler_shutdown"}
+                        if failure:
+                            data["safe_resume"] = not work_in_flight
                         if failure and episode:
                             data["connection_incident"] = episode
                         self._event(connection, member, "member.failed" if failure else "member.suspended", data)
@@ -1259,4 +1270,4 @@ class Scheduler:
                             (utc_now(), failure, member_id),
                         )
                         row = connection.execute("SELECT factory_id FROM members WHERE id = ?", (member_id,)).fetchone()
-                        self._event(connection, {"id": member_id, "factory_id": row["factory_id"]}, "member.failed", {"reason": failure})
+                        self._event(connection, {"id": member_id, "factory_id": row["factory_id"]}, "member.failed", {"reason": failure, "safe_resume": True})

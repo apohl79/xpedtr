@@ -80,15 +80,22 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
     command(env, "repo", "add", str(source_repo))
     retried = command(env, "factory", "bootstrap-retry")["bootstrap"]
     assert retried["member_id"] == member_id
-    wait_for(lambda: command(env, "member", "show", member_id)["session_ref"])
+    session = wait_for(lambda: command(env, "member", "show", member_id)["session_ref"])
     process.terminate()
     process.communicate(timeout=10)
+    if repair:
+        working = fixture.read_text()
+        fixture.write_text(working.replace('    elif method in ("session/new", "session/load"):', '''    elif method == "session/load":
+        send({"id": message["id"], "error": {"code": -32000, "message": "session unavailable"}})
+    elif method == "session/new":'''))
     start()
-    wait_for(lambda: command(env, "member", "show", member_id)["status"] == "idle")
-    members = command(env, "member", "list")
-    assert [member["id"] for member in members] == [member_id]
-    session = members[0]["session_ref"]
-    marker.touch()
+    if repair:
+        wait_for(lambda: command(env, "factory", "show")["bootstrap"]["status"] == "failed_resumable")
+        fixture.write_text(working)
+    else:
+        wait_for(lambda: command(env, "member", "show", member_id)["status"] == "idle")
+        marker.touch()
+    assert [member["id"] for member in command(env, "member", "list")] == [member_id]
     message = command(env, "message", "send", "--to", member_id, "--body", "acknowledge this update")
     wait_for(lambda: command(env, "factory", "show")["bootstrap"]["status"] == "failed_resumable")
     if repair:

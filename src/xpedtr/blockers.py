@@ -10,7 +10,7 @@ def conditions(connection: sqlite3.Connection, factory: str) -> dict[str, dict]:
     rows = connection.execute(
         """SELECT t.id, t.blocked_on, b.id AS revision, b.actor, b.data_json, owner.id AS owner,
                   (SELECT MAX(e.id) FROM events e WHERE e.factory_id=t.factory_id AND e.task_id=t.id
-                   AND e.type IN ('evidence.added','finding.added','decision.recorded')) AS evidence,
+                   AND e.type IN ('evidence.added','finding.added','decision.recorded','task.assignment_released','inbox.answered')) AS evidence,
                   julianday(json_extract(b.data_json,'$.follow_up_at')) <= julianday('now') AS due,
                   owner.status IN ('failed','stopped') AS owner_unavailable,
                   (SELECT MAX(m.rowid) FROM messages m WHERE m.factory_id=t.factory_id AND m.task_id=t.id
@@ -73,7 +73,7 @@ def finish_review(service: Service, connection: sqlite3.Connection, factory: str
                 reviewed[key] = state[key]
         if state['evidence'] != original['evidence'] and not connection.execute(
             """SELECT 1 FROM events WHERE factory_id=? AND task_id=? AND id>? AND actor!=?
-               AND type IN ('decision.recorded','evidence.added','finding.added') LIMIT 1""",
+               AND type IN ('decision.recorded','evidence.added','finding.added','task.assignment_released','inbox.answered') LIMIT 1""",
             (factory, task, original['evidence'] or 0, lead),
         ).fetchone():
             reviewed['evidence'] = state['evidence']

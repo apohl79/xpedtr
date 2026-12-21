@@ -21,7 +21,8 @@ HANDOFF_ROUTING = (
     "member ID or handle. For an authorized external handoff on Xkodr, use available remote session tools to find the "
     "verified owner session on a paired host and send it directly. Never guess a recipient, send credentials, or bypass "
     "factory policy. Delivery is not acceptance. If no authorized route is known, ask the human once via user.ask for "
-    "the missing host/session or contact, not to forward a message or approve the same work again."
+    "the missing host/session or contact, not to forward a message or approve the same work again. "
+    "For routing-only questions omit the task argument; mention the card in the text instead. Link a task only when its work requires the answer."
 )
 
 BLOCKER_ACCOUNTABILITY = (

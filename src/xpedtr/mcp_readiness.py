@@ -51,6 +51,7 @@ def report(service, member_id, reason):
         event = con.execute('SELECT last_insert_rowid()').fetchone()[0]
         pending = con.execute('''SELECT id FROM inbox_items WHERE factory_id=? AND kind='operator.alert'
             AND json_extract(details_json,'$.incident')='mcp_failure' AND json_extract(details_json,'$.member_id')=?
+            AND status='open' AND json_extract(details_json,'$.terminal_event') IS NULL
             AND json_extract(details_json,'$.investigation') IN ('pending','deferred','queued','retry_requested')
             ORDER BY rowid DESC LIMIT 1''', (factory, member_id)).fetchone()
         if pending:

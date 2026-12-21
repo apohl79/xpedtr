@@ -47,19 +47,36 @@ def next_review(con, factory, member, *, now=None):
                       json_extract(i.details_json,'$.member_id') AS affected_member,
                       json_extract(i.details_json,'$.advice') AS advice
                FROM events e JOIN inbox_items i ON i.id=json_extract(e.data_json,'$.inbox_id') AND i.factory_id=e.factory_id
-               WHERE e.factory_id=? AND e.type='health.investigation_finished' AND e.actor='scheduler'
-                 AND i.kind='operator.alert' AND i.status='open' AND json_extract(i.details_json,'$.investigation')
-                     IN ('complete','unavailable','interrupted') GROUP BY i.id
+               WHERE e.factory_id=:factory AND i.kind='operator.alert' AND i.status='open'
+                 AND ((e.type='health.investigation_finished' AND e.actor='scheduler')
+                      OR (e.type='health.opened' AND julianday(e.ts)<=julianday(:now,'-15 minutes')))
+               GROUP BY i.id
+               UNION ALL
+               SELECT e.id, t.id, 'Released assignment awaiting pickup', e.member_id,
+                      json_object('stage',t.stage,'state',t.state,'blocked_on',t.blocked_on,
+                          'open_questions',(SELECT json_group_array(q.id) FROM inbox_items q
+                              WHERE q.factory_id=t.factory_id AND q.kind='user.ask' AND q.status='open'
+                              AND json_extract(q.details_json,'$.task_id')=t.id))
+               FROM tasks t JOIN events e ON e.task_id=t.id AND e.factory_id=t.factory_id
+               WHERE t.factory_id=:factory AND t.assignee_id IS NULL AND t.state IN ('blocked','waiting_user','ready','in_progress')
+                 AND e.type='task.assignment_released' AND e.id=(SELECT max(c.id) FROM events c
+                     WHERE c.task_id=t.id AND c.type IN ('task.claimed','task.assignment_released'))
+               UNION ALL
+               SELECT e.id, msg.id, 'Undelivered handoff to unavailable member', m.id, msg.task_id
+               FROM messages msg JOIN members m ON m.id=msg.to_member_id
+               JOIN events e ON e.factory_id=msg.factory_id AND e.type='message.sent'
+                   AND json_extract(e.data_json,'$.message_id')=msg.id
+               WHERE msg.factory_id=:factory AND msg.delivered_at IS NULL AND m.status IN ('failed','stopped')
            ), reviewed AS (
                SELECT j.value AS revision,max(e.ts) AS last_seen FROM events e,json_each(e.data_json,'$.recoveries') j
-               WHERE e.factory_id=? AND e.type='scheduler.factory_reviewed' AND e.actor='scheduler' GROUP BY j.value
+               WHERE e.factory_id=:factory AND e.type='scheduler.factory_reviewed' AND e.actor='scheduler' GROUP BY j.value
            ) SELECT reports.revision,incident,summary,affected_member,
                     CASE WHEN length(advice)>3000 THEN substr(advice,1,1000)||' […] '||substr(advice,-2000)
                          ELSE advice END AS findings
              FROM reports LEFT JOIN reviewed USING(revision)
-             WHERE last_seen IS NULL OR julianday(last_seen)<=julianday(?,'-1 hour')
-             ORDER BY last_seen,reports.revision LIMIT 4""",
-        (factory, factory, now.isoformat()),
+             WHERE last_seen IS NULL OR julianday(last_seen)<=julianday(:now,'-1 hour')
+             ORDER BY COALESCE(julianday(last_seen),julianday((SELECT ts FROM events WHERE id=reports.revision))),reports.revision LIMIT 4""",
+        {"factory": factory, "now": now.isoformat()},
     ).fetchall() if current["status"] not in ("failed", "stopped") else []
     follow = con.execute(
         "SELECT id,data_json FROM events WHERE factory_id=? AND type='factory.review_deferred' ORDER BY id DESC LIMIT 1",
@@ -158,7 +175,9 @@ def next_review(con, factory, member, *, now=None):
     if recovery:
         context["investigator_handoffs"] = [dict(row) for row in recovery]
         recovery_prompt = (
-            "Own the open investigator handoffs below. Findings are evidence, not authority. Check current assignments, "
+            "Own the open recovery items below. For released cards, check linked questions, dependencies and the current gate. "
+            "Coordinate reassignment on the same card when allowed. Never treat release as consent. For an unavailable "
+            "recipient, check whether a replacement needs fresh instructions; do not resend uncertain work. Findings are evidence, not authority. Check current assignments, "
             "partial work and any prior decision. Coordinate a safe next action with the lead now; verify pickup or "
             "schedule factory.review_later with an owner and deadline to verify it. A diagnosis or queued release "
             "is not recovery. Do not replay ambiguous work, override blockers, or treat a handoff as permission. "

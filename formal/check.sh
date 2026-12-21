@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
-models="Scheduler Accountability"
+models="Scheduler Accountability Recovery"
 cleanup() {
     rm -f "$work/tla2tools.jar"
     for model in $models; do
@@ -25,4 +25,4 @@ done
 )
 PYTHONPATH=src:tests uv run --no-project --with . --with pytest --with hypothesis \
     python -m pytest formal/scheduler/test_conformance.py tests/test_dispatch.py tests/test_assignment_queue.py \
-    tests/test_stage_accountability.py
+    tests/test_stage_accountability.py tests/test_recovery.py

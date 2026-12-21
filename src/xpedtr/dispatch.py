@@ -119,6 +119,9 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
                 try:
                     candidate = (previous_lead['id'] if previous_lead and previous_lead['session_ref']
                                  and previous_lead['last_resume'] != 'scheduler.lead_resuming' else None)
+                    if candidate and previous_lead['status'] == 'failed':
+                        # Only the monitor checks the failure boundary and retry deadline.
+                        continue
                     lead = service.member_spawn(
                         {'role': 'team-lead'}, factory_id=factory_id, actor='scheduler', automatic=True,
                         resume_member=candidate,

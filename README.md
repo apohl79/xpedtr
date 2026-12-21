@@ -74,7 +74,16 @@ is unavailable or the escalation is still unresolved after 15 minutes, check
 unblock a card, or replay a message. Health incidents remain in the investigator’s
 queue even after recovery or acknowledgment; the 15-minute cooldown delays
 investigation rather than dropping the incident. Resolved alerts are available with
-`xpedtr inbox list --all`.
+`xpedtr inbox list --all`. A new authenticated probe by the same member clears
+an earlier MCP alert, not the underlying assignment or a pending investigation.
+Investigator prompts time out after one hour. Interrupted or unavailable investigations rotate behind older waiting incidents
+for a fresh diagnostic turn after cooldown, never a repeated release.
+
+Every 15 minutes the monitor can retry a saved managed supervisor or current
+lead after a confirmed setup failure. It does not replay uncertain work. The
+supervisor revisits released, unassigned cards, undelivered handoffs to unavailable
+members and open incidents in batches of four, hourly while unresolved. Human
+gates still require a human answer.
 
 When a harness connection breaks, Xpedtr retries with backoff and loads the
 saved session when it has an ID. If Xkodr says it could not resume the model
@@ -132,7 +141,8 @@ ID and open their details. Archiving does not delete tasks or change their state
 
 Run `sh formal/check.sh` with Java 21+, Python 3.12+, `uv`, `curl` and `shasum`
 on PATH. CI runs the same command. It downloads checksum-pinned TLC, checks
-[dispatch](formal/scheduler/Scheduler.tla) and [stage accountability](formal/scheduler/Accountability.tla), then runs
+[dispatch](formal/scheduler/Scheduler.tla), [stage accountability](formal/scheduler/Accountability.tla)
+and [recovery](formal/scheduler/Recovery.tla), then runs
 Hypothesis traces against the Python service and the dispatch regression tests.
 No live factory or model credentials are needed.
 
@@ -180,6 +190,13 @@ finished turn. A new claim or unblock starts a fresh evidence window.
   or successful resolution. The investigator is not gated on board MCP.
   To reproduce a silent stall in a disposable copy, add `/\ ~ack` to
   `Escalate` and run the checker. Expect a temporal counterexample after `Ack`.
+
+Recovery models one saved coordinator, one released card with an optional human
+question, one pending handoff and two competing investigations. With eventual
+uptime, eligible configuration, fair scans, advancing deadlines and returning
+turns, TLC checks repeated retry and review, queue rotation and handoff pickup
+if verification stays healthy. Review assumes an available supervisor. The model
+does not assume consent, successful probes, reassignment or eventual repair.
 
 For incident review, include the failing trace, the matching service behavior
 and any proposed model or assumption change. Changes under `formal/` require

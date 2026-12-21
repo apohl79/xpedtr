@@ -57,3 +57,32 @@ def test_dispatch_trace(steps):
             assert Counter(e['task_id'] for e in events(service, 'scheduler.assignment_queued')) == queues
             actual = {t['id']: t['assignee_id'] for t in service.task_list({}, factory_id=fid)}
             assert actual == {t: jobs.get(t) for t in tasks}
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.sampled_from(['tick', 'restart', 'pause', 'resume', 'verify']), max_size=10))
+def test_coordinator_recovery_trace(steps):
+    from test_recovery import fail
+    from xpedtr.health import reconcile
+
+    with TemporaryDirectory() as root:
+        service, fid = make_dispatch_factory(Path(root))
+        lead = service.member_spawn({'role': 'team-lead'}, factory_id=fid)['id']
+        fail(service, fid, lead)
+        active, resumed, verified, cleared = True, False, False, False
+        for step in [*steps, 'resume', 'tick', 'verify', 'tick']:
+            if step == 'restart':
+                service = Service(Database(service.db.path))
+            elif step in ('pause', 'resume'):
+                service.execute('factory.' + step, {}, factory_id=fid)
+                active = step == 'resume'
+            elif step == 'tick':
+                reconcile(service)
+                if active:
+                    resumed, cleared = True, verified
+            elif active and resumed and not verified:
+                with service.db.transaction() as con:
+                    service._event(con, fid, 'scheduler', 'mcp.verified', member_id=lead)
+                verified = True
+            assert len(events(service, 'scheduler.lead_resuming')) == int(resumed)
+            assert bool(service.inbox_list({}, factory_id=fid)) != cleared

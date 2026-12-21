@@ -386,7 +386,7 @@ def test_monitor_dispatches_its_own_health_check_error(factory, monkeypatch):
     service, fid = factory
     enable_investigator(service)
 
-    def fail(_service):
+    def fail(_service, running):
         raise RuntimeError("reconcile failed")
 
     async def end_tick(_seconds):

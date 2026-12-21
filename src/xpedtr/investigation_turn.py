@@ -104,7 +104,7 @@ class IncidentTurn:
             con.execute(
                 """UPDATE inbox_items SET details_json=json_patch(details_json, json(?)) WHERE id=?""",
                 (json.dumps({"investigation": status, "advice": advice[:16000],
-                             "deferred_at": utc_now() if status == 'deferred' else None}), self.inbox),
+                             "deferred_at": utc_now() if status != 'complete' else None}), self.inbox),
             )
             service._event(
                 con, self.factory, "scheduler", "health.investigation_deferred" if status == 'deferred'
