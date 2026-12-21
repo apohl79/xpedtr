@@ -141,6 +141,7 @@ def test_xkodr_acp_native_resume_member(native_harness, tmp_path):
         inputs = request["input"]
         role_items = [item for item in inputs if role_text in json.dumps(item)]
         assert len(role_items) == 1 and role_items[0].get("role") == "developer"
+        assert "Never scan the filesystem root" in json.dumps(role_items[0])
         base_items = [item for item in inputs if base_text in json.dumps(item)]
         assert any(item.get("role") == "developer" and inputs.index(item) < inputs.index(role_items[0])
                    for item in base_items)

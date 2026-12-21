@@ -663,3 +663,11 @@ else:
             await scheduler.close()
 
     asyncio.run(scenario())
+
+
+def test_search_scope_preserves_full_size_xkodr_role():
+    text = 'é' * 5000
+    member = {'instructions': text, 'harness_kind': 'acp', 'command': 'xkodr-acp'}
+    scheduler_module._scope_searches(member)
+    assert member['instructions'] == text
+    assert 'Downloads' in member['search_scope_prompt']

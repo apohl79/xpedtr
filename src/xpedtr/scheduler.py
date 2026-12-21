@@ -41,6 +41,23 @@ def _native_instructions(member: dict[str, Any]) -> bool:
     return member["harness_kind"] in CLI_KINDS or Path(member["command"]).name == "xkodr-acp"
 
 
+SEARCH_SCOPE = (
+    "Limit file searches to the assigned repositories, worktrees and specific paths explicitly authorized by the user. "
+    "Never scan the filesystem root (find /), home directory, /Users or /Volumes, or follow links outside scope. "
+    "Do not access Downloads, Desktop, Documents, personal app data or network shares without explicit user permission "
+    "for that path. If an artifact is missing, check task evidence and ask its owner for the exact path instead "
+    "of widening the search. Pass these limits to delegated agents."
+)
+
+
+def _scope_searches(member):
+    instructions = member["instructions"] + "\n\n" + SEARCH_SCOPE
+    if _native_instructions(member) and (member["harness_kind"] in CLI_KINDS or len(instructions.encode()) <= 10_000):
+        member["instructions"] = instructions
+    else:
+        member["search_scope_prompt"] = SEARCH_SCOPE
+
+
 class ModelPolicyError(RuntimeError):
     pass
 
@@ -387,6 +404,7 @@ class Scheduler:
                 updated = member["instructions"] + "\n- " + BLOCKER_ACCOUNTABILITY
                 if len(updated.encode()) <= 10_000:
                     member["instructions"] = updated
+            _scope_searches(member)
             supports = json.loads(member["supports_json"])
             if not member["installed"] or not member["healthy"]:
                 raise RuntimeError("harness is not installed and healthy")
@@ -1093,6 +1111,8 @@ class Scheduler:
 
             async def send_prompt(text, investigation=None, intervention=None):
                 nonlocal episode
+                if scope := member.get("search_scope_prompt"):
+                    text += "\n\n" + scope
                 for attempt in range(len(_RECONNECT_DELAYS) + 1):
                     if investigation:
                         with self.db.connect() as connection:

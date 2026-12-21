@@ -9,7 +9,7 @@ import pytest
 from xpedtr.db import Database
 from xpedtr.health import dispatch_investigations, record_failure, _scheduler_incident
 from xpedtr.investigator import ROLE_INSTRUCTIONS
-from xpedtr.scheduler import Scheduler
+from xpedtr.scheduler import SEARCH_SCOPE, Scheduler
 from xpedtr.service import Service
 
 
@@ -149,7 +149,7 @@ def test_monitor_incidents_resume_in_dedicated_worktree_with_session_metadata(ru
     assert [s[0] for s in sessions] == ["session/new", "session/load"]
     assert sessions[1][1]["sessionId"] == "same-investigator"
     for _, params, _ in sessions:
-        assert params["_meta"]["xkodr/roleInstructions"] == ROLE_INSTRUCTIONS
+        assert params["_meta"]["xkodr/roleInstructions"] == ROLE_INSTRUCTIONS + "\n\n" + SEARCH_SCOPE
         assert params["_meta"]["xkodr/sessionName"].startswith("@investigator-")
         assert Path(params["cwd"]) == tmp_path.resolve() / "investigator-worktrees" / mid / "xpedtr"
         assert not (Path(params["cwd"]) / "uncommitted").exists()
