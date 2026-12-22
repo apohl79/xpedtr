@@ -85,6 +85,8 @@ DEFAULT_ROLES = (
 MEMBER_INPUTS = {
     "factory.context": set(),
     "factory.review_later": {"at", "reason"},
+    "repo.add": {"path", "default_branch"},
+    "repo.remove": {"id", "path"},
     "task.list": {"stage", "state", "assignee_id"},
     "task.show": {"id"},
     "task.create": {"title", "body", "repo_ids", "labels", "acceptance_criteria", "parent_id", "depends_on"},
@@ -419,9 +421,7 @@ class Service:
                             if not _load(intake["acceptance_json"], []):
                                 raise ServiceError("triage requires at least one acceptance criterion")
                             allowed = True
-            if operation == "factory.review_later":
-                allowed = member["role_name"] == "supervisor"
-            if operation == "task.assignment.release":
+            if operation in {"factory.review_later", "task.assignment.release", "repo.add", "repo.remove"}:
                 allowed = member["role_name"] == "supervisor"
             if operation == "message.ack":
                 allowed = True
@@ -482,6 +482,8 @@ class Service:
                 allowed = allowed and permitted("user.ask")
             if not allowed:
                 raise ServiceError(f"permission denied: {operation}")
+            if operation == "repo.remove" and {"id", "path"} <= payload.keys():
+                raise ServiceError("supply either repository id or path, not both")
             if operation == "member.spawn" and payload.get("task") and not permitted("task.assign"):
                 raise ServiceError("permission denied: task.assign")
             if operation == "factory.review_later":

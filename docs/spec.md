@@ -207,9 +207,11 @@ Use `xpedtr factory create <name> --repo <path>... [--from-defaults]` or `POST /
 
 ## 6. MCP tool surface (agents)
 
-Calls are authenticated by a member token. Xpedtr derives the caller's factory and role and checks the role's `permissions` before each call. Xpedtr provides context; harnesses provide tools.
+Calls are authenticated by a member token. Xpedtr derives the caller's factory and role and enforces the operation's permissions or role restriction. Xpedtr provides context; harnesses provide tools.
 
 - `factory.context()`: factory, repositories, policy summary, caller role text, and active decisions
+- `repo.add(path, default_branch?)`: supervisor only. Register an existing directory on the daemon host in the caller's factory. The branch defaults to `main`.
+- `repo.remove(id?, path?)`: supervisor only. Give either the repository ID or the registered path from `factory.context`, not both, to unregister it from the caller's factory. Does not delete files.
 - `task.list(filter)`, `task.get(id)`, `task.create(...)`, `task.update(id, fields)`
 - `task.claim(id, assignee?)` (assigning another member requires `task.assign`), `task.transition(id, to, note)`, `task.block(id, on, reason)`, `task.unblock(id)`
 - `finding.add(task, severity, body)` and `evidence.add(task, kind, ref, summary)`

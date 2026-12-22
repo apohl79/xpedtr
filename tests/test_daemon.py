@@ -363,6 +363,88 @@ def test_real_daemon_cli_stdio_mcp(daemon) -> None:
     asyncio.run(scenario())
 
 
+def test_member_repo_management_through_mcp(daemon, tmp_path: Path) -> None:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from xpedtr.db import Database
+    from xpedtr.service import Service
+
+    env, start = daemon
+    start()
+    alpha = command(env, "factory", "create", "alpha")["id"]
+    beta = command(env, "factory", "create", "beta")["id"]
+    command(env, "factory", "select", beta)
+    service = Service(Database(Path(env["XPEDTR_HOME"]) / "factory.db"))
+    reviewer = service.execute("role.update", {
+        "name": "reviewer", "patch": {"permissions": ["repo.*"]},
+    }, factory_id=alpha)
+    other_path = tmp_path / "other"
+    other_path.mkdir()
+    other = command(env, "repo", "add", str(other_path))
+    own_path = tmp_path / "own"
+    own_path.mkdir()
+
+    members = (
+        ("alpha-supervisor", alpha, service.execute("role.show", {"name": "supervisor"}, factory_id=alpha)),
+        ("alpha-reviewer", alpha, reviewer),
+        ("beta-supervisor", beta, service.execute("role.show", {"name": "supervisor"}, factory_id=beta)),
+    )
+    with service.db.transaction() as connection:
+        connection.executemany(
+            """INSERT INTO members(id, factory_id, handle, role_id, status, token_hash, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'idle', ?, 'now', 'now')""",
+            [(token, fid, token, role["id"], hashlib.sha256(token.encode()).hexdigest())
+             for token, fid, role in members],
+        )
+
+    async def call(session, name, args, *, error=None):
+        result = await session.call_tool(name, args)
+        if error is not None:
+            assert result.isError and error in result.content[0].text
+        else:
+            assert not result.isError, result
+            return json.loads(result.content[0].text)
+
+    def bridge(token):
+        return stdio_client(StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "xpedtr.cli", "mcp-stdio", "--token", token],
+            env=env,
+        ))
+
+    async def scenario() -> None:
+        async with asyncio.timeout(20):
+            async with bridge("alpha-supervisor") as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                assert {"repo.add", "repo.remove"} <= {tool.name for tool in (await session.list_tools()).tools}
+                await call(session, "repo.add", {"path": str(tmp_path / "missing")}, error="does not exist")
+                repo = await call(session, "repo.add", {"path": str(own_path), "default_branch": "develop"})
+                assert repo == {"id": repo["id"], "path": str(own_path), "default_branch": "develop"}
+                assert (await call(session, "factory.context", {}))["factory"]["repos"] == [repo]
+                await call(session, "repo.add", {"path": str(own_path)}, error="already exists")
+                await call(session, "repo.remove", {"id": other["id"]}, error="not found in this factory")
+                await call(session, "repo.remove", {"id": other["id"], "path": repo["path"]}, error="not both")
+                assert (await call(session, "factory.context", {}))["factory"]["repos"] == [repo]
+                async with bridge("alpha-reviewer") as peer, ClientSession(*peer) as reviewer_session:
+                    await reviewer_session.initialize()
+                    await call(reviewer_session, "repo.add", {"path": str(other_path)}, error="permission denied")
+                    await call(reviewer_session, "repo.remove", {"id": repo["id"]}, error="permission denied")
+                async with bridge("beta-supervisor") as peer, ClientSession(*peer) as other_session:
+                    await other_session.initialize()
+                    await call(other_session, "repo.add", {"path": str(own_path), "factory_id": alpha}, error="factory_id")
+                    await call(other_session, "repo.remove", {"id": repo["id"]}, error="not found in this factory")
+                assert await call(session, "repo.remove", {"path": repo["path"]}) == {
+                    "id": repo["id"], "path": repo["path"],
+                }
+                assert (await call(session, "factory.context", {}))["factory"]["repos"] == []
+                for event_type in ("repo.added", "repo.removed"):
+                    [event] = service.execute("events", {"type": event_type}, factory_id=alpha)
+                    assert event["actor"] == "alpha-supervisor" and event["data"]["id"] == repo["id"]
+                assert [row["id"] for row in command(env, "repo", "list")] == [other["id"]]
+
+    asyncio.run(scenario())
+
+
 def test_daemon_shutdown_with_open_event_stream(daemon) -> None:
     env, start = daemon
     process, runtime = start()
