@@ -146,7 +146,7 @@ class RuntimePolicy:
     def _member(self, connection: Any, member_id: str) -> dict[str, Any] | None:
         row = connection.execute(
             """
-            SELECT m.id, m.handle, m.status, m.session_ref, m.harness_id, m.role_id,
+            SELECT m.id, m.handle, m.status, m.session_ref, m.session_cwd, m.harness_id, m.role_id,
                    role.id AS resolved_role_id, role.permission_mode AS role_mode,
                    f.id AS factory_id, f.status AS factory_status, f.policy_json, f.worktree_root,
                    (SELECT r.id FROM runs r WHERE r.member_id = m.id AND r.ended_at IS NULL
@@ -181,7 +181,7 @@ class RuntimePolicy:
             return Decision("deny", "invalid factory policy"), ""
         if not isinstance(policy, dict):
             return Decision("deny", "invalid factory policy"), ""
-        root = Path(member["worktree_root"]) / member["id"]
+        root = Path(member["session_cwd"]) if member["session_cwd"] else Path(member["worktree_root"]) / member["id"]
         effects, description = _classify(request, policy, member["harness_id"], root)
         if "unknown" in effects:
             return Decision("deny", "operation effects are unknown"), description

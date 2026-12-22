@@ -167,7 +167,9 @@ Transport is chosen **per harness**, by whichever integration gives native sessi
 - **Xkodr** is an ACP harness through `xkodr-acp`, an app-server client (not part of Xkodr core). It attaches to the shared Xkodr app-server (`xkodr app-server daemon start`). ACP session id equals the native thread id, and the native resume command is `xkodr resume --remote unix://<XKODR_HOME>/app-server-control/app-server-control.sock <id>`; `harness test <id> --model <m> --provider <p>` proves it by creating a session with a sentinel and requiring that the native TUI, attached through that command, shows it. A standalone `xkodr exec resume` is refused while the app-server holds the thread.
 - **ACP harnesses** use the client described next.
 
-- For ACP harnesses Xpedtr acts as an **ACP client**. The scheduler starts the harness's ACP command once per member (for example `codex-acp`, `claude-agent-acp`, `gemini --acp`) and runs `initialize` and `session/new` with `cwd` set to the member's worktree. It then sends work through `session/prompt` and receives `session/update` streams. There is no per-turn CLI invocation and no output scraping.
+- New supervisors start at the factory worktree root without private Git worktrees. Other managed members with multiple repositories also start at the factory root and keep their own per-repo worktrees. Single-repo members start inside their repo worktree. Root-based sessions record their launch directory for resume and `member open`; upgrading does not move existing sessions.
+- A harness that grants writes under its working directory, such as guarded Codex CLI, can write below the factory root, including other members' worktrees. Separate worktrees keep working copies distinct but are not a write boundary in that mode.
+- For ACP harnesses Xpedtr acts as an **ACP client**. The scheduler starts the harness's ACP command once per member (for example `codex-acp`, `claude-agent-acp`, `gemini --acp`). It sends work through `session/prompt` and receives `session/update` streams. There is no per-turn CLI invocation and no output scraping.
 - **No per-harness MCP setup.** The scheduler supplies a per-session `xpedtr mcp-stdio --member-token-file <path>` server at launch and resume. The bridge reads the current member token on each request; a restart revokes the old token without breaking the live native thread. Same-role workers never share credentials. When a supervisor is replaced in the same native session, the bridge follows that session to its current managed member. No global harness configuration is changed.
 - **Upgrade from role-wide token files:** old `--token-file` bridges remain fixed at startup; they cannot adopt a new member's credentials. Before deploying to a still-loaded legacy Xkodr thread, let its turn finish and unload that thread while the Xpedtr service is stopped. If a native client is keeping it loaded, a targeted archive followed immediately by unarchive preserves its ID and history. Restart Xpedtr and verify the thread's `factory.context` returns the intended member.
 - Remaining per-harness work is limited to: installing the ACP adapter, the harness's own login, and mapping the permission mode to launch flags.
@@ -207,9 +209,11 @@ Use `xpedtr factory create <name> --repo <path>... [--from-defaults]` or `POST /
 
 ## 6. MCP tool surface (agents)
 
-Calls are authenticated by a member token. Xpedtr derives the caller's factory and role and checks the role's `permissions` before each call. Xpedtr provides context; harnesses provide tools.
+Calls are authenticated by a member token. Xpedtr derives the caller's factory and role and enforces the operation's permissions or role restriction. Xpedtr provides context; harnesses provide tools.
 
 - `factory.context()`: factory, repositories, policy summary, caller role text, and active decisions
+- `repo.add(path, default_branch?)`: supervisor only. Register an existing directory on the daemon host in the caller's factory. The branch defaults to `main`.
+- `repo.remove(id?, path?)`: supervisor only. Give either the repository ID or the registered path from `factory.context`, not both, to unregister it from the caller's factory. Does not delete files.
 - `task.list(filter)`, `task.get(id)`, `task.create(...)`, `task.update(id, fields)`
 - `task.claim(id, assignee?)` (assigning another member requires `task.assign`), `task.transition(id, to, note)`, `task.block(id, on, reason)`, `task.unblock(id)`
 - `finding.add(task, severity, body)` and `evidence.add(task, kind, ref, summary)`
@@ -443,7 +447,7 @@ Decided (user): product/repository name `Xpedtr` (pronounced “expediter”); r
 - **Claude:** deep link `claude://resume?session=<id>` into Claude.app.
 - **Codex:** deep link `codex://threads/<id>` into Codex.app or ChatGPT.app.
 - **Xkodr:** deep link `xkodr://session/<id>` using the persisted native thread ID. Activating Xkodr alone does not select a session.
-- **Fallback:** an embedded terminal (xterm.js, vendored under `web/vendor/`) over a loopback websocket `/api/terminal/<factory>/<member>`. The command is derived by the daemon from the member's verified `native_resume_template`, never from the client; the socket needs the UI session cookie and a same-origin `Origin`. The command runs in the member's worktree, or for an attached session in the `--cwd` recorded at attach (Claude can only resume from the directory the session was started in).
+- **Fallback:** an embedded terminal (xterm.js, vendored under `web/vendor/`) over a loopback websocket `/api/terminal/<factory>/<member>`. The command is derived by the daemon from the member's verified `native_resume_template`, never from the client; the socket needs the UI session cookie and a same-origin `Origin`. The command runs in the session's workspace, or for an attached session in the `--cwd` recorded at attach (Claude can only resume from the directory the session was started in).
 
 ### UI address and session
 

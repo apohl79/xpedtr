@@ -22,6 +22,7 @@ from websockets.sync.client import unix_connect
 from xpedtr.db import Database
 
 from test_daemon import seed_model, command, daemon  # noqa: F401
+from test_scheduler import make_repository
 
 XKODR, ACP = shutil.which("xkodr"), shutil.which("xkodr-acp")
 
@@ -97,6 +98,54 @@ def native_harness(daemon, request):
         server.wait(timeout=10)
         model.shutdown()
         temp_home.cleanup()
+
+
+@pytest.mark.parametrize("repo_count", [0, 2])
+def test_xkodr_supervisor_starts_at_factory_root(native_harness, tmp_path, repo_count):
+    env, _, _, sock, _, _ = native_harness
+    root = tmp_path / "factory-root"
+    repos = [str(make_repository(tmp_path / f"source-{i}")) for i in range(repo_count)]
+    factory = command(env, "factory", "create", "supervisor-root", "--worktree-root", str(root),
+                      "--supervisor-harness", "xk", "--supervisor-model", "xk-model",
+                      *(arg for repo in repos for arg in ("--repo", repo)))
+    command(env, "factory", "select", factory["id"])
+
+    def open_supervisor(member_id):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            shown = command(env, "member", "show", member_id)
+            assert shown["status"] != "failed", command(env, "events")
+            if shown["status"] == "idle" and shown["native_session_ref"]:
+                opened = command(env, "member", "open", member_id)
+                assert Path(opened["cwd"]) == root
+                assert not (root / member_id).exists()
+                return shown["native_session_ref"]
+            time.sleep(.2)
+        pytest.fail(f"Supervisor {member_id} did not start or resume")
+
+    member = factory["bootstrap"]["member_id"]
+    session_id = open_supervisor(member)
+    with unix_connect(str(sock), uri="ws://localhost/rpc", compression=None) as native:
+        def rpc(request_id, method, params):
+            native.send(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}))
+            while True:
+                response = json.loads(native.recv(timeout=10))
+                if response.get("id") == request_id:
+                    assert "result" in response, response
+                    return response["result"]
+
+        rpc(1, "initialize", {"clientInfo": {"name": "xpedtr-cwd-check", "version": "0.1.0"},
+                              "capabilities": {"experimentalApi": True}})
+        native.send(json.dumps({"jsonrpc": "2.0", "method": "initialized"}))
+        thread = rpc(2, "thread/read", {"threadId": session_id})["thread"]
+        assert Path(thread["cwd"]) == root
+
+    command(env, "factory", "update", "--patch", json.dumps({"worktree_root": str(tmp_path / "new-root")}))
+    replacement = command(env, "factory", "restart-supervisor")["bootstrap"]["member_id"]
+    assert replacement != member
+    assert open_supervisor(replacement) == session_id
+    assert not list(root.iterdir())
+    assert not (tmp_path / "new-root").exists()
 
 
 def test_xkodr_acp_native_resume_member(native_harness, tmp_path):

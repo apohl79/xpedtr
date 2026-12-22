@@ -44,15 +44,35 @@ def _identifier(value: object) -> str:
     return value
 
 
+def resolve_worktree_root(root: str | Path) -> Path:
+    root_path = Path(root).expanduser()
+    if not root_path.is_absolute():
+        raise WorktreeError("worktree root must be absolute")
+    return root_path.resolve()
+
+
+def legacy_worktree_cwd(member_path: Path) -> Path | None:
+    manifest = member_path / ".xpedtr-worktrees.json"
+    if member_path.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        return None
+    try:
+        repos = json.loads(manifest.read_text())
+        if not isinstance(repos, list) or not repos:
+            return None
+        paths = [member_path / _identifier(repo["id"]) for repo in repos]
+    except (OSError, ValueError, TypeError, KeyError, WorktreeError):
+        return None
+    if any(path.is_symlink() or not path.is_dir() for path in paths):
+        return None
+    return (paths[0] if len(paths) == 1 else member_path).resolve()
+
+
 def provision_worktrees(
     root: str | Path, member_id: str, repositories: Sequence[Mapping[str, str]]
 ) -> Workspace:
     """Provision isolated worktrees without modifying or removing existing files."""
     member_id = _identifier(member_id)
-    root_path = Path(root).expanduser()
-    if not root_path.is_absolute():
-        raise WorktreeError("worktree root must be absolute")
-    root_path = root_path.resolve()
+    root_path = resolve_worktree_root(root)
     member_path = root_path / member_id
     if member_path.is_symlink() or (member_path.exists() and not member_path.is_dir()):
         raise WorktreeError("member worktree directory is unsafe")

@@ -25,6 +25,14 @@ _TOOLS = {
         "at": {"type": "string", "description": "Future review time as an ISO timestamp with timezone"},
         "reason": {"type": "string", "description": "Why the supervisor should review the factory then"},
     }, ["at", "reason"]),
+    "repo.add": ("repo.add", {
+        "path": {**_STRING, "description": "Repository directory on the daemon host; supervisor only"},
+        "default_branch": {**_STRING, "description": "Default branch, main if omitted"},
+    }, ["path"]),
+    "repo.remove": ("repo.remove", {
+        "id": {**_STRING, "description": "Repository ID from factory.context; supervisor only"},
+        "path": {**_STRING, "description": "Registered path from factory.context; use if no ID is supplied"},
+    }, []),
     "task.list": ("task.list", {"filter": _OBJECT}, []),
     "task.get": ("task.show", {"id": _STRING}, ["id"]),
     "task.create": ("task.create", {"title": _STRING, "body": _STRING, "repo_ids": _LIST, "labels": {**_LIST, "description": "Use user-delivery only for a result commissioned for the user; omit for internal work"}, "acceptance_criteria": _LIST, "parent_id": _STRING, "depends_on": _LIST}, ["title"]),

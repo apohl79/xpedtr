@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 def utc_now() -> str:
@@ -166,6 +166,10 @@ class Database:
                     WHERE key='investigator' AND json_extract(value_json,'$.enabled')=1""")
                 connection.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','interrupted')
                     WHERE kind='operator.alert' AND json_extract(details_json,'$.investigation')='running'""")
+            if version < 12:
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(members)")}
+                if "session_cwd" not in columns:
+                    connection.execute("ALTER TABLE members ADD COLUMN session_cwd TEXT")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("foreign key violations prevent database migration")
             if version < 5:

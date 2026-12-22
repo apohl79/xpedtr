@@ -173,7 +173,7 @@ def test_advice_only_consent_does_not_authorize_repair_on_upgrade(tmp_path):
     service = Service(db)
     service.setup()
     with db.transaction() as con:
-        con.execute("DELETE FROM schema_migrations WHERE version=11")
+        con.execute("DELETE FROM schema_migrations WHERE version>=11")
         con.execute("INSERT INTO schema_migrations VALUES(10,'old')")
         con.execute("""UPDATE installation_settings SET value_json=json_set(value_json,'$.enabled',json('true'),'$.model','saved')
             WHERE key='investigator'""")
