@@ -134,6 +134,65 @@ def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("role", "legacy"), [("team-lead", False), ("implementer", False), ("team-lead", True)])
+def test_multi_repo_member_launch_and_resume_directory(tmp_path, role, legacy):
+    repos = [make_repository(tmp_path / name) for name in ("source-a", "source-b")]
+    root = tmp_path / "trees"
+    log = tmp_path / "launches"
+    fixture = tmp_path / "fixture.py"
+    fixture.write_text(FIXTURE.read_text().replace(
+        'params = message["params"]',
+        'params = message["params"]\n'
+        f'        with open({str(log)!r}, "a") as out:\n'
+        '            print(json.dumps([method, params["cwd"], os.getcwd()]), file=out)',
+    ))
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        with service.db.transaction() as con:
+            con.execute(
+                """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at,
+                    native_resume_template)
+                    VALUES ('fixture', 'acp', ?, ?, '[]', '{"native_resume_verified":true}',
+                            '{}', 0, 1, 1, 'now', 'now', 'fixture resume {session_id}')""",
+                (sys.executable, json.dumps([str(fixture)])),
+            )
+        factory = service.execute("factory.create", {
+            "name": "alpha", "worktree_root": str(root), "repos": list(map(str, repos)),
+            "bootstrap_supervisor": False,
+        })
+        fid = factory["id"]
+        mid = service.execute("member.spawn", {"role": role, "harness": "fixture"}, factory_id=fid)["id"]
+        expected = root / mid if legacy else root
+        if legacy:
+            scheduler_module.provision_worktrees(root, mid, factory["repos"])
+            with service.db.transaction() as con:
+                con.execute("UPDATE members SET session_ref='mock-session' WHERE id=?", (mid,))
+
+        async def open_member(method):
+            starts = len(service.events({"type": "member.started"}, factory_id=fid))
+            scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+            await scheduler.start()
+            try:
+                await eventually(lambda: len(service.events({"type": "member.started"}, factory_id=fid)) > starts)
+                assert json.loads(log.read_text().splitlines()[-1]) == [method, str(expected), str(expected)]
+                assert service.member_open({"id": mid}, factory_id=fid)["cwd"] == str(expected)
+            finally:
+                await scheduler.close()
+
+        await open_member("session/load" if legacy else "session/new")
+        for repo in factory["repos"]:
+            assert (root / mid / repo["id"] / "file.txt").read_text() == "original"
+        if not legacy:
+            new_root = tmp_path / "new-root"
+            service.factory_update({"patch": {"worktree_root": str(new_root)}}, factory_id=fid)
+            await open_member("session/load")
+            assert not new_root.exists()
+
+    asyncio.run(scenario())
+
+
 def test_host_cap_limits_turns_across_factories_without_blocking_supervisor_restart(tmp_path, monkeypatch):
     repo = make_repository(tmp_path / "source")
     log = tmp_path / "acp.log"

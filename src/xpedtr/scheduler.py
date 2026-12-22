@@ -397,7 +397,7 @@ class Scheduler:
                     raise ModelPolicyError(decision.reason)
             member["cwd"] = str(workspace.cwd)
             member["repositories"] = {key: str(path) for key, path in workspace.repositories.items()}
-            if member["role_name"] == "supervisor":
+            if member["role_name"] == "supervisor" or (not member["session_ref"] and len(workspace.repositories) > 1):
                 connection.execute("UPDATE members SET session_cwd=? WHERE id=?", (member["cwd"], member_id))
             open_run = connection.execute(
                 "SELECT id FROM runs WHERE member_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
@@ -818,7 +818,7 @@ class Scheduler:
             if not startup.enter_context(turn_admission(self.db.path.parent)):
                 return
             with self.db.connect() as connection:
-                role = connection.execute("""SELECT r.name,r.source,m.session_ref, EXISTS (SELECT 1 FROM events e WHERE
+                role = connection.execute("""SELECT r.name,r.source,m.session_ref,m.session_cwd, EXISTS (SELECT 1 FROM events e WHERE
                     e.factory_id=m.factory_id AND e.member_id=m.id AND e.actor='monitor' AND e.type='member.spawn_requested') AS scheduled
                     FROM members m JOIN roles r ON r.id=m.role_id WHERE m.id=?""", (member_id,)).fetchone()
                 if role and role['name'] == 'investigator' and role['source'] == 'monitor':
@@ -847,14 +847,22 @@ class Scheduler:
                         raise WorktreeError(f"cannot create factory worktree root: {cwd}") from error
                 workspace = Workspace(cwd=cwd, repositories={})
             else:
+                resuming = role and role["session_ref"]
+                saved_root = role["session_cwd"] if resuming and not incident else None
+                if saved_root and not Path(saved_root).is_dir():
+                    raise WorktreeError("cannot recover the member session's original directory")
                 provisioning = asyncio.create_task(
-                    asyncio.to_thread(provision_worktrees, config[1], member_id, config[2])
+                    asyncio.to_thread(provision_worktrees, saved_root or config[1], member_id, config[2])
                 )
                 try:
                     workspace = await asyncio.shield(provisioning)
                 except asyncio.CancelledError:
                     await asyncio.gather(provisioning, return_exceptions=True)
                     raise
+                if saved_root:
+                    workspace = Workspace(cwd=Path(saved_root), repositories=workspace.repositories)
+                elif not resuming and len(workspace.repositories) > 1:
+                    workspace = Workspace(cwd=resolve_worktree_root(config[1]), repositories=workspace.repositories)
             if incident and not investigator.is_source_available(str(workspace.cwd)):
                 raise WorktreeError('Committed investigator workspace is not an Xpedtr checkout.')
             started = self._begin(member_id, config, workspace, incident)
