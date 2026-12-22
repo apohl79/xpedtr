@@ -123,7 +123,7 @@ These roles reuse the default texts from the Bandloom/Xkodr discussion. Their wo
 | Role | Owns stages | Key permissions | Default model class |
 |---|---|---|---|
 | `supervisor` | intake and refinement with the user, decisions, user contact | `user.ask`, `decision.*`, `role.*`, `factory.policy.propose` | strongest |
-| `team-lead` | `ready`, `plan`, assignment, unblocking | `member.spawn`/`stop`, `task.*`, `message.send` | strong |
+| `team-lead` | routine intake from `new` within delegated scope, `ready`, `plan`, assignment, unblocking | `member.spawn`/`stop`, `task.*`, `message.send` | strong |
 | `implementer` | `implement` | `task.update` (own task), `message.send` | strong/fast |
 | `reviewer` | `review` | `task.transition` (review), `finding.add` | different model or harness from the implementer when available |
 | `verifier` | `verify` | `task.transition` (verify), `evidence.add` | fast |

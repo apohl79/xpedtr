@@ -54,7 +54,7 @@ DEFAULT_ROLES = (
         "name": "team-lead",
         "instructions": with_shared(TEAM_LEAD),
         "permissions": ["member.spawn", "member.stop", "task.*", "decision.*", "evidence.add", "finding.add", "message.send"],
-        "stages": ["ready", "plan"],
+        "stages": ["new", "ready", "plan"],
     },
     {
         "name": "implementer",
