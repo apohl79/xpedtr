@@ -1197,6 +1197,12 @@ class Scheduler:
                 if transcript is not None:
                     transcript.activate(session)
 
+            active_turn_refusals = _ACTIVE_TURN_REFUSALS.copy()
+            if member["provider"] and member["provider_model"]:
+                active_turn_refusals.add(
+                    f"model route {member['provider']}/{member['provider_model']} refused the turn: "
+                    "cannot change the required model/provider while the thread has an active turn"
+                )
             busy_rejections = 0
             retry_at = 0.0
 
@@ -1218,7 +1224,7 @@ class Scheduler:
                         # Only a direct prompt refusal proves the turn did not start, never a later reload error.
                         if (queued_work and isinstance(error, ACPRequestError) and error.code == -32000
                                 and Path(member["command"]).name == "xkodr-acp"
-                                and isinstance(error.message, str) and error.message in _ACTIVE_TURN_REFUSALS):
+                                and isinstance(error.message, str) and error.message in active_turn_refusals):
                             retry_at = time.monotonic() + _ACTIVE_TURN_DELAYS[busy_rejections]
                             busy_rejections = min(busy_rejections + 1, len(_ACTIVE_TURN_DELAYS) - 1)
                             return None

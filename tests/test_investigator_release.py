@@ -94,7 +94,16 @@ xpedtr = "xpedtr.cli:main"
     db.execute('INSERT INTO installation_settings VALUES(?,?)', ('investigator', json.dumps({'enabled': True, 'source_dir': str(source)})))
     db.commit()
     (package / 'transcript.py').write_text('fixed = True\n')
-    (source / 'tests/test_fix.py').write_text('from xpedtr.transcript import fixed\ndef test_fix(): assert fixed\n')
+    (source / 'tests/test_fix.py').write_text('''import subprocess
+import sys
+
+from xpedtr.transcript import fixed
+
+def test_fix():
+    assert fixed
+    subprocess.run([sys.executable, '-I', '-c', 'from xpedtr.transcript import fixed; assert fixed'],
+                   check=True)
+''')
     git('add', 'src', 'tests')
     git('commit', '-m', 'fix')
     (package / 'scheduler.py').write_text('raise RuntimeError("unrelated dirty user work")\n')

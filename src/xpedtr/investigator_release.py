@@ -24,12 +24,13 @@ from .daemon import _bind, home_path
 from .investigator import is_source_available
 
 
-def _run(*args, cwd=None, env=None, timeout=300, strip=True):
+def _run(*args, cwd=None, env=None, timeout=300, strip=True, label=None):
     result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                             text=True, timeout=timeout)
     if result.returncode:
         print(result.stdout[-2000:], result.stderr[-2000:], file=sys.stderr, flush=True)
-        raise RuntimeError(f'{Path(args[0]).name} {args[1]} failed (exit {result.returncode}); see release log')
+        label = label or f'{Path(args[0]).name} {args[1]}'
+        raise RuntimeError(f'{label} failed (exit {result.returncode}); see release log')
     return result.stdout.strip() if strip else result.stdout
 
 
@@ -100,26 +101,31 @@ class _Validation:
             self.sandbox = 'bubblewrap'
         else:
             raise RuntimeError('No supported release validation sandbox; operator review required')
-        venv = self.root / 'validator'
-        _run('uv', 'venv', '--python', str(python), str(venv), cwd=self.root)
-        self.python = venv / 'bin/python'
+        self.venv = self.root / 'validator'
+        _run('uv', 'venv', '--python', str(python), str(self.venv), cwd=self.root)
+        self.python = self.venv / 'bin/python'
         # Resolve trusted installed versions into the throwaway venv. Never mount live site-packages.
         installed = json.loads(_run(python, '-I', '-c',
             'import importlib.metadata as m,json; print(json.dumps([d.metadata["Name"]+"=="+d.version '
             'for d in m.distributions() if d.metadata["Name"].lower()!="xpedtr"]))'))
-        _run('uv', 'pip', 'install', '--python', str(self.python), 'hatchling>=1.26', 'pytest', *installed, cwd=self.root)
+        _run('uv', 'pip', 'install', '--python', str(self.python), 'hatchling>=1.26', 'pytest', 'pip', *installed,
+             cwd=self.root)
         bases = json.loads(_run(self.python, '-I', '-c', 'import json,sys; print(json.dumps([sys.base_prefix, sys.base_exec_prefix]))'))
-        self.runtime = [venv, *(Path(p) for p in bases), self.python.resolve()]
+        self.runtime = [self.venv, *(Path(p) for p in bases), self.python.resolve()]
 
+    def test_wheel(self, repo, wheel, tests):
+        self.run(repo, '-m', 'pip', '--isolated', 'install', '--no-index', '--no-deps', str(wheel),
+                 inputs=(wheel.parent,), output=self.venv)
+        self.run(repo, '-m', 'pytest', '-p', 'no:cacheprovider', '-o', 'pythonpath=', *tests)
 
-    def run(self, repo, *args, output=None):
+    def run(self, repo, *args, inputs=(), output=None):
         with tempfile.TemporaryDirectory(dir=self.root, prefix='sandbox-') as name:
             scratch = Path(name).resolve()
             writable = [scratch] + ([output.resolve()] if output else [])
             env = {'HOME': str(scratch), 'TMPDIR': str(scratch), 'XPEDTR_HOME': str(scratch / 'xpedtr-home'),
                    'PATH': f'{self.python.parent}:/usr/bin:/bin', 'LC_ALL': 'C', 'TZ': 'UTC',
                    'PYTHONDONTWRITEBYTECODE': '1', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1', 'GIT_TERMINAL_PROMPT': '0'}
-            read = [repo.resolve(), *self.runtime]
+            read = [p for p in dict.fromkeys([repo.resolve(), *self.runtime, *inputs]) if p not in writable]
             if self.sandbox == 'seatbelt':
                 read += [Path(p) for p in ('/System/Library', '/usr/lib', '/usr/bin', '/bin', '/usr/share/zoneinfo')]
                 # Params keep paths as data rather than interpolating them into the profile.
@@ -146,7 +152,8 @@ class _Validation:
                 for path in writable:
                     command += ['--bind', str(path), str(path)]
                 command += ['--remount-ro', '/', '--chdir', str(repo), '--']
-            _run(*command, self.python, '-I', *args, cwd=repo, env=env, timeout=900)
+            _run(*command, self.python, '-I', *args, cwd=repo, env=env, timeout=900,
+                 label=f'Sandboxed {args[1]}')
 
 
 def _wheel(repo, revision, dest, validator):
@@ -295,8 +302,7 @@ def _release(commit, job, *, wait=300, incident=None):
         _verify_install(python, old)
         new = _wheel(repo, commit, root / 'new', validator)
         # Test imports and collection are candidate code too. The wheel and Git source stay read-only.
-        validator.run(repo, '-m', 'pytest', '-p', 'no:cacheprovider', '-o', 'pythonpath=src',
-                      *sorted(set(tests + ['tests/test_service.py::test_factories_keep_tasks_and_roles_isolated'])))
+        validator.test_wheel(repo, new, sorted(set(tests + ['tests/test_service.py::test_factories_keep_tasks_and_roles_isolated'])))
 
         def authorize(db):
             if _authorized(db, incident, commit, job)[0] != source:

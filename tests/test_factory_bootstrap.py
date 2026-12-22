@@ -21,8 +21,15 @@ def wait_for(predicate):
     raise AssertionError("bootstrap did not reach expected state")
 
 
-@pytest.mark.parametrize("repair, busy_suffix", [(False, ""), (False, " started elsewhere"), (True, "")])
-def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, tmp_path, monkeypatch, repair, busy_suffix):
+@pytest.mark.parametrize("repair, refusal", [
+    (False, "the Xkodr thread has an active turn; wait for it to finish before prompting"),
+    (False, "the Xkodr thread has an active turn started elsewhere; wait for it to finish before prompting"),
+    pytest.param(False, "model route openai/fixture-model refused the turn: "
+                       "cannot change the required model/provider while the thread has an active turn",
+                 id="active-model-route"),
+    (True, "the Xkodr thread has an active turn; wait for it to finish before prompting"),
+])
+def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, tmp_path, monkeypatch, repair, refusal):
     env, start = daemon
     process, _ = start()
     root = tmp_path / "worktrees"
@@ -48,7 +55,12 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
         '"agentCapabilities": {"_meta":{"xkodr/sessionIdentity":{"appServer":{"userAgent":"fixture/2.11.0"}}},')
     busy = tmp_path / "active-turn"
     lost = tmp_path / "lose-response"
-    refusal = f"the Xkodr thread has an active turn{busy_suffix}; wait for it to finish before prompting"
+    provider = "openai" if refusal.startswith("model route ") else None
+    if provider:
+        options = json.dumps([*json.loads(options), {
+            "id": "provider", "category": "model_config", "type": "select",
+            "currentValue": provider, "options": [{"value": provider}],
+        }])
     source = source.replace('    if method == "initialize":', f'''    if os.path.exists({str(lost)!r}):
         if method == "session/prompt":
             sys.exit(1)
@@ -82,7 +94,7 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
                VALUES ('fixture', 'acp', ?, ?, '[]', ?, '{}', 0, 1, 1, 'now', 'now')""",
             (str(fixture), "[]", json.dumps({"native_resume_verified": True})),
         )
-    seed_model(env, "fixture-model", "fixture", "fixture-model", "free-local")
+    seed_model(env, "fixture-model", "fixture", "fixture-model", "free-local", provider=provider)
     command(env, "model", "select", "supervisor", "fixture-model")
     queued = command(env, "factory", "bootstrap-retry")["bootstrap"]
     assert queued["status"] == "starting"
@@ -121,6 +133,8 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
         assert command(env, "member", "show", member_id)["session_ref"] == session
         with database.connect() as con:
             assert con.execute("SELECT token_hash FROM members WHERE id=?", (member_id,)).fetchone()[0] == token_hash
+            assert con.execute("""SELECT count(*) FROM events WHERE type='message.delivered'
+                AND json_extract(data_json,'$.message_id')=?""", (pending["id"],)).fetchone()[0] == 1
         marker.touch()
     assert [member["id"] for member in command(env, "member", "list")] == [member_id]
     message = command(env, "message", "send", "--to", member_id, "--body", "acknowledge this update")
