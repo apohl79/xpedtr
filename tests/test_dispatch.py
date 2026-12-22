@@ -244,8 +244,27 @@ def test_custom_gate_dispatch_and_return_to_intake(factory):
     scheduler._finish_item(intake, 'intake', str(through))
     service.finding_add({'task_id': task, 'severity': 'major', 'body': 'Needs scope'}, factory_id=fid, member_id=reviewer)
     service.task_transition({'id': task, 'to': 'new'}, factory_id=fid, member_id=reviewer)
-    assert scheduler._next(coordinator) is None  # The old gate wake is no longer actionable.
-    assert scheduler._next(intake)[0] == 'intake'
+    def kind(agent):
+        item = scheduler._next(agent)
+        return item and item[0]
+
+    def status(mid, value):
+        with service.db.transaction() as con:
+            con.execute('UPDATE members SET status=? WHERE id=?', (value, mid))
+
+    # The old gate wake is no longer actionable. The runnable lead owns the returned card, not the supervisor.
+    assert kind(coordinator) == 'intake' and 'to the supervisor' in scheduler._next(coordinator)[2]
+    assert kind(intake) != 'intake'
+    status(supervisor, 'busy')  # The supervisor may still be triaging this batch.
+    assert kind(coordinator) is None
+    status(supervisor, 'idle')
+    status(lead, 'stopped')
+    assert kind(intake) == 'intake' and 'user input' in scheduler._next(intake)[2]
+    status(lead, 'busy')  # A busy lead keeps ownership and delays the batch.
+    assert kind(intake) != 'intake'
+    status(lead, 'idle')
+    scheduler._finish_item(coordinator, 'intake', scheduler._next(coordinator)[1])
+    assert kind(coordinator) is None and kind(intake) != 'intake'
 
 
 @pytest.mark.parametrize('spawn_assigned', [True, False])

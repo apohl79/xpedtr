@@ -690,9 +690,23 @@ class Scheduler:
                 member["next_handoff_check"] = time.monotonic() + 30
                 if issue := self._assignment_exception(connection, member):
                     return issue
-            if member["role_name"] == "supervisor" and any(
+            scheduled = "NOT EXISTS (SELECT 1 FROM events a WHERE a.member_id=m.id AND a.type='member.attached')"
+            lead = connection.execute(
+                f"""SELECT m.id FROM members m JOIN roles r ON r.id=m.role_id
+                    WHERE m.factory_id=? AND r.name='team-lead' AND m.status IN ('starting','idle','busy') AND {scheduled}
+                      AND EXISTS (SELECT 1 FROM json_each(r.permissions_json) WHERE value IN ('task.triage','task.*'))
+                    ORDER BY m.rowid DESC LIMIT 1""",
+                (member["factory_id"],),
+            ).fetchone()
+            owns_intake = member["id"] == lead["id"] if lead else member["role_name"] == "supervisor" and any(
                 scope in ("task.triage", "task.*") for scope in json.loads(member["permissions_json"])
-            ):
+            )
+            # A batch stays unreviewed until its turn ends, so wait out a turn the previous owner may still be running.
+            if owns_intake and not connection.execute(
+                f"""SELECT 1 FROM members m JOIN roles r ON r.id=m.role_id WHERE m.factory_id=? AND m.id<>?
+                    AND r.name IN ('supervisor','team-lead') AND m.status='busy' AND {scheduled}""",
+                (member["factory_id"], member["id"]),
+            ).fetchone():
                 intake = connection.execute(
                     """SELECT MAX(e.id) FROM events e JOIN tasks t ON t.id = e.task_id
                        WHERE e.factory_id = ? AND (e.type IN ('task.created','task.unblocked') OR
@@ -706,6 +720,15 @@ class Scheduler:
                     successor = connection.execute(
                         "SELECT name FROM pipeline_stages WHERE factory_id=? AND position=1", (member["factory_id"],)
                     ).fetchone()[0]
+                    if lead:
+                        return ("intake", str(intake), "Triage the intake backlog using Xpedtr MCP. Review the unassigned "
+                                "new-stage tasks, not parked backlog cards. Read each card with task.get and check its state, "
+                                "decisions, dependencies, linked questions and existing evidence against your delegated scope. An "
+                                "entry or an answered question is not authorization. Move authorized unfinished work with clear "
+                                f"acceptance criteria to the configured next stage ({successor}) using task.transition, unless it "
+                                "is done; do not rerun completed work or close intake as completed. Move explicit deferrals to "
+                                "backlog with task.transition and a reason. Keep only concrete outstanding waits blocked; escalate "
+                                "new scope, unclear authorization, permissions and human decisions to the supervisor once.")
                     return ("intake", str(intake), "Triage the intake backlog using Xpedtr MCP. Review the unassigned "
                             "new-stage tasks, not parked backlog cards. Check decisions, dependencies and the user's scope. An entry or "
                             "an answered question is not authorization. Move authorized work with clear acceptance criteria "
