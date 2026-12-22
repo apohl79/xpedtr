@@ -20,6 +20,7 @@ class ACPNotSent(ACPError):
 class ACPRequestError(ACPError):
     def __init__(self, error: Any):
         super().__init__(f"ACP request failed: {error}")
+        self.code = error.get("code") if isinstance(error, dict) else None
         self.message = error.get("message") if isinstance(error, dict) else None
 
 

@@ -63,6 +63,11 @@ class ModelPolicyError(RuntimeError):
 
 
 _RECONNECT_DELAYS = (1, 5, 15)
+_ACTIVE_TURN_DELAYS = (1, 5, 15, 30, 60, 120, 240)
+_ACTIVE_TURN_REFUSALS = {
+    "the Xkodr thread has an active turn; wait for it to finish before prompting",
+    "the Xkodr thread has an active turn started elsewhere; wait for it to finish before prompting",
+}
 _INVESTIGATION_TIMEOUT = 3600
 
 
@@ -449,15 +454,7 @@ class Scheduler:
             )
             binding = member_id
             if member["role_name"] == "supervisor" and member["session_ref"]:
-                # Restart supervisor creates a new member row for the same native thread.
-                binding = connection.execute(
-                    """SELECT m.id FROM members m JOIN roles r ON r.id = m.role_id
-                       WHERE m.factory_id = ? AND m.harness_id = ? AND m.session_ref = ?
-                         AND r.name = 'supervisor'
-                         AND NOT EXISTS (SELECT 1 FROM events WHERE member_id = m.id AND type = 'member.attached')
-                       ORDER BY m.rowid LIMIT 1""",
-                    (member["factory_id"], member["harness_id"], member["session_ref"]),
-                ).fetchone()["id"]
+                binding = mcp_readiness.supervisor_binding(connection, member)
             member["token_file"] = self._token_file(binding, token)
             return member, token
 
@@ -1135,8 +1132,11 @@ class Scheduler:
                 if transcript is not None:
                     transcript.activate(session)
 
-            async def send_prompt(text, investigation=None, intervention=None):
-                nonlocal episode
+            busy_rejections = 0
+            retry_at = 0.0
+
+            async def send_prompt(text, investigation=None, intervention=None, *, queued_work=False):
+                nonlocal episode, busy_rejections, retry_at
                 if scope := member.get("search_scope_prompt"):
                     text += "\n\n" + scope
                 for attempt in range(len(_RECONNECT_DELAYS) + 1):
@@ -1150,6 +1150,13 @@ class Scheduler:
                         episode = None
                         return result
                     except Exception as error:
+                        # Only a direct prompt refusal proves the turn did not start, never a later reload error.
+                        if (queued_work and isinstance(error, ACPRequestError) and error.code == -32000
+                                and Path(member["command"]).name == "xkodr-acp"
+                                and isinstance(error.message, str) and error.message in _ACTIVE_TURN_REFUSALS):
+                            retry_at = time.monotonic() + _ACTIVE_TURN_DELAYS[busy_rejections]
+                            busy_rejections = min(busy_rejections + 1, len(_ACTIVE_TURN_DELAYS) - 1)
+                            return None
                         if verify and 'mcp' in str(error).lower():
                             episode = mcp_readiness.report(self.service, member_id, 'Harness reported MCP failure during a turn')
                         if not _connection_error(error) or attempt == len(_RECONNECT_DELAYS):
@@ -1214,7 +1221,7 @@ class Scheduler:
                     ).fetchone()
                 if row is None or row["status"] in {"stopped", "failed"} or row["factory_status"] == "archived":
                     return
-                if row["factory_status"] == "active" and row["status"] == "idle":
+                if row["factory_status"] == "active" and row["status"] == "idle" and time.monotonic() >= retry_at:
                     if verify:
                         with self.db.connect() as con:
                             fault = mcp_readiness.needs_check(con, member_id)
@@ -1233,7 +1240,7 @@ class Scheduler:
                                     transcript.boundary()
                                 guard = (member, item) if item[0] in ('stage', 'handoff') else None
                                 work_in_flight = True
-                                sent = await send_prompt(item[2], intervention=guard)
+                                sent = await send_prompt(item[2], intervention=guard, queued_work=True)
                                 if sent is None:
                                     work_in_flight = False
                                     self._set_status(member_id, 'idle', ('busy',))
@@ -1257,12 +1264,15 @@ class Scheduler:
                                         with self.db.connect() as con:
                                             if mcp_readiness.needs_check(con, member_id):
                                                 raise ACPError('MCP recovery failed; inspect before replay.')
+                                busy_rejections = 0
                                 self._finish_item(member, item[0], item[1])
                                 work_in_flight = False
                                 self._set_status(member_id, "idle", ("busy",))
                                 continue
-                    if item is None and self._retire_assignment(member):
-                        return
+                    if item is None:
+                        busy_rejections = 0
+                        if self._retire_assignment(member):
+                            return
                 await asyncio.sleep(self.poll_interval)
         except asyncio.CancelledError:
             if work_in_flight:

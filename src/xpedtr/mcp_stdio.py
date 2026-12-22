@@ -78,7 +78,7 @@ def _bridge_fault(path: Path | None, reason: str) -> None:
         return
     try:
         from .db import Database
-        from .mcp_readiness import digest, report
+        from .mcp_readiness import digest, report, supervisor_binding
         from .service import Service
 
         db = Database(member_home(path) / 'factory.db')
@@ -90,8 +90,20 @@ def _bridge_fault(path: Path | None, reason: str) -> None:
         except (OSError, ValueError):
             key = None
         with db.connect() as con:
-            row = con.execute("""SELECT id FROM members WHERE token_hash=? OR id=?
-                ORDER BY token_hash=? DESC LIMIT 1""", (key, path.name, key)).fetchone()
+            row = con.execute("SELECT id FROM members WHERE token_hash=?", (key,)).fetchone()
+            if not row:
+                # After revocation, only redirect faults for the actual shared supervisor path.
+                row = con.execute("SELECT id FROM members WHERE id=?", (path.name,)).fetchone()
+                successor = con.execute("""SELECT m.id, m.factory_id, m.harness_id, m.session_ref
+                    FROM members original JOIN factory_bootstrap b ON b.factory_id=original.factory_id
+                    JOIN members m ON m.id=b.member_id AND m.factory_id=b.factory_id
+                    JOIN roles r ON r.id=m.role_id AND r.name='supervisor'
+                    WHERE original.id=? AND original.status='stopped' AND m.status='failed'
+                      AND EXISTS (SELECT 1 FROM events e WHERE e.member_id=m.id AND e.type='member.started'
+                          AND e.actor='scheduler' AND json_extract(e.data_json,'$.session_ref')=m.session_ref)
+                    """, (path.name,)).fetchone()
+                if successor and supervisor_binding(con, successor) == path.name:
+                    row = successor
         if row:
             report(Service(db), row[0], reason)
     except Exception:

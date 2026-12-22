@@ -33,6 +33,18 @@ class Probe:
 
 
 
+def supervisor_binding(con, member):
+    # Restart creates a new member row, but the native thread keeps the first supervisor's path.
+    return con.execute(
+        """SELECT m.id FROM members m JOIN roles r ON r.id = m.role_id
+           WHERE m.factory_id = ? AND m.harness_id = ? AND m.session_ref = ?
+             AND r.name = 'supervisor'
+             AND NOT EXISTS (SELECT 1 FROM events WHERE member_id = m.id AND type = 'member.attached')
+           ORDER BY m.rowid LIMIT 1""",
+        (member["factory_id"], member["harness_id"], member["session_ref"]),
+    ).fetchone()["id"]
+
+
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 

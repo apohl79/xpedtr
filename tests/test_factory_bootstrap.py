@@ -21,8 +21,8 @@ def wait_for(predicate):
     raise AssertionError("bootstrap did not reach expected state")
 
 
-@pytest.mark.parametrize("repair", [False, True])
-def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, tmp_path, monkeypatch, repair):
+@pytest.mark.parametrize("repair, busy_suffix", [(False, ""), (False, " started elsewhere"), (True, "")])
+def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, tmp_path, monkeypatch, repair, busy_suffix):
     env, start = daemon
     process, _ = start()
     root = tmp_path / "worktrees"
@@ -39,13 +39,29 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
     assert "active" in result.stderr or "active" in result.stdout
     command(env, "factory", "resume")
 
-    fixture = tmp_path / "fixture.py"
+    fixture = tmp_path / "xkodr-acp"
     source = (Path(__file__).parent / "fixtures" / "mock_xkodr_acp.py").read_text()
     original = '{"sessionId": session} if method == "session/new" else {}'
     options = '[{"id":"model","category":"model","type":"select","currentValue":"fixture-model","options":[{"value":"fixture-model"}]}]'
     source = source.replace('        params = message["params"]', '        params = message["params"]\n        session = os.urandom(8).hex() if method == "session/new" else params["sessionId"]')
+    source = f"#!{sys.executable}\n" + source.replace('"agentCapabilities": {',
+        '"agentCapabilities": {"_meta":{"xkodr/sessionIdentity":{"appServer":{"userAgent":"fixture/2.11.0"}}},')
+    busy = tmp_path / "active-turn"
+    lost = tmp_path / "lose-response"
+    refusal = f"the Xkodr thread has an active turn{busy_suffix}; wait for it to finish before prompting"
+    source = source.replace('    if method == "initialize":', f'''    if os.path.exists({str(lost)!r}):
+        if method == "session/prompt":
+            sys.exit(1)
+        if method == "session/load":
+            send({{"id": message["id"], "error": {{"code": -32000, "message": {refusal!r}}}}})
+            continue
+    if method == "initialize":''')
     marker = tmp_path / "interrupt-next-prompt"
-    source = source.replace('        pending = message', f'''        if os.path.exists({str(marker)!r}):
+    source = source.replace('        pending = message', f'''        if os.path.exists({str(busy)!r}):
+            os.unlink({str(busy)!r})
+            send({{"id": message["id"], "error": {{"code": -32000, "message": {refusal!r}}}}})
+            continue
+        if os.path.exists({str(marker)!r}):
             os.unlink({str(marker)!r})
             send({{"id": message["id"], "error": {{"code": -32000, "message": "requested MCP servers unavailable"}}}})
             continue
@@ -54,13 +70,17 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
         original,
         f'{{"sessionId": session, "configOptions": {options}}} if method == "session/new" else {{"configOptions": {options}}}',
     ))
+    fixture.chmod(0o755)
     database = Database(Path(env["XPEDTR_HOME"]) / "factory.db")
+    Service(database).execute("role.update", {
+        "name": "supervisor", "patch": {"instructions": "Acknowledge fixture messages."},
+    }, factory_id=factory["id"])
     with database.transaction() as connection:
         connection.execute(
             """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
                supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
                VALUES ('fixture', 'acp', ?, ?, '[]', ?, '{}', 0, 1, 1, 'now', 'now')""",
-            (sys.executable, json.dumps([str(fixture)]), json.dumps({"native_resume_verified": True})),
+            (str(fixture), "[]", json.dumps({"native_resume_verified": True})),
         )
     seed_model(env, "fixture-model", "fixture", "fixture-model", "free-local")
     command(env, "model", "select", "supervisor", "fixture-model")
@@ -88,6 +108,19 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
         fixture.write_text(working)
     else:
         wait_for(lambda: command(env, "member", "show", member_id)["status"] == "idle")
+        with database.connect() as con:
+            token_hash = con.execute("SELECT token_hash FROM members WHERE id=?", (member_id,)).fetchone()[0]
+            assert token_hash
+        busy.touch()
+        pending = command(env, "message", "send", "--to", member_id, "--body", "wait for native turn")
+        def accepted():
+            with database.connect() as con:
+                return con.execute("SELECT delivered_at FROM messages WHERE id=?", (pending["id"],)).fetchone()[0]
+        wait_for(accepted)
+        assert not busy.exists()
+        assert command(env, "member", "show", member_id)["session_ref"] == session
+        with database.connect() as con:
+            assert con.execute("SELECT token_hash FROM members WHERE id=?", (member_id,)).fetchone()[0] == token_hash
         marker.touch()
     assert [member["id"] for member in command(env, "member", "list")] == [member_id]
     message = command(env, "message", "send", "--to", member_id, "--body", "acknowledge this update")
@@ -121,6 +154,14 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
                                       (message["id"], member_id)).fetchone()[0]
     wait_for(delivered)
     assert command(env, "member", "show", member_id)["session_ref"] == session
+
+    if not repair:
+        lost.touch()
+        message = command(env, "message", "send", "--to", member_id, "--body", "unknown turn outcome")
+        failed = wait_for(lambda: (b := command(env, "factory", "show")["bootstrap"])["status"]
+                          == "failed_resumable" and b)
+        assert refusal in failed["reason"]
+        assert not delivered()
 
 
 def test_existing_factory_unchanged_and_ambiguous_retry_fails_closed(tmp_path):

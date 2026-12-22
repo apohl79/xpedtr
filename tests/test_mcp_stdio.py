@@ -158,3 +158,70 @@ def test_unreachable_daemon_exits_without_disclosing_token():
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+@pytest.mark.parametrize('shared_thread, intermediate_path', [(True, False), (False, False), (True, True)])
+def test_revoked_supervisor_bridge_reports_failed_session_owner(tmp_path, shared_thread, intermediate_path):
+    from test_dispatch import make_dispatch_factory
+    from test_factory_health import enable_investigator
+    from xpedtr.health import dispatch_investigations
+
+    service, _ = make_dispatch_factory(tmp_path)
+    enable_investigator(service)
+    factory = service.factory_create({'name': 'restart', 'worktree_root': str(tmp_path / 'trees')})
+    fid, original = factory['id'], factory['bootstrap']['member_id']
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET session_ref='thread', status='idle' WHERE id=?", (original,))
+    intermediate = service.factory_supervisor_restart({}, factory_id=fid)['bootstrap']['member_id']
+    successor = service.factory_supervisor_restart({}, factory_id=fid)['bootstrap']['member_id']
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed', token_hash=NULL, session_ref=? WHERE id=?",
+                    ('thread' if shared_thread else 'other', successor))
+        service._event(con, fid, 'scheduler', 'member.started', member_id=successor,
+                       data={'session_ref': 'thread' if shared_thread else 'other'})
+    binding = intermediate if intermediate_path else original
+    path = tmp_path / 'mcp-tokens' / 'members' / binding
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('revoked-fixture-token')
+
+    async def scenario():
+        manager, endpoint = create_mcp(service, {})
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        (tmp_path / 'daemon.json').write_text(json.dumps({'port': listener.getsockname()[1]}))
+        server = uvicorn.Server(uvicorn.Config(endpoint, log_level='critical', lifespan='off'))
+        async with manager.run():
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(15):
+                    while not server.started:
+                        await asyncio.sleep(.01)
+                    params = StdioServerParameters(
+                        command=sys.executable,
+                        args=['-m', 'xpedtr.cli', 'mcp-stdio', '--member-token-file', str(path)],
+                        env={**os.environ, 'PYTHONPATH': os.path.abspath('src'), 'XPEDTR_HOME': str(tmp_path)},
+                    )
+                    async with stdio_client(params) as streams, ClientSession(*streams) as session:
+                        await session.initialize()
+                        for tool, arguments in [
+                            ('decision.record', {'question': 'Choice?', 'answer': 'One', 'scope': 'factory'}),
+                            ('message.send', {'to': 'user', 'body': 'Must not be delivered'}),
+                        ]:
+                            result = await session.call_tool(tool, arguments)
+                            assert result.isError and 'invalid or revoked member token' in result.content[0].text
+            finally:
+                server.should_exit = True
+                await task
+
+    asyncio.run(scenario())
+    owner = successor if shared_thread and not intermediate_path else binding
+    dispatch_investigations(service)
+    with service.db.connect() as con:
+        faults = con.execute("SELECT member_id FROM events WHERE type='mcp.failed' AND factory_id=?", (fid,)).fetchall()
+        assert [row[0] for row in faults] == [owner, owner]
+        assert con.execute("SELECT count(*) FROM decisions WHERE factory_id=?", (fid,)).fetchone()[0] == 0
+        assert con.execute("SELECT count(*) FROM messages WHERE factory_id=?", (fid,)).fetchone()[0] == 0
+    alert, = service.inbox_list({}, factory_id=fid)
+    assert alert['details']['member_id'] == owner
+    assert alert['details']['investigation'] == 'queued'
