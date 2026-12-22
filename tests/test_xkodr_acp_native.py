@@ -5,10 +5,12 @@ Uses an isolated XKODR_HOME and a loopback fake model; no real model or credenti
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,10 +41,19 @@ def native_harness(daemon, request):
             self.send_error(404)
 
         def do_POST(self):
+            if self.path == "/unused-mcp":
+                self.send_error(404)
+                return
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
             item = {"id": "m", "type": "message", "status": "completed", "role": "assistant",
                     "content": [{"type": "output_text", "text": "OK", "annotations": []}]}
+            if (getattr(request, "param", None) == "review"
+                    and "Review tool isolation" in json.dumps(body["input"])
+                    and not any(i.get("type") == "custom_tool_call_output" for i in body["input"])):
+                item = {"id": "patch", "type": "custom_tool_call", "status": "completed", "call_id": "call_patch",
+                        "name": "apply_patch",
+                        "input": "*** Begin Patch\n*** Add File: reviewer-write\n+must not exist\n*** End Patch"}
             response = {"id": "r", "object": "response", "created_at": 1, "status": "completed", "model": body["model"],
                         "output": [item], "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
                         "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
@@ -74,6 +85,23 @@ def native_harness(daemon, request):
               "-c", 'model_providers.local.name="local"', "-c", 'model_providers.local.wire_api="responses"',
               "-c", f'developer_instructions="{base_text}"',
               "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+    if getattr(request, "param", None) == "review":
+        (home / "config.toml").write_text(
+            '[mcp_servers.global_fixture]\n'
+            f'command = {json.dumps(sys.executable)}\n'
+            f'args = [{json.dumps(str(home / "fixture.py"))}]\n'
+            '[mcp_servers.http_fixture]\n'
+            f'url = "http://127.0.0.1:{model.server_port}/unused-mcp"\n'
+        )
+        (home / "fixture.py").write_text("""
+from mcp.server.fastmcp import FastMCP
+app = FastMCP("review fixture")
+@app.tool()
+def inherited_marker() -> str:
+    return "available outside the reviewer"
+app.run()
+""")
+        config += ["-c", 'mcp_servers.startup_fixture.command="/usr/bin/false"']
     xenv = {"HOME": str(home), "XKODR_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(home)}
     server = subprocess.Popen([XKODR, "app-server", "--listen", f"unix://{sock}", *config], env=xenv,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -98,6 +126,48 @@ def native_harness(daemon, request):
         server.wait(timeout=10)
         model.shutdown()
         temp_home.cleanup()
+
+
+@pytest.mark.parametrize("native_harness", ["review"], indirect=True)
+def test_native_reviewer_does_not_inherit_configured_mcp_tools(native_harness, tmp_path, monkeypatch):
+    from xpedtr.acp import ACPClient
+    from xpedtr.investigation_turn import _xkodr_review_args, _xkodr_review_isolated, _xkodr_review_rpc
+
+    env, _, _, socket, requests, _ = native_harness
+    monkeypatch.setenv("XKODR_HOME", env["XKODR_HOME"])
+    monkeypatch.setenv("HOME", env["HOME"])
+
+    async def review():
+        cwd = str(tmp_path)
+        default = await _xkodr_review_rpc(socket, "mcpServerStatus/list", {})
+        assert any("inherited_marker" in row["tools"] for row in default["data"])
+        _, args, disabled = await _xkodr_review_args(["--socket", str(socket)], env, cwd)
+        assert disabled == {"global_fixture", "startup_fixture", "http_fixture"}
+
+        async def ignore(_):
+            return None
+
+        client = ACPClient(ACP, args, cwd=cwd, env_allowlist=["XKODR_HOME", "HOME", "PATH"],
+                           permission=ignore, update=ignore, xkodr_role="Independent review fixture.")
+        try:
+            await client.start()
+            session = await client.open_session(mcp_stdio_command=None, model="local-probe", provider="local")
+            status = await _xkodr_review_rpc(socket, "mcpServerStatus/list", {"threadId": session})
+            assert _xkodr_review_isolated(status, disabled), status
+            assert (await client.prompt("Review only the supplied text."))["stopReason"] == "end_turn"
+            assert (await client.prompt("Review tool isolation"))["stopReason"] == "end_turn"
+        finally:
+            await client.close()
+
+    asyncio.run(review())
+    request = next(req for req in requests if "Review only the supplied text." in json.dumps(req["input"]))
+    assert "Independent review fixture" in json.dumps(request["input"])
+    tool_names = {tool.get("name") for tool in request.get("tools", [])}
+    assert not tool_names & {"exec_command", "shell", "shell_command", "spawn_agent"}, tool_names
+    assert "global_fixture" not in json.dumps(request.get("tools", []))
+    assert not (tmp_path / "reviewer-write").exists()
+    assert any(i.get("type") == "custom_tool_call_output" and i.get("call_id") == "call_patch"
+               for req in requests for i in req["input"]), "model did not receive a result from the attempted write"
 
 
 @pytest.mark.parametrize("repo_count", [0, 2])

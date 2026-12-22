@@ -17,12 +17,16 @@ def test_source_must_be_an_xpedtr_checkout(tmp_path):
     assert not is_source_available(str(tmp_path))
 
 
-def test_automatic_repair_excludes_authorization_and_release_boundaries():
+def test_automatic_repair_allows_application_fixes_but_excludes_release_boundaries():
     import pytest
     from xpedtr.investigator_release import _repair_paths
 
     test = 'tests/test_fix.py'
-    for module in ('cli', 'model_discovery', 'future_boundary', 'mcp_server', 'runtime_policy', 'service', 'scheduler', 'investigator_release'):
+    for module in ('cli', 'mcp_server', 'runtime_policy', 'service', 'scheduler', 'acp', 'transcript'):
+        assert _repair_paths([test, f'src/xpedtr/{module}.py']) == [test]
+    for module in ('investigator_release', 'investigation_turn', 'release_admission', '__init__', 'db'):
         with pytest.raises(RuntimeError, match='operator review'):
             _repair_paths([test, f'src/xpedtr/{module}.py'])
-    assert _repair_paths([test, 'src/xpedtr/transcript.py']) == [test]
+    for path in ('pyproject.toml', 'formal/scheduler/Recovery.tla', 'src/xpedtr/schema.sql'):
+        with pytest.raises(RuntimeError, match='operator review'):
+            _repair_paths([test, 'src/xpedtr/scheduler.py', path])

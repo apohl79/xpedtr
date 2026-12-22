@@ -1186,7 +1186,7 @@ class Scheduler:
                 except TimeoutError as error:
                     raise ACPError('Investigation timed out; inspect prior actions before continuing.') from error
                 incident.capturing = False
-                status, advice = await incident.outcome(self.service, member['cwd'])
+                status, advice = await incident.outcome(self.service, member['cwd'], {**member, "session_ref": session})
                 incident.finish(self.service, status, advice)
                 return
             startup.close()

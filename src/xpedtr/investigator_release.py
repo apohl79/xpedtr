@@ -24,13 +24,13 @@ from .daemon import _bind, home_path
 from .investigator import is_source_available
 
 
-def _run(*args, cwd=None, env=None, timeout=300):
+def _run(*args, cwd=None, env=None, timeout=300, strip=True):
     result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                             text=True, timeout=timeout)
     if result.returncode:
         print(result.stdout[-2000:], result.stderr[-2000:], file=sys.stderr, flush=True)
         raise RuntimeError(f'{Path(args[0]).name} {args[1]} failed (exit {result.returncode}); see release log')
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
 
 
 def _config(db):
@@ -44,7 +44,7 @@ def _config(db):
     return source
 
 
-def _authorized(db, incident, commit, job=None):
+def _authorized(db, incident, commit, job=None, *, require_review=True):
     row = db.execute("""SELECT m.id, i.details_json, s.value_json FROM inbox_items i
         JOIN factories f ON i.factory_id=f.id JOIN members m ON m.factory_id=f.id
             AND m.id=json_extract(i.details_json,'$.investigator_member_id')
@@ -62,6 +62,8 @@ def _authorized(db, incident, commit, job=None):
             or (job and receipt != {'status': 'scheduled', 'commit': commit, 'result': str(job / 'result.json')})
             or (not job and receipt)):
         raise RuntimeError('Investigation or release authorization changed')
+    if require_review and details.get('repair_review') != {'commit': commit, 'approved': True}:
+        raise RuntimeError('Exact fix commit has no independent review approval')
     source = _config(db)
     worktree = home_path().resolve() / 'investigator-worktrees' / member / 'xpedtr'
     listing = _run('git', '-C', source, 'worktree', 'list', '--porcelain', '-z')
@@ -143,7 +145,7 @@ class _Validation:
                     command += ['--ro-bind', str(path), str(path)]
                 for path in writable:
                     command += ['--bind', str(path), str(path)]
-                command += ['--chdir', str(repo), '--']
+                command += ['--remount-ro', '/', '--chdir', str(repo), '--']
             _run(*command, self.python, '-I', *args, cwd=repo, env=env, timeout=900)
 
 
@@ -201,11 +203,10 @@ def _connection():
     return sqlite3.connect((home_path() / 'factory.db').resolve().as_uri() + '?mode=rw', uri=True, timeout=10)
 
 
-# New modules require review until their authority is understood.
-_ROUTINE_REPAIR_PATHS = {
-    'src/xpedtr/blockers.py', 'src/xpedtr/conversations.py', 'src/xpedtr/delivery.py',
-    'src/xpedtr/dispatch.py', 'src/xpedtr/question_markdown.py', 'src/xpedtr/supervision.py',
-    'src/xpedtr/transcript.py', 'src/xpedtr/web/style.css',
+_PROTECTED_REPAIR_PATHS = {
+    'src/xpedtr/__init__.py', 'src/xpedtr/db.py', 'src/xpedtr/investigator.py',
+    'src/xpedtr/investigation_turn.py', 'src/xpedtr/investigator_release.py',
+    'src/xpedtr/release_admission.py', 'src/xpedtr/service_manager.py',
 }
 
 
@@ -213,9 +214,38 @@ def _repair_paths(names):
     tests = [p for p in names if re.fullmatch(r'tests/test_[\w]+\.py', p)]
     if not tests or not any(p.startswith('src/xpedtr/') for p in names):
         raise RuntimeError('Fix requires both package changes and a focused regression test')
-    if any(not p.startswith('tests/') and p not in _ROUTINE_REPAIR_PATHS for p in names):
-        raise RuntimeError('Security, authorization, packaging, migration, or release infrastructure changes require operator review')
+    if any(p not in tests and (
+        p in _PROTECTED_REPAIR_PATHS
+        or not re.fullmatch(r'src/xpedtr/(?:[a-zA-Z0-9_]+\.py|web/[\w.-]+\.(?:js|css|html))', p)
+    ) for p in names):
+        raise RuntimeError('Changes outside application code and focused tests require operator review')
     return tests
+
+
+def _candidate(source, commit):
+    def git(*args):
+        return _run('git', '-C', source, *args)
+
+    parents = git('rev-list', '--parents', '-1', commit).split()
+    if len(parents) != 2 or parents[0] != commit:
+        raise RuntimeError('Expected one non-merge fix commit')
+    base = parents[1]
+    names = git('diff', '--name-only', '--no-renames', base, commit).splitlines()
+    tests = _repair_paths(names)
+    modes = git('ls-tree', '-r', commit, '--', *names).splitlines()
+    if len(modes) != len(names) or any(not line.startswith('100644 blob ') for line in modes):
+        raise RuntimeError('Deleted, non-regular or executable repair files require operator review')
+    stats = git('diff', '--numstat', '--no-ext-diff', '--no-textconv', '--no-renames', base, commit)
+    if any(line.startswith('-\t-\t') for line in stats.splitlines()):
+        raise RuntimeError('Binary repair files require operator review')
+    return base, tests
+
+
+def review_diff(db, incident, commit):
+    source, _ = _authorized(db, incident, commit, require_review=False)
+    base, _ = _candidate(source, commit)
+    return _run('git', '-C', source, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
+                '--no-renames', base, commit, strip=False)
 
 
 @contextmanager
@@ -243,10 +273,7 @@ def _release(commit, job, *, wait=300, incident=None):
     def git(*args):
         return _run('git', '-C', source, *args)
 
-    parents = git('rev-list', '--parents', '-1', commit).split()
-    if len(parents) != 2 or parents[0] != commit:
-        raise RuntimeError('Expected one non-merge fix commit')
-    base = parents[1]
+    base, tests = _candidate(source, commit)
     remote = git('remote', 'get-url', 'origin')
     if git('remote', 'get-url', '--push', 'origin') != remote:
         raise RuntimeError('origin has a separate push target')
@@ -256,11 +283,6 @@ def _release(commit, job, *, wait=300, incident=None):
 
     if remote_main() not in (base, commit):
         raise RuntimeError('Fix must be one commit directly on published origin/main')
-    names = git('diff', '--name-only', '--no-renames', base, commit).splitlines()
-    tests = _repair_paths(names)
-    modes = git('ls-tree', '-r', commit, '--', *names)
-    if any(not line.startswith('100644 blob ') for line in modes.splitlines()):
-        raise RuntimeError('Non-regular or executable repair files require operator review')
 
     with tempfile.TemporaryDirectory(prefix='build-', dir=job) as tmp:
         root = Path(tmp)

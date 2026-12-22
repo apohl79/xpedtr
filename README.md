@@ -107,8 +107,19 @@ follow-up if needed, or asks for a decision. If the alert is still open an hour
 later, the supervisor reviews it again. A report alone does not clear a blocker.
 
 For an external failure, expect a diagnosis rather than a speculative patch or
-a replay of an ambiguous turn. Risky or complex repairs go to the operator. For a proven, low-risk Xpedtr defect the investigator can
-commit a tested repair and request automatic release of that exact commit.
+a replay of an ambiguous turn. For an Xpedtr application defect, the investigator
+can commit a tested repair and request release. Xpedtr starts a fresh
+independent reviewer with the exact commit diff and without factory MCP tools
+or the investigator's session. Supported review harnesses are Xkodr ACP over
+a local socket, Codex CLI, and Claude Code CLI. Custom ACP harnesses can
+diagnose issues but cannot authorize automatic releases. Review uses the
+harness's native controls and trusts host-admin policy, including any managed
+Claude Code hooks. A reported reviewer tool call invalidates the verdict.
+Only an approval for the exact commit can schedule the release. The release worker still
+checks the commit, runs isolated validation, waits for idle agents, and rolls
+back the local installation if restart fails. Review or release machinery,
+packaging, database migrations, and formal models still require operator review.
+A missing or rejected review stops release.
 After a successful deployment for the current supervisor failure, the monitor
 requests one resume of the saved session. A report, pending release, or failed
 release does not trigger a resume. Normal bootstrap and MCP checks still apply.

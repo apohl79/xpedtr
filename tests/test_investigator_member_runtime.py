@@ -30,8 +30,11 @@ def runtime(tmp_path, monkeypatch):
 def send(message):
     print(json.dumps({'jsonrpc':'2.0', **message}), flush=True)
 
+reviewing = '--sandbox' in sys.argv and 'read-only' in sys.argv
+session = 'independent-review' if reviewing else 'same-investigator'
+
 def chunk(text):
-    send({'method':'session/update','params':{'sessionId':'same-investigator','update':{
+    send({'method':'session/update','params':{'sessionId':session,'update':{
         'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
 
 def closed(request):
@@ -42,13 +45,14 @@ for line in sys.stdin:
     method = message.get('method'); params = message.get('params',{})
     with open(LOG,'a') as f: print(json.dumps([method,params,sys.argv]),file=f)
     if method == 'initialize':
-        result = {'protocolVersion':1,'agentCapabilities':{'loadSession':True}}
+        result = {'protocolVersion':1,'agentCapabilities':{'loadSession':True,
+            '_meta':{'xkodr/sessionIdentity':{'appServer':{'userAgent':'xkodr/2.11.0'}}}}}
     elif method in ('session/new','session/load'):
         if method == 'session/load':
             if os.path.exists(LOG + '.load-error'):
                 closed(message['id']); continue
             chunk('Old investigator report from session history.')
-        result = {'sessionId':'same-investigator', 'configOptions':[
+        result = {'sessionId':session, 'configOptions':[
             {'id':'model','category':'model','type':'select','currentValue':'diagnostic','options':[{'value':'diagnostic'}]}]}
     elif method == 'session/prompt':
         text = params['prompt'][0]['text']
@@ -56,8 +60,22 @@ for line in sys.stdin:
         if 'retry-test' in text and not os.path.exists(LOG + '.failed'):
             open(LOG + '.failed','w').close()
             closed(message['id']); continue
-        chunk('External provider disconnected.')
-        result = {'stopReason':'end_turn'}
+        if os.path.exists(LOG + '.candidate'):
+            with open(LOG + '.candidate') as f: candidate, outcome = json.load(f)
+            if not reviewing:
+                chunk(f'Tested repair.\\nXPEDTR_RELEASE {candidate}')
+            elif outcome in ('approved', 'used-tools'):
+                if outcome == 'used-tools':
+                    send({'method':'session/update','params':{'sessionId':session,'update':{
+                        'sessionUpdate':'tool_call_update','toolCallId':'attempted','status':'completed'}}})
+                chunk(f'Checks out.\\nXPEDTR_REVIEW {candidate} APPROVE')
+            elif outcome == 'other':
+                chunk('XPEDTR_REVIEW ' + '0' * 40 + ' APPROVE')
+            else:
+                chunk('Missing regression coverage.')
+        else:
+            chunk('External provider disconnected.')
+        result = {'stopReason':'cancelled' if reviewing and outcome == 'unavailable' else 'end_turn'}
     else: continue
     send({'id':message['id'],'result':result})
 """.replace("LOG", repr(str(log)))
@@ -107,6 +125,135 @@ for line in sys.stdin:
         return member["id"]
 
     return service, fid, scheduler, log, enqueue
+
+
+@pytest.mark.parametrize("outcome", ["approved", "other", "rejected", "unavailable", "inherited-tools", "used-tools"])
+def test_investigator_requests_release_only_after_independent_exact_commit_review(runtime, tmp_path, monkeypatch, outcome):
+    from xpedtr.investigator_release import _authorized
+    from xpedtr.worktrees import provision_worktrees
+
+    service, fid, scheduler, log, enqueue = runtime
+    monkeypatch.setenv("XPEDTR_HOME", str(tmp_path))
+    mid = enqueue("release-test")
+    (incident,) = service.inbox_list({}, factory_id=fid)
+    workspace = provision_worktrees(tmp_path / "investigator-worktrees", mid, [{
+        "id": "xpedtr", "path": str(tmp_path / "xpedtr-source"), "default_branch": "HEAD",
+    }])
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(workspace.cwd), *args], text=True).strip()
+
+    fix = workspace.cwd / "src/xpedtr/scheduler.py"
+    fix.write_text(fix.read_text() + "\n# fixture application repair\n")
+    test = workspace.cwd / "tests/test_candidate.py"
+    test.write_text("def test_candidate(): pass\n")
+    git("add", "src/xpedtr/scheduler.py", "tests/test_candidate.py")
+    git("-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-m", "repair")
+    commit = git("rev-parse", "HEAD")
+    log.with_suffix(log.suffix + ".candidate").write_text(json.dumps([commit, outcome]))
+    monkeypatch.setenv("XKODR_HOME", str(tmp_path))
+    with service.db.transaction() as con:
+        con.execute("""UPDATE harnesses SET env_allowlist_json='["XKODR_HOME"]' WHERE id='fixture'""")
+
+    async def review_rpc(socket, method, params):
+        assert socket == tmp_path / "app-server-control/app-server-control.sock"
+        if method == "config/read":
+            return {"config": {"mcp_servers": {"global": {"command": "/usr/bin/false", "enabled": True}}}}
+        assert method == "mcpServerStatus/list" and params["threadId"] == "independent-review"
+        return {"data": [{"name": "global"}] if outcome == "inherited-tools" else []}
+
+    monkeypatch.setattr("xpedtr.investigation_turn._xkodr_review_rpc", review_rpc)
+    real_exec = asyncio.create_subprocess_exec
+    scheduled = []
+
+    class Receipt:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"status":"scheduled","result":"temporary receipt"}', b''
+
+    async def launch(*args, **kwargs):
+        if "xpedtr.investigator_release" not in args:
+            return await real_exec(*args, **kwargs)
+        assert args[-4:] == ("--commit", commit, "--incident", incident["id"])
+        with service.db.connect() as con:
+            assert _authorized(con, incident["id"], commit)[1] == workspace.cwd
+        scheduled.append(commit)
+        return Receipt()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    asyncio.run(scheduler._member(mid))
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    (setup,) = [(params, args) for method, params, args in calls if method == "session/new" and "read-only" in args]
+    assert setup[0]["mcpServers"] == []
+    assert any(arg.startswith('mcp_servers={"global"') and 'enabled = false' in arg for arg in setup[1])
+    assert Path(setup[0]["cwd"]) != workspace.cwd
+    prompts = [params for method, params, args in calls if method == "session/prompt" and "read-only" in args]
+    if outcome == "inherited-tools":
+        assert not prompts and not scheduled
+        assert "inherited MCP servers" in service.inbox_list({}, factory_id=fid)[0]["details"]["advice"]
+        return
+    (review_prompt,) = [json.loads(params["prompt"][0]["text"]) for params in prompts]
+    assert review_prompt["commit"] == commit and "fixture application repair" in review_prompt["diff"]
+    assert scheduled == ([commit] if outcome == "approved" else [])
+    details = service.inbox_list({}, factory_id=fid)[0]["details"]
+    assert ("Release scheduled" in details["advice"]) == (outcome == "approved")
+
+
+@pytest.mark.parametrize("kind, used_tools", [("cli-claude", False), ("cli-codex", False), ("cli-codex", True)])
+def test_cli_reviewer_starts_a_separate_restricted_session(runtime, tmp_path, monkeypatch, kind, used_tools):
+    from xpedtr.investigation_turn import IncidentTurn
+
+    service, fid, _, _, enqueue = runtime
+    member = enqueue("review fixture")
+    with service.db.connect() as con:
+        incident = IncidentTurn.pending(con, member)
+    assert incident.start(service)
+    commit = "1" * 40
+    monkeypatch.setattr("xpedtr.investigator_release.review_diff", lambda *_: "fixture diff")
+    cli = tmp_path / kind
+    cli.write_text(f"#!{sys.executable}\nUSED_TOOLS = {used_tools!r}\n" + r"""
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert '--operator-settings' not in args
+assert not list(Path.cwd().iterdir())
+prompt = args[-1]
+text = 'READY' if 'Xpedtr session start.' in prompt else (
+    'XPEDTR_REVIEW ' + json.loads(prompt)['commit'] + ' APPROVE')
+assert text == 'READY' or json.loads(prompt)['diff'] == 'fixture diff'
+if '--mcp-config' in args:
+    assert '--safe-mode' in args and '--strict-mcp-config' in args
+    assert args[args.index('--tools') + 1] == ''
+    assert json.loads(args[args.index('--mcp-config') + 1]) == {'mcpServers': {}}
+    sid = args[args.index('--resume' if '--resume' in args else '--session-id') + 1]
+    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}))
+    print(json.dumps({'type': 'result', 'result': text, 'is_error': False}))
+else:
+    assert '--ignore-user-config' in args and 'shell_tool' in args and 'plugins' in args
+    assert 'sandbox_mode="read-only"' in args and 'approval_policy="never"' in args
+    print(json.dumps({'type': 'thread.started', 'thread_id': 'independent-codex'}))
+    if USED_TOOLS and text != 'READY':
+        print(json.dumps({'type': 'item.completed', 'item': {'type': 'web_search'}}))
+    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': text}}))
+    print(json.dumps({'type': 'turn.completed'}))
+""")
+    cli.chmod(0o700)
+    settings = {
+        "harness_kind": kind, "command": str(cli), "args_json": '["--operator-settings"]',
+        "env_allowlist_json": "[]", "session_ref": "investigator", "provider_model": "local", "provider": None,
+    }
+    if used_tools:
+        with pytest.raises(RuntimeError, match="attempted to use tools"):
+            asyncio.run(incident._review(service, settings, commit))
+        assert "repair_review" not in service.inbox_list({}, factory_id=fid)[0]["details"]
+        return
+    assert asyncio.run(incident._review(service, settings, commit))[0] is True
+    assert service.inbox_list({}, factory_id=fid)[0]["details"]["repair_review"] == {
+        "commit": commit, "approved": True,
+    }
 
 
 def test_monitor_incidents_resume_in_dedicated_worktree_with_session_metadata(runtime, tmp_path):

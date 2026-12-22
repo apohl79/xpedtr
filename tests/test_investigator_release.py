@@ -17,6 +17,24 @@ def run(cwd, *args):
     return subprocess.check_output(args, cwd=cwd, text=True, stderr=subprocess.PIPE).strip()
 
 
+def test_binary_candidate_is_not_reviewable(tmp_path):
+    def git(*args):
+        return run(tmp_path, 'git', *args)
+
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.invalid')
+    git('config', 'user.name', 'Release Test')
+    git('commit', '--allow-empty', '-m', 'base')
+    (tmp_path / 'src/xpedtr').mkdir(parents=True)
+    (tmp_path / 'src/xpedtr/service.py').write_bytes(b'\x00binary candidate')
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests/test_service.py').write_text('def test_fix(): pass\n')
+    git('add', '.')
+    git('commit', '-m', 'binary')
+    with pytest.raises(RuntimeError, match='Binary repair files'):
+        release._candidate(tmp_path, git('rev-parse', 'HEAD'))
+
+
 @pytest.fixture
 def installation(tmp_path, monkeypatch):
     home = tmp_path / 'home'
@@ -90,6 +108,7 @@ xpedtr = "xpedtr.cli:main"
         INSERT INTO members VALUES('mem-test','factory','role','stopped');
         INSERT INTO events VALUES('factory','mem-test','monitor','health.investigation_queued','{"inbox_id":"incident"}');""")
     details = {'investigator_config': {'source_dir': str(source)}, 'investigator_member_id': 'mem-test',
+               'repair_review': {'commit': commit, 'approved': True},
                'investigation': 'complete', 'release': {'status': 'scheduled', 'commit': commit, 'result': str(job / 'result.json')}}
     db.execute("INSERT INTO inbox_items VALUES('incident','factory','operator.alert','open',?)", (json.dumps(details),))
     db.commit()
@@ -174,6 +193,10 @@ def test_refuses_stale_worktree_disabled_investigator_and_unrelated_receipt(inst
         assert release._authorized(db, 'incident', commit, job)[1] == worktree
         with pytest.raises(RuntimeError, match='authorization changed'):
             release._authorized(db, 'incident', commit, job / 'wrong-job')
+        db.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.repair_review.commit','other')""")
+        with pytest.raises(RuntimeError, match='no independent review approval'):
+            release._authorized(db, 'incident', commit, job)
+        db.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.repair_review.commit',?)""", (commit,))
         (worktree / 'unexpected').write_text('not committed')
         with pytest.raises(RuntimeError, match='exact clean detached'):
             release._authorized(db, 'incident', commit, job)
