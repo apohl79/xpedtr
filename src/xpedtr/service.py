@@ -26,6 +26,7 @@ from .desktop_open import open_in_desktop_app, reveal_in_finder
 from .model_discovery import discover
 from .policy import evaluate_model
 from .question_markdown import local_file_path, render_question
+from .worktrees import legacy_worktree_cwd
 
 from .default_roles import INTEGRATOR, IMPLEMENTER, REVIEWER, SUPERVISOR, TEAM_LEAD, VERIFIER, with_shared
 
@@ -1879,7 +1880,8 @@ class Service:
             for member_id in running:
                 self.member_stop({"id": member_id}, factory_id=factory_id, actor=actor)
             previous = connection.execute(
-                """SELECT m.harness_id, m.session_ref, m.native_session_ref FROM members m JOIN roles r ON r.id = m.role_id
+                """SELECT m.id, m.factory_id, r.name AS role_name, m.harness_id, m.session_ref, m.native_session_ref
+                   FROM members m JOIN roles r ON r.id = m.role_id
                    WHERE m.factory_id = ? AND r.name = 'supervisor' AND m.session_ref IS NOT NULL
                      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached')
                    ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1""",
@@ -1891,8 +1893,10 @@ class Service:
             if previous and not reason and fresh["member_id"]:
                 # Only a different harness needs a new session; otherwise the supervisor resumes its own.
                 connection.execute(
-                    "UPDATE members SET session_ref = ?, native_session_ref = ? WHERE id = ? AND harness_id = ?",
-                    (previous["session_ref"], previous["native_session_ref"], fresh["member_id"], previous["harness_id"]),
+                    """UPDATE members SET session_ref = ?, native_session_ref = ?, session_cwd = ?
+                       WHERE id = ? AND harness_id = ?""",
+                    (previous["session_ref"], previous["native_session_ref"], self._member_cwd(dict(previous)),
+                     fresh["member_id"], previous["harness_id"]),
                 )
             if reason:
                 # The new supervisor cannot start: keep the old one running rather than leave the factory without.
@@ -3444,7 +3448,8 @@ class Service:
             return str(self.db.path.parent / "investigator-worktrees" / member["id"] / "xpedtr")
         with self.db.connect() as connection:
             root = connection.execute(
-                "SELECT worktree_root FROM factories WHERE id = ?", (member["factory_id"],)
+                """SELECT f.worktree_root, m.session_cwd FROM factories f
+                   JOIN members m ON m.factory_id=f.id WHERE m.id=?""", (member["id"],)
             ).fetchone()
             attached = connection.execute(
                 "SELECT data_json FROM events WHERE member_id = ? AND type = 'member.attached' ORDER BY id DESC LIMIT 1",
@@ -3452,7 +3457,12 @@ class Service:
             ).fetchone()
         if attached and _load(attached["data_json"], {}).get("cwd"):
             return _load(attached["data_json"])["cwd"]
+        if root and root["session_cwd"]:
+            return root["session_cwd"]
         base = Path(root["worktree_root"]).expanduser() / member["id"] if root else None
+        if base is not None and member.get("role_name") == "supervisor":
+            cwd = legacy_worktree_cwd(base)
+            return str(cwd) if cwd is not None else None
         if base is not None and base.is_dir():
             children = [child for child in base.iterdir() if child.is_dir() and not child.name.startswith(".")]
             return str(children[0] if len(children) == 1 else base)

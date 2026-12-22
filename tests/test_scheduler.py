@@ -10,6 +10,7 @@ import pytest
 from xpedtr.db import Database
 from xpedtr.service import Service, ServiceError
 from xpedtr.scheduler import Scheduler
+from xpedtr.worktrees import legacy_worktree_cwd
 import xpedtr.scheduler as scheduler_module
 
 
@@ -35,7 +36,18 @@ def make_repository(path):
     return path
 
 
-def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session(tmp_path):
+def test_legacy_workspace_lookup_does_not_read_nonregular_manifest(tmp_path, monkeypatch):
+    (tmp_path / ".xpedtr-worktrees.json").mkdir()
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("tried to read a nonregular manifest")
+
+    monkeypatch.setattr(Path, "read_text", unexpected_read)
+    assert legacy_worktree_cwd(tmp_path) is None
+
+
+@pytest.mark.parametrize("legacy_supervisor", [False, True])
+def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session(tmp_path, legacy_supervisor):
     repo = make_repository(tmp_path / "source")
     log = tmp_path / "session-configs"
     fixture = tmp_path / "fixture.py"
@@ -44,7 +56,7 @@ def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session
         'params = message["params"]\n'
         '        session = params.get("sessionId") or os.path.basename(os.getcwd()) + str(os.getpid())\n'
         f'        with open({str(log)!r}, "a") as out:\n'
-        '            print(json.dumps([session, params["mcpServers"][0]["args"]]), file=out)',
+        '            print(json.dumps([session, params["mcpServers"][0]["args"], os.getcwd()]), file=out)',
     ))
 
     async def scenario():
@@ -59,10 +71,17 @@ def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session
             )
         factory = service.factory_create({"name": "alpha", "worktree_root": str(tmp_path / "trees"), "repos": [str(repo)]})
         fid, supervisor = factory["id"], factory["bootstrap"]["member_id"]
+        root = Path(factory["worktree_root"])
+        expected_cwd = root
+        if legacy_supervisor:
+            expected_cwd = scheduler_module.provision_worktrees(root, supervisor, factory["repos"]).cwd
+            (root / supervisor / "notes").mkdir()
+            with service.db.transaction() as con:
+                con.execute("UPDATE members SET session_ref='legacy' WHERE id=?", (supervisor,))
         workers = [service.member_spawn({"role": "implementer"}, factory_id=fid)["id"] for _ in range(2)]
 
-        def paths():
-            return {sid: Path(args[-1]) for sid, args in map(json.loads, log.read_text().splitlines())
+        def launches():
+            return {sid: (Path(args[-1]), Path(cwd)) for sid, args, cwd in map(json.loads, log.read_text().splitlines())
                     if args[-2] == "--member-token-file"}
 
         def session(member_id):
@@ -71,21 +90,25 @@ def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session
         scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
         await scheduler.start()
         try:
-            await eventually(lambda: all(session(mid) for mid in [supervisor, *workers]))
-            original = paths()
-            assert len(set(original.values())) == 3
+            await eventually(lambda: all(service.member_show({"id": mid}, factory_id=fid)["status"] == "idle"
+                                         for mid in [supervisor, *workers]))
+            original = launches()
+            assert len({path for path, _ in original.values()}) == 3
             for mid in [supervisor, *workers]:
-                path = original[session(mid)]
+                path, cwd = original[session(mid)]
+                assert cwd == (expected_cwd if mid == supervisor else root / mid / factory["repos"][0]["id"])
                 assert path.stat().st_mode & 0o777 == 0o600
                 assert service.execute_member(path.read_text(), "factory.context")["member_id"] == mid
-            path = original[session(supervisor)]
+            assert (root / supervisor).exists() == legacy_supervisor
+            path, _ = original[session(supervisor)]
             service.execute_member(path.read_text(), "message.send", {"to": "user", "body": "Proceed?"})
             ask = service.inbox_list({}, factory_id=fid)[0]["id"]
             with path.open() as old_file:
                 replaced = service.factory_supervisor_restart({}, factory_id=fid)["bootstrap"]["member_id"]
                 await eventually(lambda: service.member_show({"id": replaced}, factory_id=fid)["status"] == "idle")
                 assert replaced != supervisor and session(replaced) == session(supervisor)
-                assert paths()[session(replaced)] == path
+                assert launches()[session(replaced)] == (path, expected_cwd)
+                assert not (root / replaced).exists()
                 assert service.execute_member(path.read_text(), "factory.context")["member_id"] == replaced
                 with pytest.raises(ServiceError, match="revoked"):
                     service.execute_member(old_file.read(), "factory.context")
@@ -102,7 +125,7 @@ def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session
             service.member_stop({"id": supervisor}, factory_id=fid)
             fresh = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
             await eventually(lambda: session(fresh))
-            assert paths()[session(fresh)] != path
+            assert launches()[session(fresh)][0] != path
             with pytest.raises(ServiceError, match="revoked"):
                 service.execute_member(path.read_text(), "factory.context")
         finally:
@@ -362,7 +385,7 @@ def test_missing_repositories_fail_closed_and_end_run(tmp_path):
                 """,
                 (sys.executable, json.dumps([str(FIXTURE)]), json.dumps({"native_resume_verified": True})),
             )
-        member = service.member_spawn({"role": "supervisor", "harness": "fixture"}, factory_id=factory["id"])
+        member = service.member_spawn({"role": "implementer", "harness": "fixture"}, factory_id=factory["id"])
         scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
         await scheduler.start()
         await eventually(lambda: service.member_show({"id": member["id"]}, factory_id=factory["id"])["status"] == "failed")
@@ -407,7 +430,7 @@ def test_configuration_change_during_provisioning_fails_before_launch(tmp_path, 
                 """,
                 (sys.executable, json.dumps([str(FIXTURE)]), json.dumps({"native_resume_verified": True})),
             )
-        member = service.member_spawn({"role": "supervisor", "harness": "fixture"}, factory_id=factory["id"])
+        member = service.member_spawn({"role": "implementer", "harness": "fixture"}, factory_id=factory["id"])
         scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
         await scheduler.start()
         assert await asyncio.to_thread(entered.wait, 10)
@@ -596,6 +619,7 @@ def test_scheduler_reconnects_without_duplicating_ambiguous_prompt(tmp_path, mon
 
             monkeypatch.setattr(scheduler_module.ACPClient, 'prompt', close_before_write)
         if method == 'session/load':
+            scheduler_module.provision_worktrees(factory['worktree_root'], mid, factory['repos'])
             with service.db.transaction() as con:
                 con.execute("UPDATE members SET session_ref='mock-session' WHERE id=?", (mid,))
         scheduler = Scheduler(service.db, mcp_command='xpedtr', poll_interval=0.01)
@@ -650,6 +674,7 @@ else:
                 ('fixture',?,?,'[]','[]','{"native_resume_verified":true}','{}',0,1,1,'now','now')""", (kind, str(adapter)))
         factory = service.factory_create({'name': 'retry', 'repos': [str(root)], 'worktree_root': str(tmp_path / 'wt')})
         mid = factory['bootstrap']['member_id']
+        scheduler_module.provision_worktrees(factory['worktree_root'], mid, factory['repos'])
         with service.db.transaction() as con:
             con.execute("UPDATE members SET session_ref='saved' WHERE id=?", (mid,))
         scheduler = Scheduler(service.db, mcp_command='xpedtr', poll_interval=.02)

@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS members (
     harness_id TEXT REFERENCES harnesses(id),
     session_ref TEXT,
     native_session_ref TEXT,
+    session_cwd TEXT,
     status TEXT NOT NULL CHECK (status IN ('starting', 'idle', 'busy', 'blocked', 'stopped', 'failed')),
     current_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
     spawned_by TEXT REFERENCES members(id) ON DELETE SET NULL,

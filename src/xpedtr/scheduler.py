@@ -30,7 +30,7 @@ from .service import Service, can_reply_to_chat
 from .supervision import next_review
 from .transcript import Transcript
 from .policy import evaluate_model
-from .worktrees import Workspace, WorktreeError, commit_metadata_roots, provision_worktrees
+from .worktrees import Workspace, WorktreeError, commit_metadata_roots, provision_worktrees, resolve_worktree_root
 
 
 PermissionHandler = Callable[[str, dict[str, Any]], Awaitable[str | None]]
@@ -397,6 +397,8 @@ class Scheduler:
                     raise ModelPolicyError(decision.reason)
             member["cwd"] = str(workspace.cwd)
             member["repositories"] = {key: str(path) for key, path in workspace.repositories.items()}
+            if member["role_name"] == "supervisor":
+                connection.execute("UPDATE members SET session_cwd=? WHERE id=?", (member["cwd"], member_id))
             open_run = connection.execute(
                 "SELECT id FROM runs WHERE member_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
                 (member_id,),
@@ -816,7 +818,7 @@ class Scheduler:
             if not startup.enter_context(turn_admission(self.db.path.parent)):
                 return
             with self.db.connect() as connection:
-                role = connection.execute("""SELECT r.name,r.source, EXISTS (SELECT 1 FROM events e WHERE
+                role = connection.execute("""SELECT r.name,r.source,m.session_ref, EXISTS (SELECT 1 FROM events e WHERE
                     e.factory_id=m.factory_id AND e.member_id=m.id AND e.actor='monitor' AND e.type='member.spawn_requested') AS scheduled
                     FROM members m JOIN roles r ON r.id=m.role_id WHERE m.id=?""", (member_id,)).fetchone()
                 if role and role['name'] == 'investigator' and role['source'] == 'monitor':
@@ -829,14 +831,30 @@ class Scheduler:
             config = self._workspace_config(member_id, incident)
             if config is None:
                 return
-            provisioning = asyncio.create_task(
-                asyncio.to_thread(provision_worktrees, config[1], member_id, config[2])
-            )
-            try:
-                workspace = await asyncio.shield(provisioning)
-            except asyncio.CancelledError:
-                await asyncio.gather(provisioning, return_exceptions=True)
-                raise
+            if role and role["name"] == "supervisor":
+                if role["session_ref"]:
+                    saved_cwd = self.service._member_cwd(
+                        {"id": member_id, "factory_id": config[0], "role_name": "supervisor"}
+                    )
+                    if not saved_cwd or not Path(saved_cwd).is_dir():
+                        raise WorktreeError("cannot recover the supervisor session's original directory")
+                    cwd = Path(saved_cwd)
+                else:
+                    cwd = resolve_worktree_root(config[1])
+                    try:
+                        cwd.mkdir(parents=True, exist_ok=True)
+                    except OSError as error:
+                        raise WorktreeError(f"cannot create factory worktree root: {cwd}") from error
+                workspace = Workspace(cwd=cwd, repositories={})
+            else:
+                provisioning = asyncio.create_task(
+                    asyncio.to_thread(provision_worktrees, config[1], member_id, config[2])
+                )
+                try:
+                    workspace = await asyncio.shield(provisioning)
+                except asyncio.CancelledError:
+                    await asyncio.gather(provisioning, return_exceptions=True)
+                    raise
             if incident and not investigator.is_source_available(str(workspace.cwd)):
                 raise WorktreeError('Committed investigator workspace is not an Xpedtr checkout.')
             started = self._begin(member_id, config, workspace, incident)

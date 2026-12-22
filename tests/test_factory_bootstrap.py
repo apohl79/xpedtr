@@ -24,7 +24,9 @@ def wait_for(predicate):
 def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, tmp_path):
     env, start = daemon
     process, _ = start()
-    factory = command(env, "factory", "create", "bootstrap", "--budget-usd", "1")
+    root = tmp_path / "worktrees"
+    root.touch()
+    factory = command(env, "factory", "create", "bootstrap", "--budget-usd", "1", "--worktree-root", str(root))
     assert factory["bootstrap"]["status"] == "pending"
     assert "verified native continuation" in factory["bootstrap"]["reason"]
     command(env, "factory", "pause")
@@ -66,17 +68,9 @@ def test_daemon_bootstrap_pending_repair_restart_and_prelaunch_failure(daemon, t
     member_id = queued["member_id"]
     failed = wait_for(lambda: (b := command(env, "factory", "show")["bootstrap"])["status"]
                       == "failed_prelaunch" and b)
-    assert "no repositories" in failed["reason"]
+    assert "cannot create factory worktree root" in failed["reason"]
 
-    source_repo = tmp_path / "repo"
-    source_repo.mkdir()
-    subprocess.run(["git", "-C", str(source_repo), "init", "-b", "main"], check=True, capture_output=True)
-    (source_repo / "file").write_text("fixture")
-    subprocess.run(["git", "-C", str(source_repo), "add", "file"], check=True)
-    subprocess.run(["git", "-C", str(source_repo), "-c", "user.name=Test",
-                    "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-                    "commit", "-m", "fixture"], check=True, capture_output=True)
-    command(env, "repo", "add", str(source_repo))
+    root.unlink()
     retried = command(env, "factory", "bootstrap-retry")["bootstrap"]
     assert retried["member_id"] == member_id
     wait_for(lambda: command(env, "member", "show", member_id)["session_ref"])
