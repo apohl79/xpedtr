@@ -323,27 +323,81 @@ def test_parked_worker_releases_slot_and_resumes_original_session(dispatch, tmp_
     assert any(e['member_id'] == worker and 'resume' in e['data']['reason'] for e in cli('events', '--type', 'member.failed'))
 
 
-def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp_path):
-    cli, _, prompts, wait, db, *_ = dispatch
+@pytest.mark.parametrize("prolonged, restart, busy_recovery", [
+    (False, False, False), (True, False, False), (True, True, False), (False, False, True),
+])
+def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp_path, prolonged, restart, busy_recovery):
+    cli, _, prompts, wait, db, process, start = dispatch
+    outage = tmp_path / 'mcp-outage'
     fixture = tmp_path / 'lost_board.py'
-    fixture.write_text(FIXTURE.read_text().replace('        pending = message', '''        pending = message
+    source_code = FIXTURE.read_text().replace(
+        '            check_board(servers[0], message["params"]["prompt"][0]["text"])',
+        f'            if not Path({str(outage)!r}).exists():\n'
+        '                check_board(servers[0], message["params"]["prompt"][0]["text"])',
+    ).replace('        pending = message', '''        pending = message
         if pending['params']['prompt'][0]['text'].startswith('Triage the intake backlog'):
             send({'method': 'session/update', 'params': {'sessionId': session, 'update': {
                 'sessionUpdate': 'tool_call_update', 'title': 'xpedtr: task.list',
-                'status': 'failed', 'rawOutput': {'message': 'connection lost'}}}})'''))
+            'status': 'failed', 'rawOutput': {'message': 'connection lost'}}}})''')
+    if busy_recovery:
+        fixture = tmp_path / 'xkodr-acp'
+        refusal = tmp_path / 'busy-recovery'
+        refusal.touch()
+        source_code = f'#!{sys.executable}\n' + source_code.replace(
+            '"agentCapabilities": {',
+            '"agentCapabilities": {"_meta":{"xkodr/sessionIdentity":{"appServer":{"userAgent":"fixture/2.11.0"}}},',
+        ).replace('    elif method == "session/prompt":', f'''    elif method == "session/prompt":
+        if message["params"]["prompt"][0]["text"].startswith("Xpedtr event: MCP restored.") and Path({str(refusal)!r}).exists():
+            Path({str(refusal)!r}).unlink()
+            send({{"id": message["id"], "error": {{"code": -32000, "message":
+                "the Xkodr thread has an active turn started elsewhere; wait for it to finish before prompting"}}}})
+            continue''')
+    fixture.write_text(source_code)
+    if busy_recovery:
+        fixture.chmod(0o755)
     with db.transaction() as con:
-        con.execute("UPDATE harnesses SET args_json=? WHERE id='fixture'", (json.dumps([str(fixture)]),))
+        con.execute("UPDATE harnesses SET command=?,args_json=? WHERE id='fixture'",
+                    (str(fixture), '[]') if busy_recovery else (sys.executable, json.dumps([str(fixture)])))
     source = make_repository(tmp_path / 'source')
     factory = cli('factory', 'create', 'lost-board', '--repo', str(source), '--worktree-root', str(tmp_path / 'trees'))
     mid = factory['bootstrap']['member_id']
+    wait(lambda: cli('member', 'show', mid)['status'] == 'idle')
+    credential = db.path.parent / 'mcp-tokens' / 'members' / mid
+    token = credential.read_bytes()
+    if prolonged:
+        outage.touch()
     cli('task', 'create', '--title', 'Check recovery', '--acceptance', 'No replay')
-    wait(lambda: any(p.startswith('Xpedtr event: MCP restored.') for p in prompts()), timeout=25)
+    if prolonged:
+        wait(lambda: len(cli('events', '--type', 'mcp.failed')) >= 5, timeout=33)
+        wait(lambda: cli('member', 'show', mid)['status'] == 'idle' or cli('member', 'show', mid)['status'] == 'failed')
+        assert cli('member', 'show', mid)['status'] == 'idle'
+        assert credential.read_bytes() == token
+        queued = cli('message', 'send', '--to', mid, '--body', 'Hold until MCP is verified')
+        with db.connect() as con:
+            assert con.execute('SELECT delivered_at FROM messages WHERE id=?', (queued['id'],)).fetchone()[0] is None
+        if restart:
+            process.terminate()
+            process.communicate(timeout=10)
+            start()
+            wait(lambda: len(cli('events', '--type', 'mcp.failed')) >= 6)
+            assert not any('Hold until MCP is verified' in p for p in prompts())
+            token = credential.read_bytes()
+        outage.unlink()
+    wait(lambda: any(p.startswith('Xpedtr event: MCP restored.') for p in prompts()), timeout=45)
+    if prolonged:
+        wait(lambda: any('Hold until MCP is verified' in p for p in prompts()))
+    assert credential.read_bytes() == token
     assert sum(p.startswith('Triage the intake backlog') for p in prompts()) == 1
+    assert sum(p.startswith('Xpedtr event: MCP restored.') for p in prompts()) == 1
     with db.connect() as con:
-        assert [r[0] for r in con.execute("SELECT type FROM events WHERE member_id=? AND type LIKE 'mcp.%' ORDER BY id",
-                                         (mid,))] == ['mcp.verified', 'mcp.failed', 'mcp.verified']
-        assert con.execute("""SELECT 1 FROM inbox_items WHERE json_extract(details_json,'$.incident')='mcp_failure'
-                              AND json_extract(details_json,'$.member_id')=?""", (mid,)).fetchone()
+        events = [r[0] for r in con.execute("""SELECT type FROM events WHERE member_id=?
+            AND type IN ('mcp.verified','mcp.failed') ORDER BY id""", (mid,))]
+        assert events[0] == events[-1] == 'mcp.verified'
+        assert set(events[1:-1]) == {'mcp.failed'}
+        assert len(events[1:-1]) >= (6 if restart else 5 if prolonged else 1)
+        assert con.execute("SELECT count(*) FROM events WHERE member_id=? AND type='mcp.reconciliation_started'", (mid,)).fetchone()[0] == (2 if busy_recovery else 1)
+        assert con.execute("""SELECT count(*) FROM inbox_items WHERE json_extract(details_json,'$.incident')='mcp_failure'
+                              AND json_extract(details_json,'$.member_id')=?""", (mid,)).fetchone()[0] == 1
 
 
 def test_monitor_recovers_saved_lead_and_delivers_pending_handoff(dispatch, tmp_path):

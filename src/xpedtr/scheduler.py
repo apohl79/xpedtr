@@ -62,7 +62,12 @@ class ModelPolicyError(RuntimeError):
     pass
 
 
+class MCPUnavailable(ACPError):
+    pass
+
+
 _RECONNECT_DELAYS = (1, 5, 15)
+_MCP_RECHECK_DELAYS = (1, 5, 15, 30, 60)
 _ACTIVE_TURN_DELAYS = (1, 5, 15, 30, 60, 120, 240)
 _ACTIVE_TURN_REFUSALS = {
     "the Xkodr thread has an active turn; wait for it to finish before prompting",
@@ -778,7 +783,7 @@ class Scheduler:
                 turn.cancel()
             await asyncio.gather(turn, stop, return_exceptions=True)
 
-    def _finish_item(self, member: dict[str, Any], kind: str, item_id: str) -> None:
+    def _finish_item(self, member: dict[str, Any], kind: str, item_id: str, *, reconcile_mcp=False) -> None:
         with self.db.transaction() as connection:
             if kind == "message":
                 result = connection.execute(
@@ -810,6 +815,8 @@ class Scheduler:
                 self._event(connection, member, "scheduler.intake_reviewed", {"through_event_id": int(item_id)})
             else:
                 self._event(connection, member, "scheduler.prompt_completed", {"event_id": int(item_id)})
+            if reconcile_mcp and mcp_readiness.needs_check(connection, member["id"]):
+                self._event(connection, member, "mcp.reconciliation_pending", {})
 
         member["review_next"] = kind != "factory_review"
 
@@ -1014,7 +1021,7 @@ class Scheduler:
                 finally:
                     self.probes.pop(key, None)
 
-            async def connect():
+            async def connect(*, recovering_board=False):
                 nonlocal session_ref, episode
                 transport_only = False
                 for attempt in range(len(_RECONNECT_DELAYS) + 1):
@@ -1042,9 +1049,21 @@ class Scheduler:
                                 await check_board()
                             except Exception as error:
                                 episode = mcp_readiness.report(self.service, member_id, f"Readiness failed: {type(error).__name__}")
+                                if recovering_board:
+                                    raise MCPUnavailable("MCP readiness check failed") from error
                                 raise ACPError("MCP readiness check failed") from error
                         return opened
                     except Exception as error:
+                        if recovering_board and isinstance(error, MCPUnavailable):
+                            raise
+                        if recovering_board and (
+                            _connection_error(error)
+                            or isinstance(error, ACPRequestError) and error.code == -32000
+                            and Path(member["command"]).name == "xkodr-acp"
+                            and error.message == "the thread did not start the requested MCP servers"
+                        ):
+                            episode = mcp_readiness.report(self.service, member_id, "MCP reconnect unavailable")
+                            raise MCPUnavailable("MCP reconnect unavailable") from error
                         mcp_error = "mcp" in str(error).lower()
                         if mcp_error and verify and not str(error).startswith("MCP readiness"):
                             episode = mcp_readiness.report(self.service, member_id, "Harness failed to start MCP")
@@ -1089,7 +1108,16 @@ class Scheduler:
             if verify or (isinstance(client, CLIHarness) and not member["session_ref"]):
                 await reserve_turn()
                 opening_status = "busy"
-            session = await connect()
+            with self.db.connect() as con:
+                resume_degraded = verify and session_ref and mcp_readiness.needs_check(con, member_id) and con.execute(
+                    "SELECT 1 FROM events WHERE member_id=? AND type='mcp.verified'", (member_id,),
+                ).fetchone()
+            connected = True
+            try:
+                session = await connect(recovering_board=bool(resume_degraded))
+            except MCPUnavailable:
+                session = session_ref
+                connected = False
             if session is None:
                 raise ACPError('Reconnected, but session creation was not confirmed. Inspect the harness before retrying.')
             session_ref = session
@@ -1112,21 +1140,22 @@ class Scheduler:
                     "UPDATE runs SET transcript_ref = ? WHERE id = ? AND member_id = ? AND ended_at IS NULL",
                     (session, member["run_id"], member_id),
                 )
-                self._event(connection, member, "member.started", {"session_ref": session})
+                if connected:
+                    self._event(connection, member, "member.started", {"session_ref": session})
             active_session = session
             if transcript is not None:
                 transcript.activate(session)
             if session in pending_usage:
                 save_usage(session, pending_usage[session])
             pending_usage.clear()
-            async def reconnect(error, delay):
+            async def reconnect(error, delay, *, recovering_board=False):
                 if incident:
                     incident.capturing = False
                 idle = verify and self._set_status(member_id, 'starting', ('idle',))
                 await replace_connection(error, delay)
                 if idle:
                     await reserve_turn()
-                await connect()
+                await connect(recovering_board=recovering_board)
                 if idle:
                     self._set_status(member_id, 'idle', ('busy',))
                 if transcript is not None:
@@ -1199,8 +1228,13 @@ class Scheduler:
             startup.close()
             idle_disconnects = 0
             healthy_since = time.monotonic()
+            board_retry_at = 0.0
+            board_rejections = 0
             while True:
-                if isinstance(client, ACPClient) and (client.read_error or client.process and client.process.returncode is not None):
+                with self.db.connect() as con:
+                    board_degraded = verify and mcp_readiness.needs_check(con, member_id)
+                    reconcile_board = verify and mcp_readiness.needs_reconciliation(con, member_id)
+                if not board_degraded and isinstance(client, ACPClient) and (client.read_error or client.process and client.process.returncode is not None):
                     error = ACPError(client.model_error or client.read_error or "ACP process exited")
                     if not _connection_error(error):
                         raise error
@@ -1222,16 +1256,43 @@ class Scheduler:
                 if row is None or row["status"] in {"stopped", "failed"} or row["factory_status"] == "archived":
                     return
                 if row["factory_status"] == "active" and row["status"] == "idle" and time.monotonic() >= retry_at:
-                    if verify:
-                        with self.db.connect() as con:
-                            fault = mcp_readiness.needs_check(con, member_id)
-                        if fault:
+                    if board_degraded:
+                        if time.monotonic() >= board_retry_at:
                             with turn_admission(self.db.path.parent) as admitted:
-                                if admitted:
-                                    await reconnect(ACPError('MCP verification lost'), 1)
+                                if admitted and self._set_status(member_id, "busy", ("idle",)):
+                                    try:
+                                        await reconnect(ACPError('MCP verification lost'), 0, recovering_board=True)
+                                    except MCPUnavailable:
+                                        board_retry_at = time.monotonic() + _MCP_RECHECK_DELAYS[board_rejections]
+                                        board_rejections = min(board_rejections + 1, len(_MCP_RECHECK_DELAYS) - 1)
+                                    else:
+                                        board_rejections = 0
+                                    self._set_status(member_id, 'idle', ('busy',))
+                        await asyncio.sleep(self.poll_interval)
+                        continue
+                    if reconcile_board:
+                        with turn_admission(self.db.path.parent) as admitted:
+                            if admitted and self._set_status(member_id, "busy", ("idle",)):
+                                with self.db.transaction() as con:
+                                    self._event(con, member, "mcp.reconciliation_started", {})
+                                work_in_flight = True
+                                reconciled = await send_prompt(
+                                    'Xpedtr event: MCP restored. Check the preceding work turn against current '
+                                    'board state and reconcile anything still outstanding within your role. '
+                                    'Do not replay completed or uncertain actions. Record any remaining blocker.',
+                                    queued_work=True,
+                                )
+                                if reconciled is None:
+                                    with self.db.transaction() as con:
+                                        self._event(con, member, "mcp.reconciliation_pending", {})
+                                elif not reconciled:
+                                    return
                                 else:
-                                    await asyncio.sleep(self.poll_interval)
-                            continue
+                                    busy_rejections = 0
+                                work_in_flight = False
+                                self._set_status(member_id, 'idle', ('busy',))
+                        await asyncio.sleep(self.poll_interval)
+                        continue
                     item = self._next(member)
                     if item:
                         with turn_admission(self.db.path.parent) as admitted:
@@ -1250,22 +1311,8 @@ class Scheduler:
                                 if transcript is not None:
                                     transcript.boundary()
                                     transcript.flush()
-                                if verify:
-                                    with self.db.connect() as con:
-                                        fault = mcp_readiness.needs_check(con, member_id)
-                                    if fault:
-                                        await reconnect(ACPError('MCP verification lost'), _RECONNECT_DELAYS[0])
-                                        if not await send_prompt(
-                                            'Xpedtr event: MCP restored. Check the preceding work turn against current '
-                                            'board state and reconcile anything still outstanding within your role. '
-                                            'Do not replay completed or uncertain actions. Record any remaining blocker.'
-                                        ):
-                                            return
-                                        with self.db.connect() as con:
-                                            if mcp_readiness.needs_check(con, member_id):
-                                                raise ACPError('MCP recovery failed; inspect before replay.')
                                 busy_rejections = 0
-                                self._finish_item(member, item[0], item[1])
+                                self._finish_item(member, item[0], item[1], reconcile_mcp=verify)
                                 work_in_flight = False
                                 self._set_status(member_id, "idle", ("busy",))
                                 continue

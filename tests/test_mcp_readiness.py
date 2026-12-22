@@ -108,7 +108,15 @@ def test_runtime_failure_survives_recovery_and_next_failure_queues_again(factory
     assert len(events(service, 'health.investigation_queued')) == 1
     with service.db.transaction() as con:
         con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation','running') WHERE id=?", (first,))
-    assert mcp_readiness.report(service, mid, reason) != first
+    second = mcp_readiness.report(service, mid, reason)
+    assert second != first
+    for state in ('running', 'complete'):
+        with service.db.transaction() as con:
+            con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.investigation',?) WHERE id=?", (state, second))
+        assert mcp_readiness.report(service, mid, reason) == second
+    with service.db.transaction() as con:
+        service._event(con, fid, 'scheduler', 'mcp.verified', member_id=mid)
+    assert mcp_readiness.report(service, mid, reason) not in (first, second)
 
 
 def test_bridge_failure_before_daemon_is_reachable(factory, tmp_path):

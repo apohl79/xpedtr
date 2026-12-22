@@ -50,7 +50,7 @@ def digest(token):
 
 
 def report(service, member_id, reason):
-    """Keep every observed fault, coalescing only while a diagnosis is pending."""
+    """Keep every observed fault, with one diagnosis per unverified connection episode."""
     with service.db.transaction() as con:
         row = con.execute('''SELECT m.factory_id, r.name, r.source FROM members m JOIN roles r ON r.id=m.role_id
                              WHERE m.id=?''', (member_id,)).fetchone()
@@ -61,11 +61,14 @@ def report(service, member_id, reason):
         if row['name'] == 'investigator' and row['source'] == 'monitor':
             return
         event = con.execute('SELECT last_insert_rowid()').fetchone()[0]
-        pending = con.execute('''SELECT id FROM inbox_items WHERE factory_id=? AND kind='operator.alert'
+        pending = con.execute('''SELECT i.id FROM inbox_items i WHERE i.factory_id=? AND kind='operator.alert'
             AND json_extract(details_json,'$.incident')='mcp_failure' AND json_extract(details_json,'$.member_id')=?
             AND status='open' AND json_extract(details_json,'$.terminal_event') IS NULL
-            AND json_extract(details_json,'$.investigation') IN ('pending','deferred','queued','retry_requested')
-            ORDER BY rowid DESC LIMIT 1''', (factory, member_id)).fetchone()
+            AND EXISTS (SELECT 1 FROM events opened WHERE opened.factory_id=i.factory_id AND opened.type='health.opened'
+                AND json_extract(opened.data_json,'$.inbox_id')=i.id AND opened.id > COALESCE(
+                    (SELECT max(verified.id) FROM events verified WHERE verified.member_id=?
+                     AND verified.type='mcp.verified'), 0))
+            ORDER BY i.rowid DESC LIMIT 1''', (factory, member_id, member_id)).fetchone()
         if pending:
             con.execute("""UPDATE inbox_items SET details_json=json_set(details_json,'$.failure_reason',?) WHERE id=?""",
                         (f'{reason}. Inspect mcp.failed events through {event}.', pending[0]))
@@ -79,6 +82,13 @@ def needs_check(con, member_id):
     row = con.execute("""SELECT type FROM events WHERE member_id=?
         AND type IN ('mcp.verified','mcp.failed') ORDER BY id DESC LIMIT 1""", (member_id,)).fetchone()
     return row and row[0] == 'mcp.failed'
+
+
+def needs_reconciliation(con, member_id):
+    row = con.execute("""SELECT type FROM events WHERE member_id=?
+        AND type IN ('mcp.reconciliation_pending','mcp.reconciliation_started') ORDER BY id DESC LIMIT 1""",
+        (member_id,)).fetchone()
+    return row and row[0] == 'mcp.reconciliation_pending'
 
 
 def tool_failure(update):
