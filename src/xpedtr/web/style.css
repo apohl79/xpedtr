@@ -50,11 +50,13 @@ main { min-width:0; padding:28px 36px 56px; }
 .topbar > div:first-child { min-width:0; overflow-wrap:anywhere; }
 .eyebrow { font-size:10px; color:var(--accent-2); font-weight:750; letter-spacing:.14em; margin-bottom:5px; }
 #factory-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+#tabs { gap:0; }
 nav { display:flex; gap:4px; overflow-x:auto; margin:20px 0 24px; border-bottom:1px solid var(--line); }
 nav:empty { display:none; }
 .topbar:has(+ nav:empty) { margin-bottom:24px; }
 nav button { white-space:nowrap; background:transparent; color:var(--muted); padding:10px 12px; border:0; border-radius:0; border-bottom:3px solid transparent; }
 nav button:hover { color:var(--text); transform:none; background:var(--raised); }
+#tabs button { transition:color .12s; }
 nav button.active { color:var(--accent); border-bottom-color:currentColor; }
 nav button:focus-visible { outline-offset:-3px; }
 .badge { background:var(--raised); color:var(--accent); border-radius:12px; padding:1px 7px; font-size:12px; margin-left:6px; }
@@ -200,6 +202,7 @@ details.instructions > div { white-space:pre-wrap; margin-top:10px; padding:12px
   .role-config { grid-column:2; text-align:left; }
   .role-body { padding:12px; }
 }
+.inbox-folders { margin:0 0 8px; }
 .queue,.setting-list { border-block:1px solid var(--line); }
 .queue .card,.timeline .card { background:transparent; margin:0; border:0; box-shadow:none; border-radius:0; padding:16px 0; }
 .queue .card + .card,.setting-row + .setting-row { border-top:1px solid var(--line); }
