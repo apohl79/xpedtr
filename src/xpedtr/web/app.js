@@ -342,16 +342,31 @@ async function renderConversations() {
   const pageKey = JSON.stringify([selected?.id, before]);
   const samePage = content.dataset.page === pageKey;
   const focus = content.contains(document.activeElement) ? document.activeElement : null;
-  content.innerHTML = html;
+  const oldForm = content.querySelector(".conversation-composer");
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const newForm = template.content.querySelector(".conversation-composer");
+  // Keep the live composer node so a refresh never resets its focus, size or caret.
+  const kept = oldForm && newForm && oldForm.dataset.key === draftKey && !sending && !oldForm.querySelector("textarea").readOnly;
+  if (kept) {
+    for (let o = oldForm, n = newForm; o !== content; o = o.parentNode, n = n.parentNode) {
+      const siblings = [...n.parentNode.childNodes], at = siblings.indexOf(n);
+      while (o.previousSibling) o.previousSibling.remove();
+      while (o.nextSibling) o.nextSibling.remove();
+      o.before(...siblings.slice(0, at));
+      o.after(...siblings.slice(at + 1));
+    }
+  } else content.innerHTML = html;
   content.dataset.page = pageKey;
   conversation.html = html;
   const input = $("#conversation-body");
-  if (input) input.value = conversation.drafts.get(draftKey) || "";
-  if (focus?.id) {
+  if (input && !kept) input.value = conversation.drafts.get(draftKey) || "";
+  const lost = focus && !focus.isConnected;
+  if (lost && focus.id) {
     document.getElementById(focus.id)?.focus({ preventScroll: true });
     if (samePage && input && focus.id === input.id) input.setSelectionRange(focus.selectionStart, focus.selectionEnd);
   }
-  else if (focus?.dataset.action) [...content.querySelectorAll("button")].find(el => el.dataset.action === focus.dataset.action && el.dataset.id === focus.dataset.id)?.focus({ preventScroll: true });
+  else if (lost && focus.dataset.action) [...content.querySelectorAll("button")].find(el => el.dataset.action === focus.dataset.action && el.dataset.id === focus.dataset.id)?.focus({ preventScroll: true });
   const updated = content.querySelector(".conversation-scroll");
   if (updated) updated.scrollTop = samePage && !bottom ? scroll : updated.scrollHeight;
 }
