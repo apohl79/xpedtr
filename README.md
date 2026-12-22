@@ -154,8 +154,9 @@ ID and open their details. Archiving does not delete tasks or change their state
 
 Run `sh formal/check.sh` with Java 21+, Python 3.12+, `uv`, `curl` and `shasum`
 on PATH. CI runs the same command. It downloads checksum-pinned TLC, checks
-[dispatch](formal/scheduler/Scheduler.tla), [stage accountability](formal/scheduler/Accountability.tla)
-and [recovery](formal/scheduler/Recovery.tla), then runs
+[dispatch](formal/scheduler/Scheduler.tla), [stage accountability](formal/scheduler/Accountability.tla),
+[coordinator recovery](formal/scheduler/Recovery.tla), and the
+[all-member recovery target](formal/scheduler/MemberRecovery.tla), then runs
 Hypothesis traces against the Python service and the dispatch regression tests.
 No live factory or model credentials are needed.
 
@@ -210,6 +211,28 @@ uptime, eligible configuration, fair scans, advancing deadlines and returning
 turns, TLC checks repeated retry and review, queue rotation and handoff pickup
 if verification stays healthy. Review assumes an available supervisor; ordinary traffic cannot take two consecutive turns once review has priority. The model
 does not assume consent, successful probes, reassignment or eventual repair.
+
+`MemberRecovery` checks the **target protocol**, not current service conformance.
+Two slots represent members of any role, with independent failures and recovery
+dependencies. A failure queues recovery. A restart preserves the queue and puts
+interrupted attempts back in it. Recovery resumes a saved session or replaces a
+lost one, then requires a successful readiness probe before the slot can take
+work. An uncertain handoff stays quarantined without blocking member recovery.
+The model does not require an investigator, a patch, or an operator action.
+
+- `NoPermanentFailure`: once the factory stays up and a member's dependencies
+  stay usable, every failure of that member eventually leads back to `ready`,
+  even if the other member stays down. TLC assumes fair launch and probe steps
+  per member. Availability abstracts the ability to launch and pass an
+  authenticated probe, including capacity and valid credentials. The model
+  does not guarantee recovery during a permanent outage or intentional stop.
+- To check that the property catches a stuck member, in a disposable copy
+  add `/\ m # "b"` to `Launch`. TLC should find a `NoPermanentFailure`
+  counterexample where dependencies recover but member `b` stays queued.
+- The Python trace still covers only existing coordinator behavior. The service
+  does not yet implement this protocol for failed workers, lost sessions, or
+  handoffs with an unknown outcome. A green TLC run is not proof that the
+  running service recovers those members.
 
 For incident review, include the failing trace, the matching service behavior
 and any proposed model or assumption change. Changes under `formal/` require

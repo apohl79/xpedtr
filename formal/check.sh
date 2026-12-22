@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
-models="Scheduler Accountability Recovery"
+models="Scheduler Accountability Recovery MemberRecovery"
 cleanup() {
     rm -f "$work/tla2tools.jar"
     for model in $models; do
