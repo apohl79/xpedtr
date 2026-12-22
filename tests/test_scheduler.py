@@ -193,6 +193,76 @@ def test_multi_repo_member_launch_and_resume_directory(tmp_path, role, legacy):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("placed", [True, False])
+def test_worker_with_single_repo_task_launches_inside_its_own_worktree_of_that_repo(tmp_path, monkeypatch, placed):
+    repos = [make_repository(tmp_path / name) for name in ("source-a", "source-b")]
+    root = tmp_path / "trees"
+    log = tmp_path / "launches"
+    fixture = tmp_path / "fixture.py"
+    fixture.write_text(FIXTURE.read_text().replace(
+        'params = message["params"]',
+        'params = message["params"]\n'
+        f'        with open({str(log)!r}, "a") as out:\n'
+        '            print(json.dumps([method, params["cwd"], os.getcwd()]), file=out)',
+    ))
+    if not placed:
+        provision = scheduler_module.provision_worktrees
+        monkeypatch.setattr(scheduler_module, "provision_worktrees", lambda *args: scheduler_module.Workspace(
+            cwd=provision(*args).cwd, repositories={"other": root, "another": root}))
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        with service.db.transaction() as con:
+            con.execute(
+                """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at,
+                    native_resume_template)
+                    VALUES ('fixture', 'acp', ?, ?, '[]', '{"native_resume_verified":true}',
+                            '{}', 0, 1, 1, 'now', 'now', 'fixture resume {session_id}')""",
+                (sys.executable, json.dumps([str(fixture)])),
+            )
+        factory = service.execute("factory.create", {
+            "name": "alpha", "worktree_root": str(root), "repos": list(map(str, repos)),
+            "bootstrap_supervisor": False,
+        })
+        fid = factory["id"]
+        repo = factory["repos"][1]["id"]
+        task = service.execute("task.create", {"title": "One repository", "repo_ids": [repo], "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
+        service.task_transition({"id": task, "to": "ready"}, factory_id=fid)
+        mid = service.execute("member.spawn", {"role": "implementer", "harness": "fixture", "task": task}, factory_id=fid)["id"]
+        expected = str(root / mid / repo)
+
+        async def open_member(method, event="member.started"):
+            seen = len(service.events({"type": event}, factory_id=fid))
+            scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+            await scheduler.start()
+            try:
+                await eventually(lambda: len(service.events({"type": event}, factory_id=fid)) > seen)
+                if event == "member.started":
+                    await eventually(lambda: service.member_show({"id": mid}, factory_id=fid)["status"] == "idle")
+            finally:
+                await scheduler.close()
+            if event == "member.failed":
+                return
+            assert json.loads(log.read_text().splitlines()[-1]) == [method, expected, expected], log.read_text()
+            assert service.member_open({"id": mid}, factory_id=fid)["cwd"] == expected
+
+        if not placed:
+            await open_member("session/new", "member.failed")
+            assert not log.exists()
+            assert "isolated worktree" in service.events({"type": "member.failed"}, factory_id=fid)[-1]["data"]["reason"]
+            return
+        await open_member("session/new")
+        assert subprocess.run(["git", "-C", expected, "rev-parse", "--show-toplevel"], check=True,
+                              capture_output=True, text=True).stdout.strip() == expected
+        new_root = tmp_path / "new-root"
+        service.factory_update({"patch": {"worktree_root": str(new_root)}}, factory_id=fid)
+        await open_member("session/load")
+        assert not new_root.exists() and not (Path(expected) / mid).exists()
+
+    asyncio.run(scenario())
+
+
 def test_host_cap_limits_turns_across_factories_without_blocking_supervisor_restart(tmp_path, monkeypatch):
     repo = make_repository(tmp_path / "source")
     log = tmp_path / "acp.log"
