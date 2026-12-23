@@ -134,7 +134,8 @@ def test_token_files_isolate_workers_and_follow_only_the_same_supervisor_session
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(("role", "legacy"), [("team-lead", False), ("implementer", False), ("team-lead", True)])
+@pytest.mark.parametrize(("role", "legacy"), [("team-lead", False), ("implementer", False), ("reviewer", False),
+                                              ("verifier", False), ("team-lead", True)])
 def test_multi_repo_member_launch_and_resume_directory(tmp_path, role, legacy):
     repos = [make_repository(tmp_path / name) for name in ("source-a", "source-b")]
     root = tmp_path / "trees"
@@ -164,7 +165,7 @@ def test_multi_repo_member_launch_and_resume_directory(tmp_path, role, legacy):
         })
         fid = factory["id"]
         mid = service.execute("member.spawn", {"role": role, "harness": "fixture"}, factory_id=fid)["id"]
-        expected = root / mid if legacy else root
+        expected = root / mid if legacy or role != "team-lead" else root
         if legacy:
             scheduler_module.provision_worktrees(root, mid, factory["repos"])
             with service.db.transaction() as con:
@@ -176,6 +177,7 @@ def test_multi_repo_member_launch_and_resume_directory(tmp_path, role, legacy):
             await scheduler.start()
             try:
                 await eventually(lambda: len(service.events({"type": "member.started"}, factory_id=fid)) > starts)
+                await eventually(lambda: service.member_show({"id": mid}, factory_id=fid)["status"] == "idle")
                 assert json.loads(log.read_text().splitlines()[-1]) == [method, str(expected), str(expected)]
                 assert service.member_open({"id": mid}, factory_id=fid)["cwd"] == str(expected)
             finally:
@@ -259,6 +261,80 @@ def test_worker_with_single_repo_task_launches_inside_its_own_worktree_of_that_r
         service.factory_update({"patch": {"worktree_root": str(new_root)}}, factory_id=fid)
         await open_member("session/load")
         assert not new_root.exists() and not (Path(expected) / mid).exists()
+
+    asyncio.run(scenario())
+
+
+def test_workers_on_a_multi_repo_card_each_launch_in_their_own_directory_never_the_factory_root(tmp_path, monkeypatch):
+    repos = [make_repository(tmp_path / name) for name in ("source-a", "source-b")]
+    root = tmp_path / "trees"
+    log = tmp_path / "launches"
+    fixture = tmp_path / "fixture.py"
+    fixture.write_text(FIXTURE.read_text().replace(
+        'params = message["params"]',
+        'params = message["params"]\n'
+        f'        with open({str(log)!r}, "a") as out:\n'
+        '            print(json.dumps([method, params["cwd"], os.getcwd()]), file=out)',
+    ))
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        with service.db.transaction() as con:
+            con.execute(
+                """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at,
+                    native_resume_template)
+                    VALUES ('fixture', 'acp', ?, ?, '[]', '{"native_resume_verified":true}',
+                            '{}', 0, 1, 1, 'now', 'now', 'fixture resume {session_id}')""",
+                (sys.executable, json.dumps([str(fixture)])),
+            )
+        factory = service.execute("factory.create", {
+            "name": "alpha", "worktree_root": str(root), "repos": list(map(str, repos)),
+            "bootstrap_supervisor": False,
+        })
+        fid = factory["id"]
+        repo_ids = [repo["id"] for repo in factory["repos"]]
+        task = service.execute("task.create", {"title": "Assess both repositories", "repo_ids": repo_ids,
+                                               "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
+        for stage in ("ready", "plan", "implement"):
+            service.task_transition({"id": task, "to": stage}, factory_id=fid)
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+        await scheduler.start()
+        placed = {}
+        try:
+            for role, following in (("implementer", "review"), ("reviewer", "verify"), ("verifier", "integrate")):
+                mid = service.execute("member.spawn", {"role": role, "harness": "fixture", "task": task}, factory_id=fid)["id"]
+                await eventually(lambda: service.member_show({"id": mid}, factory_id=fid)["status"] == "idle")
+                own = root / mid
+                assert ["session/new", str(own), str(own)] in map(json.loads, log.read_text().splitlines())
+                assert service.member_open({"id": mid}, factory_id=fid)["cwd"] == str(own)
+                for repo in repo_ids:
+                    assert subprocess.run(["git", "-C", str(own / repo), "rev-parse", "--show-toplevel"], check=True,
+                                          capture_output=True, text=True).stdout.strip() == str(own / repo)
+                placed[role] = own
+                service.task_transition({"id": task, "to": following, "actor_member_id": mid}, factory_id=fid)
+        finally:
+            await scheduler.close()
+        launched = [json.loads(line)[1:] for line in log.read_text().splitlines()]
+        assert len(set(placed.values())) == 3 and all([str(root)] * 2 != entry for entry in launched)
+        assert all(not path.is_relative_to(other) for path in placed.values() for other in placed.values() if path != other)
+        done = service.task_show({"id": task}, factory_id=fid)
+        assert done["stage"] == "integrate" and len({done["implementer_id"], done["reviewer_id"], done["verifier_id"]}) == 3
+
+        blocked = service.execute("member.spawn", {"role": "integrator", "harness": "fixture", "task": task}, factory_id=fid)["id"]
+        provision = scheduler_module.provision_worktrees
+        monkeypatch.setattr(scheduler_module, "provision_worktrees", lambda *args: scheduler_module.Workspace(
+            cwd=root, repositories=provision(*args).repositories))
+        failures = len(service.events({"type": "member.failed"}, factory_id=fid))
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+        await scheduler.start()
+        try:
+            await eventually(lambda: len(service.events({"type": "member.failed"}, factory_id=fid)) > failures)
+        finally:
+            await scheduler.close()
+        failed = service.events({"type": "member.failed"}, factory_id=fid)[0]
+        assert (failed["member_id"], failed["data"]["reason"]) == (blocked, "worker has no isolated directory")
+        assert len(log.read_text().splitlines()) == len(launched)
 
     asyncio.run(scenario())
 

@@ -53,6 +53,13 @@ _TOOLS = {
         "clear_member_wait": {"type": "integer", "description": "Optional blocker_plan.event_id from task.get; supply only after verifying that releasing this worker resolves the whole member wait. Omit to keep the blocker."},
         "expected_member": {**_STRING, "description": "Failed or stopped worker member id currently assigned to this task"},
     }, ["id", "expected_member"]),
+    "task.implementation.complete": ("task.implementation.complete", {
+        "id": {**_STRING, "description": "Unblocked task in Implement whose implementer was released and that has no owner; supervisor only"},
+        "child": {**_STRING, "description": "Done child of this task, with distinct implementer, reviewer and verifier, that delivered the implementation"},
+        "expected_member": {**_STRING, "description": "Member id of the last implementer released from this task"},
+        "reason": {**_STRING, "description": "Why no implementer can complete this stage; shown to the operator and recorded"},
+        "approval": {**_STRING, "description": "Approval id returned by the first call, once the operator approved it in the Inbox. Omit to file the request; nothing moves without it"},
+    }, ["id", "child", "expected_member", "reason"]),
     "task.link": ("task.link", {
         "id": {**_STRING, "description": "Task to link; coordinators only. A link is a record and never moves either task"},
         "parent_id": {**_STRING, "description": "New parent task in this factory; omit to remove the parent"},

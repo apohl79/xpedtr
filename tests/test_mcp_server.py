@@ -137,7 +137,11 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         assert (released["state"], released["stage"], released["assignee_id"]) == (
                             "in_progress", "implement", None,
                         )
-                        assert {"task.link", "evidence.reconcile"} <= tool_names
+                        assert {"task.link", "evidence.reconcile", "task.implementation.complete"} <= tool_names
+                        assert "child task not found" in await call("task.implementation.complete", {
+                            "id": recovery_task, "child": "task_missing", "expected_member": recovery_worker["id"],
+                            "reason": "no implementer can return",
+                        }, error=True)
                         assert "expected parent does not match" in await call("task.link", {
                             "id": recovery_task, "parent_id": recovery_task, "expected_parent_id": "task_stale",
                         }, error=True)

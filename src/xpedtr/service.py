@@ -101,6 +101,7 @@ MEMBER_INPUTS = {
     "member.stop": {"id"},
     "task.assignment.release": {"id", "expected_member", "clear_member_wait"},
     "task.link": {"id", "parent_id", "expected_parent_id"},
+    "task.implementation.complete": {"id", "child", "expected_member", "reason", "approval"},
     "evidence.reconcile": {"task_id", "child", "sha256", "review", "verify", "decision", "revision"},
     "member.list": set(),
     "message.send": {"to", "body", "task_id", "in_reply_to", "completion"},
@@ -323,6 +324,7 @@ class Service:
             "member.spawn": self.member_spawn,
             "member.stop": self.member_stop,
             "task.assignment.release": self.task_assignment_release,
+            "task.implementation.complete": self.task_implementation_complete,
             "member.open": self.member_open,
             "conversation.list": self.conversation_list,
             "conversation.send": self.conversation_send,
@@ -425,7 +427,7 @@ class Service:
                             if not _load(intake["acceptance_json"], []):
                                 raise ServiceError("triage requires at least one acceptance criterion")
                             allowed = True
-            if operation in {"factory.review_later", "task.assignment.release", "repo.add", "repo.remove"}:
+            if operation in {"factory.review_later", "task.assignment.release", "task.implementation.complete", "repo.add", "repo.remove"}:
                 allowed = member["role_name"] == "supervisor"
             if operation in {"task.link", "evidence.reconcile"}:
                 allowed = member["role_name"] == "supervisor" or permitted("task.link")
@@ -3450,6 +3452,140 @@ class Service:
             ).fetchone()
             return self._task_view(connection, released)
 
+    def _released_implementation(
+        self, connection: sqlite3.Connection, factory_id: str, task_id: Any, child_id: Any, expected_member: Any,
+    ) -> tuple[int, str]:
+        """Check that a finished child can stand in for a released implementer; return the release event and next stage."""
+        task = connection.execute(
+            "SELECT * FROM tasks WHERE id=? AND factory_id=?", (task_id, factory_id)
+        ).fetchone()
+        if task is None:
+            raise ServiceError(f"task not found: {task_id}")
+        if task["stage"] != "implement" or task["state"] != "in_progress":
+            raise ServiceError("task must be unblocked and in progress in the implement stage")
+        if self._open_task_question(connection, factory_id, task_id):
+            raise ServiceError("task has an open user question")
+        if task["assignee_id"] or task["implementer_id"]:
+            raise ServiceError("task has an owner; only a released implementation can be completed from a child")
+        entered = connection.execute(
+            """SELECT COALESCE(MAX(id), 0) FROM events WHERE factory_id=? AND task_id=? AND type='task.transitioned'
+               AND json_extract(data_json,'$.to')='implement'""", (factory_id, task_id),
+        ).fetchone()[0]
+        released = connection.execute(
+            """SELECT id, member_id FROM events WHERE factory_id=? AND task_id=? AND type='task.assignment_released'
+               AND id > ? AND id > COALESCE((SELECT MAX(id) FROM events WHERE factory_id=? AND task_id=?
+                                             AND type='task.claimed'), 0)
+               ORDER BY id DESC LIMIT 1""",
+            (factory_id, task_id, entered, factory_id, task_id),
+        ).fetchone()
+        if released is None or released["member_id"] != expected_member:
+            raise ServiceError("task assignment changed; expected member is not the last released implementer")
+        child = connection.execute(
+            "SELECT * FROM tasks WHERE id=? AND factory_id=? AND parent_id=?", (child_id, factory_id, task_id)
+        ).fetchone()
+        if child is None:
+            raise ServiceError(f"child task not found for this task: {child_id}")
+        owners = (child["implementer_id"], child["reviewer_id"], child["verifier_id"])
+        if child["state"] != "done" or None in owners or len(set(owners)) != 3:
+            raise ServiceError("child task must be done with distinct implementer, reviewer and verifier")
+        finished = connection.execute(
+            """SELECT COALESCE(MAX(id), 0) FROM events WHERE factory_id=? AND task_id=? AND type='task.transitioned'
+               AND json_extract(data_json,'$.to')='done'""", (factory_id, child_id),
+        ).fetchone()[0]
+        if finished <= entered:
+            raise ServiceError("child task was finished before this task last entered the implement stage")
+        if connection.execute(
+            """SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_id
+               WHERE d.task_id=? AND dependency.state<>'done' LIMIT 1""", (task_id,),
+        ).fetchone():
+            raise ServiceError("task dependency is not done")
+        following = connection.execute(
+            """SELECT next_stage.name FROM pipeline_stages current_stage JOIN pipeline_stages next_stage
+                 ON next_stage.factory_id=current_stage.factory_id AND next_stage.position=current_stage.position+1
+               WHERE current_stage.factory_id=? AND current_stage.name='implement'""", (factory_id,),
+        ).fetchone()
+        if following is None or following["name"] == "done":
+            raise ServiceError("the implement stage has no following stage to hand the task to")
+        return released["id"], following["name"]
+
+    def task_implementation_complete(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Hand a released task's implementation, delivered by a finished child, to the task's own next stage.
+
+        Without an approval this only files a request in the operator's Inbox. The task moves only when the
+        operator has approved that request for this task, child and release.
+        """
+        task_id, child_id, expected_member, reason = (data.get(key) for key in ("id", "child", "expected_member", "reason"))
+        approval = data.get("approval")
+        if not task_id or not child_id or not expected_member or not isinstance(reason, str) or not reason.strip():
+            raise ServiceError("task id, child task id, expected released member id and reason are required")
+        if not member_id:
+            raise ServiceError("permission denied: task.implementation.complete")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            supervisor = connection.execute(
+                """SELECT r.name AS role_name FROM members m JOIN roles r ON r.id=m.role_id
+                   WHERE m.id=? AND m.factory_id=?""",
+                (member_id, factory["id"]),
+            ).fetchone()
+            if supervisor is None or supervisor["role_name"] != "supervisor":
+                raise ServiceError("permission denied: task.implementation.complete")
+            release, following = self._released_implementation(connection, factory["id"], task_id, child_id, expected_member)
+            request = {"type": "task.implementation_complete", "card": task_id, "child": child_id,
+                       "released_member": expected_member, "release_event": release}
+            if approval is None:
+                for row in connection.execute(
+                    "SELECT id, details_json FROM inbox_items WHERE factory_id=? AND kind='approval' AND status='open'",
+                    (factory["id"],),
+                ):
+                    details = _load(row["details_json"], {})
+                    if all(details.get(key) == value for key, value in request.items()):
+                        return {"status": "approval_required", "approval": row["id"]}
+                item_id = _id("approval")
+                connection.execute(
+                    """INSERT INTO inbox_items(id, factory_id, kind, summary, why, details_json, created_at)
+                       VALUES (?, ?, 'approval', ?, ?, ?, ?)""",
+                    (item_id, factory["id"], f"Advance released card {task_id} from implement to {following}",
+                     f"No implementer owns this card after {expected_member} was released. The supervisor asks to hand it to "
+                     f"{following} on the strength of finished child {child_id}. The card's own {following} and later gates "
+                     f"still apply. Reason: {reason.strip()}",
+                     _dump({**request, "requested_by": member_id}), utc_now()),
+                )
+                self._event(connection, factory["id"], actor, "task.implementation_completion_requested",
+                            task_id=task_id, data={"inbox_id": item_id, "child": child_id, "released_member": expected_member})
+                return {"status": "approval_required", "approval": item_id}
+            item = connection.execute(
+                "SELECT status, details_json FROM inbox_items WHERE id=? AND factory_id=? AND kind='approval'",
+                (approval, factory["id"]),
+            ).fetchone() if isinstance(approval, str) else None
+            details = _load(item["details_json"], {}) if item else {}
+            if details.get("type") != request["type"]:
+                raise ServiceError(f"approval not found: {approval}")
+            if details.get("card") != task_id:
+                raise ServiceError("approval is for a different card")
+            if any(details.get(key) != value for key, value in request.items()):
+                raise ServiceError("approval is stale; it does not match this child and release")
+            if item["status"] != "approved":
+                raise ServiceError("the operator has not approved this request")
+            connection.execute(
+                """UPDATE tasks SET stage=?, updated_at=? WHERE id=? AND stage='implement' AND state='in_progress'
+                   AND assignee_id IS NULL AND implementer_id IS NULL""",
+                (following, utc_now(), task_id),
+            )
+            self._event(
+                connection, factory["id"], actor, "task.transitioned", task_id=task_id,
+                data={"from": "implement", "to": following, "note": reason.strip(),
+                      "implementation_from_child": child_id, "released_member": expected_member, "approval": approval},
+            )
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+
     def _member_cwd(self, member: dict[str, Any]) -> str | None:
         """Directory the native session was started in; native resume only finds it from there."""
         if member.get("role_name") == "investigator":
@@ -4029,6 +4165,17 @@ class Service:
                         {"name": details["name"], "patch": details["patch"], "scope": "installation"},
                         factory_id=factory["id"], actor=actor,
                     )
+            if row["kind"] == "approval" and details.get("type") == "task.implementation_complete":
+                if status == "answered":
+                    raise ServiceError("this request must be approved or rejected")
+                if status == "approved":
+                    try:
+                        release = self._released_implementation(
+                            connection, factory["id"], details.get("card"), details.get("child"), details.get("released_member"))[0]
+                    except ServiceError as error:
+                        raise ServiceError(f"card changed since this request; reject it and ask again ({error})") from error
+                    if release != details.get("release_event"):
+                        raise ServiceError("card changed since this request; reject it and ask again")
             answer = data.get("answer", data.get("choice"))
             connection.execute(
                 "UPDATE inbox_items SET status = ?, answer_json = ?, resolved_at = ? WHERE id = ?",

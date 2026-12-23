@@ -1045,3 +1045,168 @@ def test_coordinator_links_done_child_and_reconciles_exact_gate_evidence_without
     assert call(finisher['member_token'], 'task.transition', {'id': parent, 'to': 'done'})['state'] == 'done'
     with pytest.raises(ServiceError, match='unfinished task'):
         call(sup, 'evidence.reconcile', args(sha256=old_sha))
+
+
+def test_supervisor_completes_released_parent_implementation_only_with_operator_approval_for_that_card(service):
+    fid = assignment_factory(service)
+    service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
+    spawn = lambda role, task=None: service.member_spawn({'role': role, **({'task': task} if task else {})}, factory_id=fid)
+    supervisor, lead = spawn('supervisor'), spawn('team-lead')
+    sup, call = supervisor['member_token'], service.execute_member
+
+    def planned(title, parent=None):
+        task = service.task_create({'title': title, 'acceptance_criteria': ['ok'], 'parent_id': parent}, factory_id=fid)['id']
+        for stage in ('ready', 'plan'):
+            call(lead['member_token'], 'task.transition', {'id': task, 'to': stage})
+        return task
+
+    def implementing(task):
+        call(lead['member_token'], 'task.transition', {'id': task, 'to': 'implement'})
+        return task
+
+    def finish(task):
+        owners = {}
+        for role, following in [('implementer', 'review'), ('reviewer', 'verify'),
+                                ('verifier', 'integrate'), ('integrator', 'done')]:
+            owners[role] = spawn(role, task)
+            call(owners[role]['member_token'], 'task.transition', {'id': task, 'to': following})
+        return owners
+
+    parent = planned('assess several repositories')
+    early_task = implementing(planned('finished before the parent was implemented', parent))
+    finish(early_task)
+    implementing(parent)
+    old = spawn('implementer', parent)
+    call(old['member_token'], 'task.block', {'id': parent, 'on': 'task', 'reason': 'await the child assessment'})
+    service.member_stop({'id': old['id']}, factory_id=fid)
+    args = lambda **change: {'id': parent, 'child': child, 'expected_member': old['id'], 'reason': 'no implementer may relaunch', **change}
+    child = implementing(planned('assess one repository', parent))
+    with pytest.raises(ServiceError, match='must be unblocked'):
+        call(sup, 'task.implementation.complete', args())
+    call(lead['member_token'], 'task.unblock', {'id': parent})
+    with pytest.raises(ServiceError, match='has an owner'):
+        call(sup, 'task.implementation.complete', args())
+    call(lead['member_token'], 'task.block', {'id': parent, 'on': 'task', 'reason': 'hold'})
+    call(sup, 'task.assignment.release', {'id': parent, 'expected_member': old['id']})
+    assert service.task_show({'id': parent}, factory_id=fid)['state'] == 'blocked'
+    with pytest.raises(ServiceError, match='must be unblocked'):
+        call(sup, 'task.implementation.complete', args())
+    call(lead['member_token'], 'task.unblock', {'id': parent})
+    with pytest.raises(ServiceError, match='distinct implementer, reviewer and verifier'):
+        call(sup, 'task.implementation.complete', args())
+    owners = finish(child)
+
+    stale = planned('released before implementing')
+    early_worker = spawn('implementer', stale)
+    service.member_stop({'id': early_worker['id']}, factory_id=fid)
+    call(sup, 'task.assignment.release', {'id': stale, 'expected_member': early_worker['id']})
+    implementing(stale)
+    stale_child = implementing(planned('child of the stale release', stale))
+    finish(stale_child)
+    with pytest.raises(ServiceError, match='not the last released implementer'):
+        call(sup, 'task.implementation.complete', args(id=stale, child=stale_child, expected_member=early_worker['id']))
+
+    for token in (lead['member_token'], owners['implementer']['member_token']):
+        with pytest.raises(ServiceError, match='permission denied'):
+            call(token, 'task.implementation.complete', args())
+    with pytest.raises(ServiceError, match='permission denied'):
+        service.execute('task.implementation.complete', args(), factory_id=fid)
+    with pytest.raises(ServiceError, match='not the last released implementer'):
+        call(sup, 'task.implementation.complete', args(expected_member=owners['implementer']['id']))
+    unrelated_task = implementing(planned('not a child'))
+    finish(unrelated_task)
+    with pytest.raises(ServiceError, match='child task not found'):
+        call(sup, 'task.implementation.complete', args(child=unrelated_task))
+    with pytest.raises(ServiceError, match='finished before'):
+        call(sup, 'task.implementation.complete', args(child=early_task))
+    with pytest.raises(ServiceError, match='required'):
+        call(sup, 'task.implementation.complete', args(reason=' '))
+    other = service.factory_create({'name': 'other factory', 'bootstrap_supervisor': False})['id']
+    foreign = service.member_spawn({'role': 'supervisor'}, factory_id=other)
+    with pytest.raises(ServiceError, match='task not found'):
+        call(foreign['member_token'], 'task.implementation.complete', args())
+    with pytest.raises(ServiceError, match='bound to another task'):
+        service.task_claim({'id': parent, 'member_id': owners['implementer']['id']}, factory_id=fid)
+
+    assert not [entry for entry in service.inbox_list({'all': True}, factory_id=fid) if entry['kind'] == 'approval']
+    op, before = 'task.implementation.complete', service.task_show({'id': parent}, factory_id=fid)
+    request = call(sup, op, args())
+    assert request['status'] == 'approval_required' and call(sup, op, args()) == request
+    assert service.task_show({'id': parent}, factory_id=fid) == before
+    item = [entry for entry in service.inbox_list({}, factory_id=fid) if entry['id'] == request['approval']][0]
+    assert (item['kind'], item['status'], item['details']['card'], item['details']['child']) == ('approval', 'open', parent, child)
+    with pytest.raises(ServiceError, match='has not approved'):
+        call(sup, op, args(approval=request['approval']))
+    with pytest.raises(ServiceError, match='approval not found'):
+        call(sup, op, args(approval='approval_missing'))
+    for token in (sup, lead['member_token']):
+        with pytest.raises(ServiceError, match='not available to members'):
+            call(token, 'inbox.approve', {'id': request['approval']})
+    with pytest.raises(ServiceError, match='approved or rejected'):
+        service.inbox_answer({'id': request['approval'], 'answer': 'yes'}, factory_id=fid)
+
+    # An approval for another card, or for an earlier release of this card, does not carry over.
+    sibling = implementing(planned('second released card'))
+    sibling_worker = spawn('implementer', sibling)
+    service.member_stop({'id': sibling_worker['id']}, factory_id=fid)
+    call(sup, 'task.assignment.release', {'id': sibling, 'expected_member': sibling_worker['id']})
+    sibling_child = implementing(planned('child of the second card', sibling))
+    finish(sibling_child)
+    sibling_args = {'id': sibling, 'child': sibling_child, 'expected_member': sibling_worker['id'], 'reason': 'second card'}
+    other_card = call(sup, op, sibling_args)['approval']
+    service.inbox_approve({'id': other_card}, factory_id=fid)
+    with pytest.raises(ServiceError, match='different card'):
+        call(sup, op, args(approval=other_card))
+    rejected = service.inbox_reject({'id': request['approval']}, factory_id=fid)['id']
+    with pytest.raises(ServiceError, match='has not approved'):
+        call(sup, op, args(approval=rejected))
+    stale = call(sup, op, args())['approval']
+    assert stale != rejected
+    replacement = spawn('implementer', parent)
+    with pytest.raises(ServiceError, match='card changed since this request'):
+        service.inbox_approve({'id': stale}, factory_id=fid)
+    service.member_stop({'id': replacement['id']}, factory_id=fid)
+    call(sup, 'task.assignment.release', {'id': parent, 'expected_member': replacement['id']})
+    with pytest.raises(ServiceError, match='card changed since this request'):
+        service.inbox_approve({'id': stale}, factory_id=fid)
+    args = lambda **change: {'id': parent, 'child': child, 'expected_member': replacement['id'],
+                             'reason': 'no implementer may relaunch', **change}
+    with pytest.raises(ServiceError, match='approval is stale'):
+        call(sup, op, args(approval=stale))
+    approval = call(sup, op, args())['approval']
+    assert approval not in (stale, rejected)
+    assert service.inbox_approve({'id': approval}, factory_id=fid)['status'] == 'approved'
+    assert service.task_show({'id': parent}, factory_id=fid)['stage'] == 'implement'
+    with pytest.raises(ServiceError, match='permission denied'):
+        call(lead['member_token'], op, args(approval=approval))
+    with pytest.raises(ServiceError, match='not the last released implementer'):
+        call(sup, op, args(approval=approval, expected_member=old['id']))
+
+    moved = call(sup, op, args(approval=approval))
+    assert (moved['stage'], moved['state'], moved['assignee_id'], moved['implementer_id'], moved['reviewer_id'],
+            moved['verifier_id']) == ('review', 'in_progress', None, None, None, None)
+    assert (moved['title'], moved['acceptance_criteria']) == (before['title'], before['acceptance_criteria'])
+    event = service.events({'type': 'task.transitioned'}, factory_id=fid)[0]
+    assert (event['actor'], event['task_id'], event['member_id']) == (supervisor['id'], parent, None)
+    assert event['data'] == {'from': 'implement', 'to': 'review', 'note': 'no implementer may relaunch',
+                             'implementation_from_child': child, 'released_member': replacement['id'], 'approval': approval}
+    assert [item['member_id'] for item in service.events({'type': 'task.assignment_released'}, factory_id=fid)
+            if item['task_id'] == parent] == [replacement['id'], old['id']]
+    with pytest.raises(ServiceError, match='implement stage'):
+        call(sup, op, args(approval=approval))
+    with pytest.raises(ServiceError, match='implement stage'):
+        call(sup, op, args())
+    assert service.task_show({'id': sibling}, factory_id=fid)['stage'] == 'implement'
+
+    for role, refusal in (('implementer', 'may not own stage'), ('reviewer', 'bound to another task')):
+        with pytest.raises(ServiceError, match=refusal):
+            service.task_claim({'id': parent, 'member_id': owners[role]['id']}, factory_id=fid)
+    with pytest.raises(ServiceError, match='independent reviewer member is required'):
+        service.task_transition({'id': parent, 'to': 'verify'}, factory_id=fid)
+    reviewer = spawn('reviewer', parent)
+    call(reviewer['member_token'], 'task.transition', {'id': parent, 'to': 'verify'})
+    with pytest.raises(ServiceError, match='different members'):
+        service.task_transition({'id': parent, 'to': 'integrate', 'actor_member_id': reviewer['id']}, factory_id=fid)
+    verifier = spawn('verifier', parent)
+    done = call(verifier['member_token'], 'task.transition', {'id': parent, 'to': 'integrate'})
+    assert (done['stage'], done['reviewer_id'], done['verifier_id']) == ('integrate', reviewer['id'], verifier['id'])

@@ -895,11 +895,13 @@ class Scheduler:
                 saved_root = role["session_cwd"] if resuming and not incident else None
                 if saved_root and not Path(saved_root).is_dir():
                     raise WorktreeError("cannot recover the member session's original directory")
-                # A session launched inside its own repo worktree (<root>/<member>/<repo>) resumes there.
-                in_repo = saved_root and Path(saved_root).parent.name == member_id
+                # A worker session launched in its own directory (<root>/<member>) or repo worktree
+                # (<root>/<member>/<repo>) resumes there.
+                saved = Path(saved_root) if saved_root else None
+                base = saved and (saved.parent if saved.name == member_id
+                                  else saved.parents[1] if saved.parent.name == member_id else saved)
                 provisioning = asyncio.create_task(
-                    asyncio.to_thread(provision_worktrees, (Path(saved_root).parents[1] if in_repo else saved_root) or config[1],
-                                      member_id, config[2])
+                    asyncio.to_thread(provision_worktrees, base or config[1], member_id, config[2])
                 )
                 try:
                     workspace = await asyncio.shield(provisioning)
@@ -911,14 +913,18 @@ class Scheduler:
                 elif not resuming and len(workspace.repositories) > 1:
                     cwd = resolve_worktree_root(config[1])
                     if role and role["name"] in WORKER_ROLES:
+                        # Workers never share the factory root: without one assigned repository they start
+                        # in their own directory, which holds only their worktrees.
+                        cwd = workspace.cwd
                         with self.db.connect() as connection:
                             assigned = [row["repo_id"] for row in connection.execute(
                                 """SELECT tr.repo_id FROM members m JOIN task_repos tr ON tr.task_id=m.current_task_id
                                    WHERE m.id=?""", (member_id,))]
                         if len(assigned) == 1:
                             cwd = workspace.repositories.get(assigned[0])
-                            if cwd is None or cwd.is_symlink() or not cwd.is_dir():
-                                raise WorktreeError("assigned repository has no isolated worktree for this member")
+                        if cwd is None or cwd.is_symlink() or not cwd.is_dir() or cwd == resolve_worktree_root(config[1]):
+                            raise WorktreeError("assigned repository has no isolated worktree for this member"
+                                                if len(assigned) == 1 else "worker has no isolated directory")
                     workspace = Workspace(cwd=cwd, repositories=workspace.repositories)
             if incident and not investigator.is_source_available(str(workspace.cwd)):
                 raise WorktreeError('Committed investigator workspace is not an Xpedtr checkout.')
