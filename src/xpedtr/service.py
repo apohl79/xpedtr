@@ -2505,6 +2505,13 @@ class Service:
                 raise ServiceError("review or verification must be performed by a member other than the implementer")
             self._check_gate_separation(connection, task, target_member)
             reworking = task["stage"] == "implement" and task["implementer_id"] == target_member
+            if (member["role_name"] == "implementer" and not reworking
+                    and "design" not in _load(task["labels_json"], []) and connection.execute(
+                        "SELECT COUNT(*) FROM task_repos WHERE task_id=?", (task_id,)).fetchone()[0] > 1):
+                raise ServiceError(
+                    "an implementation task must name one repository; split it into one child task per "
+                    "repository, or label a document-only task design"
+                )
             if task["stage"] not in {"ready", "plan"} and not reworking and not _can_own_stage(member, task["stage"]):
                 raise ServiceError(f"assignee role may not own stage: {task['stage']}")
             unfinished_dependency = connection.execute(

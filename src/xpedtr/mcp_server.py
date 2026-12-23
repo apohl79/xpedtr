@@ -35,7 +35,7 @@ _TOOLS = {
     }, []),
     "task.list": ("task.list", {"filter": _OBJECT}, []),
     "task.get": ("task.show", {"id": _STRING}, ["id"]),
-    "task.create": ("task.create", {"title": _STRING, "body": _STRING, "repo_ids": _LIST, "labels": {**_LIST, "description": "Use user-delivery only for a result commissioned for the user; omit for internal work"}, "acceptance_criteria": _LIST, "parent_id": _STRING, "depends_on": _LIST}, ["title"]),
+    "task.create": ("task.create", {"title": _STRING, "body": _STRING, "repo_ids": _LIST, "labels": {**_LIST, "description": "Use user-delivery only for a result commissioned for the user and design only for a document-only task that may span repositories; omit otherwise"}, "acceptance_criteria": _LIST, "parent_id": _STRING, "depends_on": _LIST}, ["title"]),
     "task.update": ("task.update", {"id": _STRING, "patch": _OBJECT}, ["id", "patch"]),
     "task.claim": ("task.claim", {"id": _STRING, "assignee": {"type": "string", "description": "Assign to this factory member id (requires task.assign); omit to claim for yourself"}}, ["id"]),
     "task.transition": ("task.transition", {"id": _STRING, "to": {"type": "string", "description": "Pipeline stage, or backlog to defer with a reason in note. From backlog, use new to return to intake."}, "note": _STRING}, ["id", "to"]),

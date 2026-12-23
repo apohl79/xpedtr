@@ -296,7 +296,7 @@ def test_workers_on_a_multi_repo_card_each_launch_in_their_own_directory_never_t
         fid = factory["id"]
         repo_ids = [repo["id"] for repo in factory["repos"]]
         task = service.execute("task.create", {"title": "Assess both repositories", "repo_ids": repo_ids if named else [],
-                                               "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
+                                               "labels": ["design"], "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
         for stage in ("ready", "plan", "implement"):
             service.task_transition({"id": task, "to": stage}, factory_id=fid)
         placed = {}
