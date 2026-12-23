@@ -5,6 +5,8 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import zipfile
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -166,6 +168,11 @@ def test_release_from_tested_commit_or_restore(installation, monkeypatch, fault)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         healthy = not (fault == 'health' and first)
+        if first:
+            with closing(sqlite3.connect(runtime.parent / 'factory.db')) as db, db:
+                db.execute("INSERT INTO events VALUES('factory','mem-test','daemon','started','{}')")
+                if fault == 'health':
+                    db.execute('CREATE TABLE migrated(x)')
         runtime.write_text(json.dumps({'pid': 100 + len(calls), 'port': port, 'token': 'test-token'}))
 
     monkeypatch.setattr(release.manager, 'start', start)
@@ -182,6 +189,9 @@ def test_release_from_tested_commit_or_restore(installation, monkeypatch, fault)
     assert run(source, 'git', 'ls-remote', 'origin', 'refs/heads/main').split()[0] == commit
     assert run(job, python, '-I', '-c', 'from xpedtr.transcript import fixed; print(fixed)') == str(not fault)
     assert 'unrelated dirty' in (source / 'src/xpedtr/scheduler.py').read_text()
+    with closing(sqlite3.connect(runtime.parent / 'factory.db')) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='migrated'").fetchone()
+        assert bool(db.execute("SELECT 1 FROM events WHERE type='started'").fetchone()) == (not fault)
 
 
 def test_busy_member_prevents_publication_or_restart(installation, monkeypatch):
@@ -246,3 +256,13 @@ def test_bounded_validation(tmp_path):
         finally:
             child.terminate()
     assert sentinel.read_text() == 'leave unchanged' and (repo / 'fixture').read_text() == 'input'
+
+
+def test_dependency_change_is_detected(tmp_path):
+    def wheel(name, requirement):
+        with zipfile.ZipFile(tmp_path / name, 'w') as archive:
+            archive.writestr('xpedtr-0.1.0.dist-info/METADATA', f'Name: xpedtr\nRequires-Dist: {requirement}\n')
+        return tmp_path / name
+
+    assert release._requirements(wheel('a.whl', 'mcp>=1')) == release._requirements(wheel('b.whl', 'mcp>=1'))
+    assert release._requirements(wheel('a.whl', 'mcp>=1')) != release._requirements(wheel('c.whl', 'mcp>=2'))

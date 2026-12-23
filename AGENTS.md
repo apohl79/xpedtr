@@ -37,10 +37,3 @@ but not on `PATH`, run `PATH="$(brew --prefix openjdk)/bin:$PATH" sh formal/chec
 
 Report TLC and Python results separately, including any skipped or blocked
 checks. A passing bounded model is not a proof of the Python implementation.
-
-## Incident investigator
-
-You may propose and test model improvements in an isolated worktree. For
-changes under `formal/`, provide the reproduction, service evidence, proposed
-change and verification results for operator review. Do not request automatic
-release or emit `XPEDTR_RELEASE` for such a candidate.

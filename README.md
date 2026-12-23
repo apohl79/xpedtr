@@ -107,7 +107,7 @@ follow-up if needed, or asks for a decision. If the alert is still open an hour
 later, the supervisor reviews it again. A report alone does not clear a blocker.
 
 For an external failure, expect a diagnosis rather than a speculative patch or
-a replay of an ambiguous turn. For an Xpedtr application defect, the investigator
+a replay of an ambiguous turn. For an Xpedtr defect, the investigator
 can commit a tested repair and request release. Xpedtr starts a fresh
 independent reviewer with the exact commit diff and without factory MCP tools
 or the investigator's session. Supported review harnesses are Xkodr ACP over
@@ -117,8 +117,11 @@ harness's native controls and trusts host-admin policy, including any managed
 Claude Code hooks. A reported reviewer tool call invalidates the verdict.
 Only an approval for the exact commit can schedule the release. The release worker still
 checks the commit, runs isolated validation, waits for idle agents, and rolls
-back the local installation if restart fails. Review or release machinery,
-packaging, database migrations, and formal models still require operator review.
+back the local installation if restart fails. Repairs may touch any part of
+Xpedtr, including packaging, database migrations and formal models. Changes to the
+review and release gate itself still require operator review, as do dependency
+changes, file deletions, executable or binary files, and diffs above 60 KB. If
+a failed release migrated the database, the rollback restores its prior state.
 A missing or rejected review stops release.
 After a successful deployment for the current supervisor failure, the monitor
 requests one resume of the saved session. A report, pending release, or failed
@@ -235,5 +238,7 @@ The model does not require an investigator, a patch, or an operator action.
   running service recovers those members.
 
 For incident review, include the failing trace, the matching service behavior
-and any proposed model or assumption change. Changes under `formal/` require
-operator review; the investigator's automatic repair path cannot publish them.
+and any proposed model or assumption change. The investigator may publish a
+change under `formal/` through its automatic repair path once the independent
+reviewer approves the exact commit. The release sandbox does not run TLC, so
+the investigator runs `sh formal/check.sh` and reports the results for review.

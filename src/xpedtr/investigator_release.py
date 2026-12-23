@@ -164,6 +164,13 @@ def _wheel(repo, revision, dest, validator):
     return wheel
 
 
+def _requirements(wheel):
+    with zipfile.ZipFile(wheel) as archive:
+        metadata, = (n for n in archive.namelist() if n.endswith('.dist-info/METADATA'))
+        return sorted(line for line in archive.read(metadata).decode().splitlines()
+                      if line.startswith(('Requires-Dist:', 'Requires-Python:')))
+
+
 def _verify_install(python, wheel):
     package = Path(_run(python, '-I', '-c', 'import xpedtr; print(xpedtr.__path__[0])'))
     if not package.resolve().is_relative_to(python.parent.parent.resolve()):
@@ -210,22 +217,20 @@ def _connection():
     return sqlite3.connect((home_path() / 'factory.db').resolve().as_uri() + '?mode=rw', uri=True, timeout=10)
 
 
-_PROTECTED_REPAIR_PATHS = {
-    'src/xpedtr/__init__.py', 'src/xpedtr/db.py', 'src/xpedtr/investigator.py',
-    'src/xpedtr/investigation_turn.py', 'src/xpedtr/investigator_release.py',
-    'src/xpedtr/release_admission.py', 'src/xpedtr/service_manager.py',
+# The review and release that admit a repair run from the installed package, so a repair cannot replace
+# them in its own release. A change to them would bind every later repair, so it needs the operator.
+_RELEASE_GATE_PATHS = {
+    'src/xpedtr/investigator.py', 'src/xpedtr/investigation_turn.py',
+    'src/xpedtr/investigator_release.py', 'src/xpedtr/release_admission.py',
 }
 
 
 def _repair_paths(names):
     tests = [p for p in names if re.fullmatch(r'tests/test_[\w]+\.py', p)]
-    if not tests or not any(p.startswith('src/xpedtr/') for p in names):
-        raise RuntimeError('Fix requires both package changes and a focused regression test')
-    if any(p not in tests and (
-        p in _PROTECTED_REPAIR_PATHS
-        or not re.fullmatch(r'src/xpedtr/(?:[a-zA-Z0-9_]+\.py|web/[\w.-]+\.(?:js|css|html))', p)
-    ) for p in names):
-        raise RuntimeError('Changes outside application code and focused tests require operator review')
+    if _RELEASE_GATE_PATHS.intersection(names):
+        raise RuntimeError('Changes to the review or release gate require operator review')
+    if not tests and any(p.startswith('src/xpedtr/') for p in names):
+        raise RuntimeError('A package fix requires a focused regression test')
     return tests
 
 
@@ -301,6 +306,9 @@ def _release(commit, job, *, wait=300, incident=None):
         old = _wheel(repo, base, root / 'old', validator)
         _verify_install(python, old)
         new = _wheel(repo, commit, root / 'new', validator)
+        # Validation and installation reuse the installed dependencies, so a changed requirement would not apply.
+        if _requirements(old) != _requirements(new):
+            raise RuntimeError('Dependency changes require operator review')
         # Test imports and collection are candidate code too. The wheel and Git source stay read-only.
         validator.test_wheel(repo, new, sorted(set(tests + ['tests/test_service.py::test_factories_keep_tasks_and_roles_isolated'])))
 
@@ -308,7 +316,7 @@ def _release(commit, job, *, wait=300, incident=None):
             if _authorized(db, incident, commit, job)[0] != source:
                 raise RuntimeError('Investigator source changed')
 
-        with closing(_connection()) as db:
+        with closing(_connection()) as db, closing(sqlite3.connect(root / 'factory.db')) as snapshot:
             with _quiet_service(db, authorize, wait):
                 if remote_main() == base:
                     git('push', '--no-follow-tags', 'origin', f'{commit}:refs/heads/main')
@@ -316,8 +324,11 @@ def _release(commit, job, *, wait=300, incident=None):
                     raise RuntimeError('Published origin/main does not match the tested fix')
             with _quiet_service(db, authorize, wait):
                 runtime = json.loads((home_path() / 'daemon.json').read_text())
+                schema, saved = 'PRAGMA schema_version', False
                 try:
                     manager.stop()
+                    db.backup(snapshot)
+                    saved = True
                     _run('uv', 'pip', 'install', '--no-deps', '--reinstall', '--python', str(python), str(new))
                     _verify_install(python, new)
                     _start_on_port(runtime['port'])
@@ -325,6 +336,9 @@ def _release(commit, job, *, wait=300, incident=None):
                 except Exception as error:
                     if manager.status()['running']:
                         manager.stop()
+                    # The prior package cannot run on a database the failed release migrated.
+                    if saved and db.execute(schema).fetchone() != snapshot.execute(schema).fetchone():
+                        snapshot.backup(db)
                     _run('uv', 'pip', 'install', '--no-deps', '--reinstall', '--python', str(python), str(old))
                     _verify_install(python, old)
                     _start_on_port(runtime['port'])
