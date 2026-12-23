@@ -2,6 +2,10 @@ import sqlite3
 
 
 WORKER_ROLES = ('implementer', 'reviewer', 'verifier', 'integrator')
+# Member ``a`` can still act on its card: live, or parked by the scheduler while the card is held.
+CAN_RESUME = """(a.status IN ('starting','idle','busy','blocked') OR (a.status='stopped' AND 'assignment_inactive'=(
+    SELECT json_extract(s.data_json,'$.reason') FROM events s
+    WHERE s.member_id=a.id AND s.type='member.stopped' ORDER BY s.id DESC LIMIT 1)))"""
 
 
 def assignment_slot_available(connection: sqlite3.Connection, factory_id: str) -> bool:

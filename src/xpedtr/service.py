@@ -16,7 +16,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
+from .assignments import CAN_RESUME, WORKER_ROLES, assignment_slot_available, member_slot_available
 from .conversations import conversations, direct_recipients
 from .db import Database, utc_now
 from .cli_harness import CLI_KINDS, resume_template, verify_acp_native_continuation, verify_native_continuation
@@ -4363,6 +4363,22 @@ class Service:
                                                (remaining["summary"], utc_now(), task_id))
                         else:
                             self._return_to_intake(connection, task, "new", actor, None, f"Triage reply to {item_id}")
+            if row["kind"] == "approval" and details.get("type") == "message.receipt":
+                # The hold stays. Tell the requester, if it still owns the card, that the wait on the operator ended.
+                task_id = details.get("task")
+                requester = connection.execute(
+                    """SELECT a.id FROM tasks t JOIN members a ON a.id=t.assignee_id AND a.factory_id=t.factory_id
+                       WHERE t.id=? AND t.factory_id=? AND a.id=? AND """ + CAN_RESUME,
+                    (task_id, factory["id"], details.get("member")),
+                ).fetchone()
+                if requester:
+                    self.message_send(
+                        {"to": requester["id"], "task_id": task_id,
+                         "body": f"The operator {status} receipt request {item_id} for {task_id}. " + (
+                             "Repeat message.receipt with this approval and the same message list to read them."
+                             if status == "approved" else "No message can be read with it.")},
+                        factory_id=factory["id"], actor=actor,
+                    )
             self._event(connection, factory["id"], actor, f"inbox.{status}", task_id=task_id, data={"inbox_id": item_id})
             return {
                 **dict(connection.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()),

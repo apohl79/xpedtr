@@ -3,6 +3,7 @@
 import json
 import sqlite3
 
+from .assignments import CAN_RESUME
 from .service import Service
 
 
@@ -20,7 +21,16 @@ def conditions(connection: sqlite3.Connection, factory: str) -> dict[str, dict]:
            LEFT JOIN members owner ON owner.id=coalesce(json_extract(b.data_json,'$.owner'),t.assignee_id)
            WHERE t.factory_id=? AND t.state IN ('blocked','waiting_user') AND NOT EXISTS (
                SELECT 1 FROM inbox_items q WHERE q.factory_id=t.factory_id AND q.status='open' AND q.kind='user.ask'
-               AND json_extract(q.details_json,'$.task_id')=t.id)""", (factory,),
+               AND json_extract(q.details_json,'$.task_id')=t.id) AND NOT EXISTS (
+               -- An external hold placed after the assignee's own open receipt request waits on the operator.
+               SELECT 1 FROM inbox_items q JOIN events r ON r.factory_id=q.factory_id
+                   AND r.type='message.receipt_requested' AND json_extract(r.data_json,'$.inbox_id')=q.id
+               JOIN members a ON a.id=t.assignee_id AND """ + CAN_RESUME + """
+               WHERE q.factory_id=t.factory_id AND q.status='open' AND q.kind='approval'
+               AND json_extract(q.details_json,'$.type')='message.receipt'
+               AND json_extract(q.details_json,'$.task')=t.id AND json_extract(q.details_json,'$.member')=a.id
+               AND r.task_id=t.id AND r.member_id=a.id AND r.id<b.id
+               AND t.state='blocked' AND t.blocked_on='external')""", (factory,),
     )
     result = {}
     for row in rows:

@@ -225,3 +225,106 @@ def test_targeted_resume_precedes_new_background_lead_at_capacity(dispatch, tmp_
     wait(lambda: any(msg['id'] in p and 'Direct work first' in p for p in prompts()))
     assert [m['id'] for m in cli('member', 'list')] == [member]
     assert not cli('events', '--type', 'scheduler.blocker_review')
+
+
+def test_hold_for_a_pending_receipt_approval_is_a_human_wait_until_the_operator_disposes_it(factory):
+    from xpedtr.blockers import conditions, pending_review, supervision_gaps
+
+    service, fid = factory
+    service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
+    call = service.execute_member
+    supervisor, lead, reviewer = (service.member_spawn({'role': role}, factory_id=fid)
+                                  for role in ('supervisor', 'team-lead', 'reviewer'))
+
+    def waiting(title, file=True):
+        """An integrator's card with a receipt request for one message on its child."""
+        task = ready(service, fid, title)
+        child = service.task_create({'title': f'{title} review', 'parent_id': task}, factory_id=fid)['id']
+        owner = service.member_spawn({'role': 'integrator', 'task': task}, factory_id=fid)
+        message = call(reviewer['member_token'], 'message.send', {'to': lead['id'], 'body': 'reviewed', 'task_id': child})
+        args = {'task_id': task, 'messages': [{'task': child, 'id': message['id']}]}
+        return task, owner, args, call(owner['member_token'], 'message.receipt', args)['approval'] if file else None
+
+    def hold(task, reason='Await the operator approval'):
+        call(lead['member_token'], 'task.block',
+             {'id': task, 'on': 'external', 'reason': reason, 'owner': supervisor['id']})
+
+    def gaps():
+        with service.db.connect() as con:
+            assert set(supervision_gaps(con, fid)) == set(conditions(con, fid))
+            return set(supervision_gaps(con, fid))
+
+    def mail(member):
+        return [m for m in service.message_list({}, factory_id=fid) if m['to_member_id'] == member['id']]
+
+    def park(member):
+        """The scheduler retires an idle worker whose card is held."""
+        with service.db.transaction() as con:
+            con.execute("UPDATE members SET status='idle' WHERE id=?", (member['id'],))
+        assert Scheduler(service.db, mcp_command='unused')._retire_assignment(
+            {'id': member['id'], 'factory_id': fid, 'role_name': 'integrator'})
+
+    task, owner, args, approval = waiting('integrate')
+    hold(task)
+    assert task not in gaps()
+    park(owner)
+    # Same hold without a request, naming the approval only in its text; and a hold that predates its request.
+    unrelated = ready(service, fid, 'unrelated')
+    hold(unrelated, f'Await {approval}')
+    earlier, earlier_owner, earlier_args, _ = waiting('held earlier', file=False)
+    hold(earlier)
+    call(earlier_owner['member_token'], 'message.receipt', earlier_args)
+    # The requester may place the hold itself; its request stays visible in the operator's Inbox.
+    own, own_owner, _, _ = waiting('held by its requester')
+    call(own_owner['member_token'], 'task.block',
+         {'id': own, 'on': 'external', 'reason': 'Await the operator approval', 'owner': supervisor['id']})
+    assert gaps() == {unrelated, earlier}
+    dispatch_ready(service)
+    assert [set(json.loads(e['data_json'])['tasks']) for e in events(service, 'scheduler.blocker_review')] == [{unrelated, earlier}]
+
+    # Disposition ends the human wait and tells the requester; nothing is read or unblocked for it.
+    before = service.task_show({'id': task}, factory_id=fid)
+    assert not mail(owner)
+    service.inbox_approve({'id': approval}, factory_id=fid)
+    [notice] = mail(owner)
+    assert notice['task_id'] == task and approval in notice['body'] and 'approved' in notice['body']
+    assert notice['from_member_id'] is None and notice['acknowledged_at'] is None
+    after = service.task_show({'id': task}, factory_id=fid)
+    assert (after['state'], after['blocked_on'], after['stage']) == (before['state'], 'external', before['stage'])
+    assert task in gaps()
+    with service.db.connect() as con:
+        assert task in pending_review(con, fid)[1]
+    [event] = [e for e in events(service, 'inbox.approved') if json.loads(e['data_json'])['inbox_id'] == approval]
+    assert event['task_id'] == task
+    with pytest.raises(ServiceError, match='revoked'):
+        call(owner['member_token'], 'message.receipt', {**args, 'approval': approval})
+
+    # A rejected request, a replaced assignee and a failed assignee are not waits on the operator.
+    rejected, rejected_owner, _, rejected_approval = waiting('rejected')
+    hold(rejected)
+    assert rejected not in gaps()
+    service.inbox_reject({'id': rejected_approval}, factory_id=fid)
+    assert rejected in gaps() and 'rejected' in mail(rejected_owner)[0]['body']
+
+    stale, stale_owner, _, stale_approval = waiting('reassigned')
+    hold(stale)
+    failed, failed_owner, _, _ = waiting('failed owner')
+    hold(failed)
+    stopped, stopped_owner, _, stopped_approval = waiting('stopped owner')
+    hold(stopped)
+    assert not {stale, failed, stopped} & gaps()
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='failed' WHERE id=?", (failed_owner['id'],))
+    park(stopped_owner)
+    assert stopped not in gaps()
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET status='idle' WHERE id=?", (stopped_owner['id'],))
+    service.member_stop({'id': stopped_owner['id']}, factory_id=fid)
+    assert stopped in gaps()
+    service.inbox_reject({'id': stopped_approval}, factory_id=fid)
+    assert not mail(stopped_owner)
+    service.member_stop({'id': stale_owner['id']}, factory_id=fid)
+    call(supervisor['member_token'], 'task.assignment.release', {'id': stale, 'expected_member': stale_owner['id']})
+    assert {stale, failed} <= gaps()
+    service.inbox_reject({'id': stale_approval}, factory_id=fid)
+    assert not mail(stale_owner)
