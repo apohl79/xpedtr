@@ -137,6 +137,14 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         assert (released["state"], released["stage"], released["assignee_id"]) == (
                             "in_progress", "implement", None,
                         )
+                        assert {"task.link", "evidence.reconcile"} <= tool_names
+                        assert "expected parent does not match" in await call("task.link", {
+                            "id": recovery_task, "parent_id": recovery_task, "expected_parent_id": "task_stale",
+                        }, error=True)
+                        assert "child task not found" in await call("evidence.reconcile", {
+                            "task": recovery_task, "child": "task_missing", "sha256": "0" * 64,
+                            "review": "evid_a", "verify": "evid_b", "decision": "dec_c",
+                        }, error=True)
                         review = {"at": "2099-01-03T10:00:00+02:00", "reason": "Check the dependency"}
                         deferred = await call("factory.review_later", review)
                         assert deferred == {**review, "at": "2099-01-03T08:00:00.000+00:00"}

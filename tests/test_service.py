@@ -908,3 +908,140 @@ def test_direct_gate_work_consuming_last_slot_marks_capacity(service):
     service.execute_member(worker['member_token'], 'task.transition', {'id': task, 'to': 'verify'})
     event, = service.events({'type': 'member.assignment_bound'}, factory_id=fid)
     assert (event['member_id'], event['task_id'], event['data']) == (worker['id'], task, {'assignment_capacity_full': True})
+
+
+def test_coordinator_links_done_child_and_reconciles_exact_gate_evidence_without_moving_parent(service):
+    fid = assignment_factory(service)
+    service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
+    spawn = lambda role, task=None: service.member_spawn({'role': role, **({'task': task} if task else {})}, factory_id=fid)
+    supervisor, lead = spawn('supervisor'), spawn('team-lead')
+    sup, boss, call = supervisor['member_token'], lead['member_token'], service.execute_member
+    sha, old_sha = 'cfc7c4e00a5408f7f632944d1ce241c7f04421f38e565d89d45a37b2235955c2', 'a' * 64
+
+    def implementing(title):
+        task = service.task_create({'title': title, 'acceptance_criteria': ['ok']}, factory_id=fid)['id']
+        for stage in ('ready', 'plan', 'implement'):
+            call(boss, 'task.transition', {'id': task, 'to': stage})
+        return task
+
+    def evidence(task, member, text):
+        return service.evidence_add({'task_id': task, 'kind': 'gate', 'ref': 'artifact', 'summary': text},
+                                    factory_id=fid, actor=member['id'], member_id=member['id'])['id']
+
+    parent = implementing('design parent')
+    obsolete = {}
+    for role, following in [('implementer', 'review'), ('reviewer', 'verify'), ('verifier', 'integrate')]:
+        obsolete[role] = spawn(role, parent)
+        call(obsolete[role]['member_token'], 'task.transition', {'id': parent, 'to': following})
+    integrator = spawn('integrator', parent)
+    service.member_stop({'id': integrator['id']}, factory_id=fid)
+    call(sup, 'task.assignment.release', {'id': parent, 'expected_member': integrator['id']})
+
+    child = implementing('single repository child')
+    worker = spawn('implementer', child)
+    call(worker['member_token'], 'task.transition', {'id': child, 'to': 'review'})
+    reviewer = spawn('reviewer', child)
+    failed_review = evidence(child, reviewer, f'revision 11 sha256 {old_sha} fails')
+    premature = evidence(child, reviewer, f'revision 13 sha256 {sha} preview')
+    call(reviewer['member_token'], 'finding.add', {'task_id': child, 'severity': 'major', 'body': 'revision 11 fails'})
+    call(reviewer['member_token'], 'task.transition', {'id': child, 'to': 'implement'})
+    call(worker['member_token'], 'task.transition', {'id': child, 'to': 'review'})
+    review = evidence(child, reviewer, f'revision 13 SHA256 {sha} passes independent review')
+    by_lead = evidence(child, lead, f'revision 13 sha256 {sha} relayed')
+    unnamed = evidence(child, reviewer, 'revision 13 passes')
+    early_decision = service.decision_record({'question': 'Accept?', 'answer': 'yes', 'scope': 'task', 'task_id': child},
+                                             factory_id=fid)['id']
+    call(reviewer['member_token'], 'task.transition', {'id': child, 'to': 'verify'})
+    verifier = spawn('verifier', child)
+    verify = evidence(child, verifier, f'fresh verify of revision 13 sha256 {sha}')
+    args = lambda **change: {'task_id': parent, 'child': child, 'sha256': sha, 'review': review, 'verify': verify,
+                             'decision': approval, 'revision': '13', **change}
+    approval = early_decision
+    call(boss, 'task.link', {'id': child, 'parent_id': parent})
+    with pytest.raises(ServiceError, match='must be done'):
+        call(boss, 'evidence.reconcile', args())
+    call(boss, 'task.link', {'id': child, 'expected_parent_id': parent})
+    assert service.task_show({'id': child}, factory_id=fid)['parent_id'] is None
+    call(verifier['member_token'], 'task.transition', {'id': child, 'to': 'integrate'})
+    call(spawn('integrator', child)['member_token'], 'task.transition', {'id': child, 'to': 'done'})
+    late = evidence(child, reviewer, f'revision 14 sha256 {sha} added after the gates')
+    by_member = call(boss, 'decision.record', {'question': 'Accept?', 'answer': 'yes', 'scope': 'task', 'task_id': child})['id']
+    approval = service.decision_record({'question': 'Accept revision 13?', 'answer': 'approved', 'scope': 'task',
+                                        'task_id': child}, factory_id=fid)['id']
+    elsewhere = service.decision_record({'question': 'Other?', 'answer': 'yes', 'scope': 'task',
+                                         'task_id': implementing('unrelated')}, factory_id=fid)['id']
+    before = service.task_show({'id': parent}, factory_id=fid)
+
+    with pytest.raises(ServiceError, match='child task not found'):
+        call(sup, 'evidence.reconcile', args())
+    for token in (worker['member_token'], obsolete['reviewer']['member_token']):
+        with pytest.raises(ServiceError, match='permission denied'):
+            call(token, 'task.link', {'id': child, 'parent_id': parent})
+        with pytest.raises(ServiceError, match='permission denied'):
+            call(token, 'evidence.reconcile', args())
+    with pytest.raises(ServiceError, match='expected parent does not match'):
+        call(boss, 'task.link', {'id': child, 'parent_id': parent, 'expected_parent_id': 'task_stale'})
+    other = service.factory_create({'name': 'other factory', 'bootstrap_supervisor': False})['id']
+    foreign = service.task_create({'title': 'foreign'}, factory_id=other)['id']
+    with pytest.raises(ServiceError, match='parent task not found'):
+        call(boss, 'task.link', {'id': child, 'parent_id': foreign})
+    with pytest.raises(ServiceError, match='task not found'):
+        call(service.member_spawn({'role': 'supervisor'}, factory_id=other)['member_token'], 'task.link',
+             {'id': child, 'parent_id': parent})
+    with pytest.raises(ServiceError, match='own parent or ancestor'):
+        call(boss, 'task.link', {'id': child, 'parent_id': child})
+    linked = call(sup, 'task.link', {'id': child, 'parent_id': parent})
+    assert (linked['parent_id'], linked['state']) == (parent, 'done')
+    with pytest.raises(ServiceError, match='own parent or ancestor'):
+        call(boss, 'task.link', {'id': parent, 'parent_id': child})
+    with pytest.raises(ServiceError, match='expected parent does not match'):
+        call(boss, 'task.link', {'id': child, 'parent_id': parent})
+    event = service.events({'type': 'task.linked'}, factory_id=fid)[0]
+    assert (event['actor'], event['task_id'], event['data']) == (
+        supervisor['id'], child, {'parent_id': parent, 'previous_parent_id': None})
+    assert service.task_show({'id': parent}, factory_id=fid) == before
+
+    for change, refusal in [
+        ({'review': failed_review}, 'review evidence does not name sha256'),
+        ({'review': unnamed}, 'review evidence does not name sha256'),
+        ({'review': premature}, 'review evidence is stale'),
+        ({'review': late}, 'recorded after the child task left its last review stage'),
+        ({'review': by_lead}, "not recorded by the child task's review gate owner"),
+        ({'review': verify}, "not recorded by the child task's review gate owner"),
+        ({'verify': review}, "not recorded by the child task's verify gate owner"),
+        ({'review': 'evid_missing'}, 'review evidence not found on the child task'),
+        ({'sha256': sha.upper()}, 'sha256 must be'),
+        ({'sha256': old_sha}, 'does not name sha256'),
+        ({'decision': by_member}, 'not recorded by the operator'),
+        ({'decision': early_decision}, 'decision is stale'),
+        ({'decision': elsewhere}, 'task decision not found'),
+        ({'child': parent}, 'child task not found'),
+        ({'revision': 'thirteen please'}, 'revision must be'),
+    ]:
+        with pytest.raises(ServiceError, match=refusal):
+            call(sup, 'evidence.reconcile', args(**change))
+    with pytest.raises(ServiceError, match='gate owner of the child cannot reconcile'):
+        service.evidence_reconcile(args(), factory_id=fid, member_id=reviewer['id'])
+    assert not [item for item in service.events({'type': 'evidence.added'}, factory_id=fid) if item['task_id'] == parent]
+
+    record = call(boss, 'evidence.reconcile', args())
+    assert (record['task_id'], record['kind'], record['ref'], record['member_id']) == (
+        parent, 'reconciled', f'{child}@sha256:{sha}', lead['id'])
+    assert all(item in record['summary'] for item in (review, verify, approval, 'revision 13', 'own gates still apply'))
+    event = service.events({'type': 'evidence.added'}, factory_id=fid)[0]
+    assert event['data'] == {'evidence_id': record['id'], 'reconciled': {
+        'child': child, 'sha256': sha, 'revision': '13', 'review': review, 'verify': verify, 'decision': approval}}
+    with pytest.raises(ServiceError, match='already reconciled'):
+        call(sup, 'evidence.reconcile', args())
+    after = service.task_show({'id': parent}, factory_id=fid)
+    assert {key: after[key] for key in before if key != 'evidence'} == {key: before[key] for key in before if key != 'evidence'}
+    assert (after['stage'], after['state'], after['assignee_id'], after['reviewer_id'], after['verifier_id']) == (
+        'integrate', 'in_progress', None, obsolete['reviewer']['id'], obsolete['verifier']['id'])
+    with pytest.raises(ServiceError, match='permission denied'):
+        call(boss, 'task.transition', {'id': parent, 'to': 'done'})
+    with pytest.raises(ServiceError, match='permission denied'):
+        call(sup, 'task.transition', {'id': parent, 'to': 'done'})
+    finisher = spawn('integrator', parent)
+    assert call(finisher['member_token'], 'task.transition', {'id': parent, 'to': 'done'})['state'] == 'done'
+    with pytest.raises(ServiceError, match='unfinished task'):
+        call(sup, 'evidence.reconcile', args(sha256=old_sha))

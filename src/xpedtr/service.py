@@ -100,6 +100,8 @@ MEMBER_INPUTS = {
     "member.spawn": {"role", "model", "harness", "task", "handle"},
     "member.stop": {"id"},
     "task.assignment.release": {"id", "expected_member", "clear_member_wait"},
+    "task.link": {"id", "parent_id", "expected_parent_id"},
+    "evidence.reconcile": {"task_id", "child", "sha256", "review", "verify", "decision", "revision"},
     "member.list": set(),
     "message.send": {"to", "body", "task_id", "in_reply_to", "completion"},
     "message.ack": {"id"},
@@ -344,6 +346,8 @@ class Service:
             "retro.show": self.retro_show,
             "finding.add": self.finding_add,
             "evidence.add": self.evidence_add,
+            "evidence.reconcile": self.evidence_reconcile,
+            "task.link": self.task_link,
         }
         handler = handlers.get(operation)
         if handler is None:
@@ -423,6 +427,8 @@ class Service:
                             allowed = True
             if operation in {"factory.review_later", "task.assignment.release", "repo.add", "repo.remove"}:
                 allowed = member["role_name"] == "supervisor"
+            if operation in {"task.link", "evidence.reconcile"}:
+                allowed = member["role_name"] == "supervisor" or permitted("task.link")
             if operation == "message.ack":
                 allowed = True
             if operation == "task.update" and not allowed and permitted("task.update.own"):
@@ -4317,6 +4323,150 @@ class Service:
             result = dict(row)
             result["facts"] = _load(result.pop("facts_json"))
             return result
+
+    def task_link(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Set or clear a task's parent. A link is a record only; it never moves either task."""
+        task_id, parent_id, expected = data.get("id"), data.get("parent_id"), data.get("expected_parent_id")
+        if not isinstance(task_id, str) or not task_id or any(
+            value is not None and (not isinstance(value, str) or not value) for value in (parent_id, expected)
+        ):
+            raise ServiceError("task id is required; parent ids must be task ids or omitted")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            task = connection.execute(
+                "SELECT * FROM tasks WHERE id=? AND factory_id=?", (task_id, factory["id"])
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            if task["parent_id"] != expected:
+                raise ServiceError("task parent changed; expected parent does not match")
+            if parent_id == expected:
+                raise ServiceError("task already has this parent")
+            ancestor = parent_id
+            while ancestor:
+                if ancestor == task_id:
+                    raise ServiceError("a task cannot be its own parent or ancestor")
+                row = connection.execute(
+                    "SELECT parent_id FROM tasks WHERE id=? AND factory_id=?", (ancestor, factory["id"])
+                ).fetchone()
+                if row is None:
+                    raise ServiceError(f"parent task not found in factory: {parent_id}")
+                ancestor = row["parent_id"]
+            connection.execute("UPDATE tasks SET parent_id=?, updated_at=? WHERE id=?", (parent_id, utc_now(), task_id))
+            self._event(connection, factory["id"], actor, "task.linked", task_id=task_id, member_id=member_id,
+                        data={"parent_id": parent_id, "previous_parent_id": expected})
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+
+    def evidence_reconcile(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Record on a parent which exact, current gate evidence of a finished child covers one artifact.
+
+        This adds evidence only. The parent's stage, owners and gates are untouched.
+        """
+        task_id, child_id, digest = data.get("task_id"), data.get("child"), data.get("sha256")
+        cited = {key: data.get(key) for key in ("review", "verify", "decision")}
+        revision = data.get("revision")
+        if not all(isinstance(value, str) and value for value in (task_id, child_id, *cited.values())):
+            raise ServiceError("task, child, review evidence, verify evidence and decision ids are required")
+        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ServiceError("sha256 must be 64 lowercase hexadecimal characters")
+        if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[\w.:-]{1,64}", revision)):
+            raise ServiceError("revision must be a short label")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            task = connection.execute(
+                "SELECT * FROM tasks WHERE id=? AND factory_id=?", (task_id, factory["id"])
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            if task["state"] in {"done", "rejected"}:
+                raise ServiceError("evidence can only be reconciled onto an unfinished task")
+            child = connection.execute(
+                "SELECT * FROM tasks WHERE id=? AND factory_id=? AND parent_id=?", (child_id, factory["id"], task_id)
+            ).fetchone()
+            if child is None:
+                raise ServiceError(f"child task not found for this task: {child_id}")
+            owners = {"implement": child["implementer_id"], "review": child["reviewer_id"], "verify": child["verifier_id"]}
+            if child["state"] != "done" or None in owners.values() or len(set(owners.values())) != 3:
+                raise ServiceError("child task must be done with distinct implementer, reviewer and verifier")
+            if member_id in owners.values():
+                raise ServiceError("a gate owner of the child cannot reconcile its own evidence")
+
+            def recorded(kind: str, key: str, value: str) -> int:
+                return connection.execute(
+                    f"""SELECT COALESCE(MAX(id), 0) FROM events WHERE factory_id=? AND type=?
+                        AND json_extract(data_json,'$.{key}')=?""", (factory["id"], kind, value),
+                ).fetchone()[0]
+
+            marks = {}
+            for stage in ("review", "verify"):
+                evidence = connection.execute(
+                    "SELECT * FROM evidence WHERE id=? AND factory_id=? AND task_id=?",
+                    (cited[stage], factory["id"], child_id),
+                ).fetchone()
+                if evidence is None:
+                    raise ServiceError(f"{stage} evidence not found on the child task: {cited[stage]}")
+                if evidence["member_id"] != owners[stage]:
+                    raise ServiceError(f"{stage} evidence was not recorded by the child task's {stage} gate owner")
+                if digest not in f"{evidence['ref']} {evidence['summary']}".lower():
+                    raise ServiceError(f"{stage} evidence does not name sha256 {digest}")
+                entered = connection.execute(
+                    """SELECT COALESCE(MAX(id), 0) FROM events WHERE factory_id=? AND task_id=? AND type='task.transitioned'
+                       AND json_extract(data_json,'$.to')=?""", (factory["id"], child_id, stage),
+                ).fetchone()[0]
+                marks[stage] = recorded("evidence.added", "evidence_id", cited[stage])
+                if marks[stage] <= entered:
+                    raise ServiceError(f"{stage} evidence is stale; it predates the child task's last {stage} stage")
+                left = connection.execute(
+                    """SELECT MIN(id) FROM events WHERE factory_id=? AND task_id=? AND type='task.transitioned'
+                       AND id > ? AND json_extract(data_json,'$.from')=?""", (factory["id"], child_id, entered, stage),
+                ).fetchone()[0]
+                if left is None or marks[stage] > left:
+                    raise ServiceError(f"{stage} evidence was recorded after the child task left its last {stage} stage")
+            decision = connection.execute(
+                "SELECT * FROM decisions WHERE id=? AND factory_id=? AND scope='task' AND task_id IN (?, ?)",
+                (cited["decision"], factory["id"], child_id, task_id),
+            ).fetchone()
+            if decision is None:
+                raise ServiceError(f"task decision not found for this task or its child: {cited['decision']}")
+            if decision["decided_by"] != "user":
+                raise ServiceError("the decision was not recorded by the operator")
+            if recorded("decision.recorded", "decision_id", cited["decision"]) <= max(marks.values()):
+                raise ServiceError("the decision is stale; it predates the cited evidence")
+            ref = f"{child_id}@sha256:{digest}"
+            if connection.execute(
+                "SELECT 1 FROM evidence WHERE factory_id=? AND task_id=? AND kind='reconciled' AND ref=?",
+                (factory["id"], task_id, ref),
+            ).fetchone():
+                raise ServiceError("this child artifact is already reconciled onto the task")
+            evidence_id = _id("evid")
+            summary = (f"Child {child_id}{f' revision {revision}' if revision else ''}: review {cited['review']} by "
+                       f"{owners['review']}, verify {cited['verify']} by {owners['verify']}, operator decision "
+                       f"{cited['decision']}. Record only; this task's own gates still apply.")
+            connection.execute(
+                """INSERT INTO evidence(id, factory_id, task_id, member_id, kind, ref, summary, created_at)
+                   VALUES (?, ?, ?, ?, 'reconciled', ?, ?, ?)""",
+                (evidence_id, factory["id"], task_id, member_id, ref, summary, utc_now()),
+            )
+            self._event(connection, factory["id"], actor, "evidence.added", task_id=task_id, member_id=member_id,
+                        data={"evidence_id": evidence_id, "reconciled": {"child": child_id, "sha256": digest,
+                              "revision": revision, **cited}})
+            return _dict(connection.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)).fetchone())
 
     def finding_add(
         self,

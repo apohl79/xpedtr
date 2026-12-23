@@ -104,6 +104,7 @@ Board columns are grouped as **Backlog**, **New**, **Ready**, **WIP** (`plan`, `
 
 - `ready` requires acceptance criteria.
 - `review` and `verify` must be done by a member other than the task's implementer.
+- Links and reconciled evidence are records, not gates. A coordinator (supervisor, or a role with `task.link`, by default the team lead) may set or clear a task's parent with `task.link(id, parent_id, expected_parent_id)`; the expected parent must match and cycles are refused. `evidence.reconcile(task, child, sha256, review, verify, decision)` records on an unfinished parent that a done child's artifact is covered. It requires evidence written by the child's own reviewer and verifier during their latest stage, each naming that SHA-256, and a later task decision recorded by the operator. Neither call moves a task, changes its owners or passes any gate.
 - `review` and `verify` may pass the task forward or return it with findings. A return increments `reopen_count`.
 - `integrate` requires the factory's integrate permission. Push or merge stays off unless the factory policy enables it.
 - A factory can remove a stage, for example `plan` for small tasks, or add one, such as `security-review`. The default pipeline is copied from installation defaults.
