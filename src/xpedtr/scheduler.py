@@ -632,6 +632,12 @@ class Scheduler:
                         (event["task_id"], member["factory_id"]),
                     ).fetchone()
                 prompt = f"Xpedtr event: {event['type']}."
+                if replaced := json.loads(event["data_json"] or "{}").get("replaces"):
+                    prompt += (f" You are a new lead replacing {replaced}, which failed in a turn whose outcome is unknown. "
+                               "Nothing from its session or mailbox was passed to you; do not repeat its messages or "
+                               "actions. Reconcile from the current board (task.list, task.get, member.list), keep "
+                               "existing owners and holds unless the board shows they are resolved, and take open "
+                               "questions about its intent to the supervisor only.")
                 if event["type"] == "scheduler.blocker_review":
                     return ("blocker_review", str(event["id"]), prompt +
                             f" Changed or overdue blockers: {', '.join(json.loads(event['data_json']).get('tasks', []))}. "

@@ -82,7 +82,13 @@ for a fresh diagnostic turn after cooldown, never a repeated release.
 Every 15 minutes the monitor can retry a saved managed supervisor or current
 lead after a confirmed setup failure. If the configured lead no longer matches,
 a new lead starts without inheriting the old mailbox. Restart during unconfirmed
-work queues an investigation instead of automatically repeating that prompt. The
+work queues an investigation instead of automatically repeating that prompt. If
+that lead's run has ended and unowned or blocked cards wait for a lead, the
+scheduler starts one new lead with no session history or mailbox, at most once
+every 15 minutes, and not again for a replacement that failed before finishing
+a prompt. Its first prompt names the lead it replaces and tells it to
+reconcile from the board and take open questions to the supervisor; no card,
+owner or hold is changed for it. The
 supervisor revisits released, unassigned cards, undelivered handoffs to unavailable
 members and open incidents in batches of four, hourly while unresolved. Human
 gates still require a human answer.

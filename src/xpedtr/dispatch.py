@@ -16,6 +16,13 @@ def actionable_review(event: str) -> str:
             AND q.kind='user.ask' AND json_extract(q.details_json,'$.task_id')=b.id))"""
 
 
+# The member's last failure left a turn with an unknown outcome and its run has ended: the monitor never resumes it.
+LOST_TURN = """(EXISTS (SELECT 1 FROM events lost WHERE lost.id=(SELECT MAX(id) FROM events
+        WHERE member_id={member} AND type='member.failed')
+      AND NOT COALESCE(json_extract(lost.data_json,'$.safe_resume'),
+                       json_extract(lost.data_json,'$.reason')='ACPError: MCP readiness check failed'))
+    AND NOT EXISTS (SELECT 1 FROM runs open WHERE open.member_id={member} AND open.ended_at IS NULL))"""
+
 UNOWNED_WORK = """t.state IN ('ready','in_progress') AND t.stage NOT IN ('new','done')
     AND t.assignee_id IS NULL AND t.blocked_on IS NULL
     AND NOT EXISTS (
@@ -60,9 +67,10 @@ def _pending(connection: sqlite3.Connection, factory_id: str) -> tuple[str | Non
                     AND (wake.type='scheduler.assignment_queued' OR wake.member_id IN (SELECT id FROM runnable)
                          OR (:lead IS NULL AND recipient.status IN ('failed','stopped')
                              AND NOT (recipient.status='failed' AND recipient.session_ref IS NOT NULL
-                                 AND json_extract(wake.data_json,'$.resume') IS 1
-                                 AND NOT EXISTS (SELECT 1 FROM events started WHERE started.member_id=recipient.id
-                                     AND started.type='member.started' AND started.id>wake.id))))
+                                 AND ((json_extract(wake.data_json,'$.resume') IS 1
+                                       AND NOT EXISTS (SELECT 1 FROM events started WHERE started.member_id=recipient.id
+                                           AND started.type='member.started' AND started.id>wake.id))
+                                      OR {LOST_TURN.format(member='recipient.id')}))))
                     AND NOT EXISTS (
                         SELECT 1 FROM events change WHERE change.factory_id=f.id AND change.id>wake.id
                           AND ((change.task_id=t.id AND change.type IN ('task.transitioned','task.unblocked','task.assignment_released','scheduler.ready_work','scheduler.assignment_queued'))
@@ -91,6 +99,19 @@ def _previous_lead(connection: sqlite3.Connection, factory_id: str) -> sqlite3.R
     ).fetchone()
 
 
+def _lost_turn(connection: sqlite3.Connection, factory_id: str, lead_id: str) -> bool:
+    """Whether to start a lead in place of one that will never be resumed, at most once per monitor retry interval.
+
+    A replacement that failed before finishing any prompt is not replaced again: the fault is not that one session."""
+    return connection.execute(
+        f"""SELECT {LOST_TURN.format(member=':lead')} AND NOT EXISTS (
+                SELECT 1 FROM events p WHERE p.factory_id=:factory AND p.type='scheduler.lead_replaced'
+                  AND (julianday(p.ts)>julianday('now','-15 minutes') OR (p.member_id=:lead AND NOT EXISTS (
+                      SELECT 1 FROM events done WHERE done.member_id=:lead AND done.type='scheduler.prompt_completed'))))""",
+        {"factory": factory_id, "lead": lead_id},
+    ).fetchone()[0] == 1
+
+
 def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
     with service.db.connect() as connection:
         factories = connection.execute(
@@ -111,7 +132,7 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
             tasks = [task for task in tasks if task['kind'] != 'scheduler.assignment_queued']
             if not tasks:
                 continue
-            resuming = False
+            resuming, replaced = False, None
             if lead is None:
                 previous_lead = _previous_lead(connection, factory_id)
                 if previous_lead and previous_lead['status'] in ('stopped', 'failed') and previous_lead['id'] in running:
@@ -120,13 +141,19 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
                     candidate = (previous_lead['id'] if previous_lead and previous_lead['session_ref']
                                  and previous_lead['last_resume'] != 'scheduler.lead_resuming' else None)
                     if candidate and previous_lead['status'] == 'failed':
-                        # Only the monitor checks the failure boundary and retry deadline.
-                        continue
+                        if not _lost_turn(connection, factory_id, candidate):
+                            # Only the monitor checks the failure boundary and retry deadline.
+                            continue
+                        # Never resume a session whose last turn may have run: start a lead with no history.
+                        replaced, candidate = candidate, None
                     lead = service.member_spawn(
                         {'role': 'team-lead'}, factory_id=factory_id, actor='scheduler', automatic=True,
                         resume_member=candidate,
                     )['id']
                     resuming = lead == candidate
+                    if replaced:
+                        service._event(connection, factory_id, 'scheduler', 'scheduler.lead_replaced', member_id=lead,
+                                       data={'replaces': replaced})
                 except ServiceError as error:
                     previous = connection.execute(
                         """SELECT type, json_extract(data_json,'$.reason') AS reason FROM events
@@ -139,4 +166,5 @@ def dispatch_ready(service: Service, running: Collection[str] = ()) -> None:
                     continue
             for task in tasks:
                 service._event(connection, factory_id, 'scheduler', task['kind'], member_id=lead, task_id=task['id'],
-                               data={**task['data'], **({'stage': task['stage']} if task['stage'] else {}), **({'resume': True} if resuming else {})})
+                               data={**task['data'], **({'stage': task['stage']} if task['stage'] else {}), **({'resume': True} if resuming else {}),
+                                     **({'replaces': replaced} if replaced else {})})
