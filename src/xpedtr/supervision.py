@@ -186,8 +186,8 @@ def next_review(con, factory, member, *, now=None):
     prompt = (
         "Factory supervision review. Inspect task.list, relevant task.get records, decisions, members and messages. "
         "Use judgment: look for stale ownership, unhandled work, missing user-facing outcomes and blocked parents or dependents "
-        "whose prerequisites just finished. Contact the responsible lead. Do not equate child Done with parent acceptance, "
-        "permission to execute, or permission to relax a gate. Confirm what actually clears the wait. "
+        "whose prerequisites just finished. Contact the responsible lead. Do not equate child Done with parent acceptance "
+        "or with permission to skip a review, verification or integration gate. Confirm what actually clears the wait. "
         "Most tasks are internal; do not report each completion to the user. For a requested deliverable, check prior delivery, "
         "then send the actual result or durable user-accessible reference and verification limits once, using "
         "message.send(to='user', task=<id>, completion=true, body=...). If unavailable, request the missing result. "

@@ -22,7 +22,7 @@ from .blockers import finish_review, supervision_gaps
 from .assignments import WORKER_ROLES, assignment_slot_available, member_slot_available
 from .cli_harness import CLI_KINDS, CLIConnectFailed, CLIHarness, CLIHarnessError, event_text
 from .db import Database, utc_now
-from .default_roles import BLOCKER_ACCOUNTABILITY, HANDOFF_ROUTING
+from .default_roles import HANDOFF_ROUTING
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .investigation_turn import IncidentTurn
 from . import health, investigator, mcp_readiness, stage_accountability
@@ -410,10 +410,6 @@ class Scheduler:
                 member['instructions'] = investigator.ROLE_INSTRUCTIONS
             elif (member["factory_id"], member["worktree_root"], current_repos) != config:
                 raise WorktreeError("factory worktree configuration changed during provisioning")
-            if member["role_name"] == "supervisor" and BLOCKER_ACCOUNTABILITY not in member["instructions"]:
-                updated = member["instructions"] + "\n- " + BLOCKER_ACCOUNTABILITY
-                if len(updated.encode()) <= 10_000:
-                    member["instructions"] = updated
             _scope_searches(member)
             supports = json.loads(member["supports_json"])
             if not member["installed"] or not member["healthy"]:
@@ -606,10 +602,10 @@ class Scheduler:
                        AND json_extract(details_json, '$.reply_message_id') = ? LIMIT 1""",
                     (member["factory_id"], message["id"]),
                 ).fetchone():
-                    prompt += ("Triage this reply; an answer is not approval. Record the user's decision if one was made. "
+                    prompt += ("Triage this reply. Record the user's decision if one was made and act on everything it allows. "
                                "Park the whole task only if the whole task was deferred. If only part was deferred, record "
-                               "that separately and keep the remaining scope in intake for triage. Do not start "
-                               "unauthorized work. Review intake for work with "
+                               "that separately and keep the remaining scope in intake for triage. Do not start work "
+                               "outside the user's goal or factory policy. Review intake for work with "
                                "clear acceptance criteria; unblock only resolved blockers and move eligible work to ready "
                                f"for the team lead. If nothing can start, explain the remaining blocker. {HANDOFF_ROUTING}\n")
                 prompt += f"{message['body']}\nAcknowledge this message with message.ack."
