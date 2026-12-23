@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
+import time
 from typing import Any
 
 from .mcp_readiness import digest, report
@@ -88,11 +90,16 @@ _TOOLS = {
 }
 
 
-def create_mcp(service: Any, probes=None) -> tuple[StreamableHTTPSessionManager, Any]:
+def catalog_digest() -> str:
+    return hashlib.sha256(json.dumps(_TOOLS, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def create_mcp(service: Any, probes=None, listings=None) -> tuple[StreamableHTTPSessionManager, Any]:
     """Return a session manager and mountable ASGI endpoint.
 
     The host must run ``manager.run()`` for its lifespan. Member operations
     require the service's atomic ``execute_member`` authorization boundary.
+    ``listings`` records when each member token last listed the tools.
     """
     server = Server("Xpedtr")
 
@@ -111,6 +118,18 @@ def create_mcp(service: Any, probes=None) -> tuple[StreamableHTTPSessionManager,
             )
             for name, (_, properties, required) in _TOOLS.items()
         ]
+
+    listing = server.request_handlers[types.ListToolsRequest]
+
+    async def record_listing(request):
+        # The SDK also runs this handler without a request to validate a tool call; only a client request counts.
+        http = server.request_context.request if request is not None and listings is not None else None
+        token = http.headers.get("authorization", "").partition(" ")[2] if http else ""
+        if token:
+            listings[digest(token)] = time.monotonic()
+        return await listing(request)
+
+    server.request_handlers[types.ListToolsRequest] = record_listing
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent] | types.CallToolResult:

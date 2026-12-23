@@ -1,6 +1,7 @@
 """Proof of board access for one scheduled harness connection."""
 
 import hashlib
+import json
 import secrets
 from dataclasses import dataclass, field
 
@@ -85,10 +86,12 @@ def needs_check(con, member_id):
 
 
 def needs_reconciliation(con, member_id):
-    row = con.execute("""SELECT type FROM events WHERE member_id=?
+    """Return the pending reconciliation's reason, or None once a turn was started for it."""
+    row = con.execute("""SELECT type, data_json FROM events WHERE member_id=?
         AND type IN ('mcp.reconciliation_pending','mcp.reconciliation_started') ORDER BY id DESC LIMIT 1""",
         (member_id,)).fetchone()
-    return row and row[0] == 'mcp.reconciliation_pending'
+    if row and row[0] == 'mcp.reconciliation_pending':
+        return json.loads(row[1]).get('reason') or 'mcp_restored'
 
 
 def tool_failure(update):

@@ -25,7 +25,8 @@ from .db import Database, utc_now
 from .default_roles import HANDOFF_ROUTING
 from .dispatch import UNOWNED_WORK, actionable_review, dispatch_ready
 from .investigation_turn import IncidentTurn
-from . import health, investigator, mcp_readiness, stage_accountability
+from . import health, investigator, mcp_readiness, stage_accountability, tool_refresh
+from .mcp_server import catalog_digest
 from .service import Service, can_reply_to_chat
 from .supervision import next_review
 from .transcript import Transcript
@@ -165,6 +166,7 @@ class Scheduler:
         mcp_command: str,
         service: Service | None = None,
         probes: dict[str, mcp_readiness.Probe] | None = None,
+        tool_listings: dict[str, float] | None = None,
         mcp_args: Sequence[str] = ("mcp-stdio",),
         permission: PermissionHandler = _deny_permission,
         mcp_http_url: str | None = None,
@@ -175,6 +177,8 @@ class Scheduler:
         self.db = db
         self.service = service or Service(db)
         self.probes = probes
+        self.tool_listings = tool_listings
+        self.tool_reloads: dict[str, asyncio.Future[None]] = {}
         self.mcp_command = mcp_command
         self.mcp_args = list(mcp_args)
         self.permission = permission
@@ -1059,6 +1063,78 @@ class Scheduler:
                 finally:
                     self.probes.pop(key, None)
 
+            digest = catalog_digest()
+
+            async def reload_tools(session):
+                """Ask Xkodr to list the board tools again. None: already current; otherwise the error, if any."""
+                with self.db.connect() as con:
+                    if not tool_refresh.stale(con, member_id, session, digest):
+                        return None
+                try:
+                    socket = str(tool_refresh.control_socket(client.args, client.env)[0])
+                    if socket not in self.tool_reloads:
+                        # One request covers every thread the app-server has loaded.
+                        self.tool_reloads[socket] = asyncio.ensure_future(tool_refresh.reload(socket))
+                    await asyncio.shield(self.tool_reloads[socket])
+                except Exception as error:
+                    return str(error)
+                return ''
+
+            async def confirm_tools(session, error, since):
+                """Record the catalog only after this member's bridge listed it for the opened session."""
+                deadline = time.monotonic() + 10
+                while error is not None and self.tool_listings.get(key, 0) < since and time.monotonic() < deadline:
+                    await asyncio.sleep(0.2)
+                with self.db.transaction() as con:
+                    if not tool_refresh.stale(con, member_id, session, digest):
+                        return
+                    if error is None or self.tool_listings.get(key, 0) >= since:
+                        self._event(con, member, "mcp.tools_current", {"digest": digest, "session_ref": session})
+                        if error is not None:
+                            self._event(con, member, "mcp.reconciliation_pending", {"reason": "tools_refreshed"})
+                        return
+                    reason = error or "the thread did not list the board tools again"
+                    data = {"digest": digest, "session_ref": session, "reason": reason}
+                    try:
+                        socket, managed_socket = tool_refresh.control_socket(client.args, client.env)
+                    except ValueError:
+                        managed_socket = False
+                    if managed_socket:
+                        data["inbox_id"] = tool_refresh.request_restart(
+                            self.service, con, member, session, digest, socket, reason)
+                    self._event(con, member, "mcp.tools_refresh_failed", data)
+
+            async def restart_harness(approval, socket):
+                with turn_admission(self.db.path.parent, exclusive=True) as quiet:
+                    with self.db.connect() as con:
+                        if not quiet or con.execute("SELECT 1 FROM members WHERE status='busy' AND id<>?",
+                                                    (member_id,)).fetchone():
+                            return  # Every other member finishes its turn first.
+                    if not self._set_status(member_id, "busy", ("idle",)):
+                        return
+                    with self.db.transaction() as con:
+                        # The approval is spent before the restart, so a crash can never repeat it.
+                        granted = con.execute("""SELECT 1 FROM inbox_items WHERE id=? AND status='approved'
+                            AND json_extract(details_json,'$.used_event') IS NULL""", (approval,)).fetchone()
+                        if granted:
+                            event = self._event(con, member, "harness.restart_started",
+                                                {"inbox_id": approval, "session_ref": session_ref, "digest": digest})
+                            con.execute("UPDATE inbox_items SET details_json=json_set(details_json,'$.used_event',?) WHERE id=?",
+                                        (event, approval))
+                    if not granted:
+                        self._set_status(member_id, "idle", ("busy",))
+                        return
+                    self.tool_reloads.pop(socket, None)
+                    try:
+                        await asyncio.to_thread(tool_refresh.restart, member["command"], client.env, socket)
+                        outcome = "harness.restart_finished", {"inbox_id": approval}
+                    except Exception as error:
+                        outcome = "harness.restart_failed", {"inbox_id": approval, "reason": str(error)[:300]}
+                    with self.db.transaction() as con:
+                        self._event(con, member, *outcome)
+                    await reconnect(ACPError("Harness restarted"), 0)
+                    self._set_status(member_id, "idle", ("busy",))
+
             async def connect(*, recovering_board=False):
                 nonlocal session_ref, episode
                 transport_only = False
@@ -1072,6 +1148,7 @@ class Scheduler:
                         with self.db.transaction() as connection:
                             self._event(connection, member, "member.launch_attempted", {})
                         attempted_open = True
+                        resumed, since = session_ref, time.monotonic()
                         opened = await asyncio.wait_for(client.open_session(
                             mcp_stdio_command=self.mcp_command,
                             mcp_stdio_args=[*self.mcp_args, "--member-token-file", member["token_file"]],
@@ -1083,6 +1160,7 @@ class Scheduler:
                             with self.db.transaction() as con:
                                 con.execute("UPDATE members SET session_ref=? WHERE id=? AND token_hash=?",
                                             (opened, member_id, key))
+                            refresh = await reload_tools(opened) if refreshable and resumed else None
                             try:
                                 await check_board()
                             except Exception as error:
@@ -1090,6 +1168,8 @@ class Scheduler:
                                 if recovering_board:
                                     raise MCPUnavailable("MCP readiness check failed") from error
                                 raise ACPError("MCP readiness check failed") from error
+                            if refreshable:
+                                await confirm_tools(opened, refresh, since)
                         return opened
                     except Exception as error:
                         if recovering_board and isinstance(error, MCPUnavailable):
@@ -1142,6 +1222,8 @@ class Scheduler:
                         raise asyncio.CancelledError
                 client = await make_client()
 
+            refreshable = (verify and self.tool_listings is not None and member["harness_kind"] not in CLI_KINDS
+                           and tool_refresh.is_xkodr(member))
             opening_status = "starting"
             if verify or (isinstance(client, CLIHarness) and not member["session_ref"]):
                 await reserve_turn()
@@ -1278,6 +1360,7 @@ class Scheduler:
                 with self.db.connect() as con:
                     board_degraded = verify and mcp_readiness.needs_check(con, member_id)
                     reconcile_board = verify and mcp_readiness.needs_reconciliation(con, member_id)
+                    restart = refreshable and tool_refresh.approved_restart(con, member, session_ref, digest)
                 if not board_degraded and isinstance(client, ACPClient) and (client.read_error or client.process and client.process.returncode is not None):
                     error = ACPError(client.model_error or client.read_error or "ACP process exited")
                     if not _connection_error(error):
@@ -1314,13 +1397,19 @@ class Scheduler:
                                     self._set_status(member_id, 'idle', ('busy',))
                         await asyncio.sleep(self.poll_interval)
                         continue
+                    if restart:
+                        await restart_harness(*restart)
+                        await asyncio.sleep(self.poll_interval)
+                        continue
                     if reconcile_board:
                         with turn_admission(self.db.path.parent) as admitted:
                             if admitted and self._set_status(member_id, "busy", ("idle",)):
                                 with self.db.transaction() as con:
                                     self._event(con, member, "mcp.reconciliation_started", {})
                                 work_in_flight = True
+                                refreshed = reconcile_board == "tools_refreshed"
                                 reconciled = await send_prompt(
+                                    tool_refresh.CONTINUE if refreshed else
                                     'Xpedtr event: MCP restored. Check the preceding work turn against current '
                                     'board state and reconcile anything still outstanding within your role. '
                                     'Do not replay completed or uncertain actions. Record any remaining blocker.',
@@ -1328,7 +1417,8 @@ class Scheduler:
                                 )
                                 if reconciled is None:
                                     with self.db.transaction() as con:
-                                        self._event(con, member, "mcp.reconciliation_pending", {})
+                                        self._event(con, member, "mcp.reconciliation_pending",
+                                                    {"reason": reconcile_board} if refreshed else {})
                                 elif not reconciled:
                                     return
                                 else:

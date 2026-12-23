@@ -41,9 +41,10 @@ def create_app(service: Service, token: str, port: int) -> Starlette:
     sessions: set[str] = set()
     host = f"127.0.0.1:{port}"
     probes = {}
-    mcp_manager, mcp_endpoint = create_mcp(service, probes)
+    listings = {}
+    mcp_manager, mcp_endpoint = create_mcp(service, probes, listings)
     scheduler = Scheduler(
-        service.db, service=service, probes=probes,
+        service.db, service=service, probes=probes, tool_listings=listings,
         mcp_command=sys.executable,
         mcp_args=("-m", "xpedtr.cli", "mcp-stdio"),
         mcp_http_url=f"http://{host}/mcp/",

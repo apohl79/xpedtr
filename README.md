@@ -94,6 +94,21 @@ a reported provider connection refusal if no work was observed. If the connectio
 new session might already have started, Xpedtr retries the connection but does
 not repeat that operation without confirmation.
 
+An Xkodr thread that stays loaded in the shared app-server, for example while it
+is open in the desktop app, keeps the board tools it listed when it was loaded.
+After an Xpedtr update changes the tools, the daemon asks the app-server to reload
+its MCP servers when it resumes such a session. The reload applies to every loaded
+thread, including sessions outside Xpedtr, at the start of that thread's next turn;
+it does not interrupt a running turn. Once the member's bridge has listed the tools
+again, the member gets one prompt to continue from current board state without
+repeating earlier actions. If the tools are not listed again, nothing is restarted:
+**Inbox** shows a request to restart the app-server. A restart ends every session on
+that app-server, so approve it only when those sessions can stop. The approval is
+single-use and covers one member, session and tool set. Xpedtr waits until none of
+its members is in a turn, restarts once through `xkodr app-server daemon restart`,
+reloads the same session and sends the same single prompt. A rejected or spent
+request is not filed again. Requests are only filed for the default app-server socket.
+
 The monitor can repair a missing delivery receipt and restart a failed scheduler
 polling loop without a model. For other incidents it schedules a factory member
 with the investigator role and prefers its saved session for the next incident.

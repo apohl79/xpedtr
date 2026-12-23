@@ -4192,6 +4192,15 @@ class Service:
                         raise ServiceError(f"card changed since this request; reject it and ask again ({error})") from error
                     if release != details.get("release_event"):
                         raise ServiceError("card changed since this request; reject it and ask again")
+            if row["kind"] == "approval" and details.get("type") == "harness.restart":
+                if status == "answered":
+                    raise ServiceError("this request must be approved or rejected")
+                if status == "approved" and not connection.execute(
+                    """SELECT 1 FROM members WHERE id=? AND factory_id=? AND session_ref=?
+                       AND status NOT IN ('stopped','failed')""",
+                    (details.get("member_id"), factory["id"], details.get("session_ref")),
+                ).fetchone():
+                    raise ServiceError("member or session changed since this request; reject it")
             answer = data.get("answer", data.get("choice"))
             connection.execute(
                 "UPDATE inbox_items SET status = ?, answer_json = ?, resolved_at = ? WHERE id = ?",
