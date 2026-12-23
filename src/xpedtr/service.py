@@ -101,6 +101,7 @@ MEMBER_INPUTS = {
     "member.stop": {"id"},
     "task.assignment.release": {"id", "expected_member", "clear_member_wait"},
     "task.link": {"id", "parent_id", "expected_parent_id"},
+    "task.dependencies.remove": {"id", "remove", "expected"},
     "task.implementation.complete": {"id", "child", "expected_member", "reason", "approval"},
     "evidence.reconcile": {"task_id", "child", "sha256", "review", "verify", "decision", "revision"},
     "member.list": set(),
@@ -352,6 +353,7 @@ class Service:
             "evidence.add": self.evidence_add,
             "evidence.reconcile": self.evidence_reconcile,
             "task.link": self.task_link,
+            "task.dependencies.remove": self.task_dependencies_remove,
         }
         handler = handlers.get(operation)
         if handler is None:
@@ -431,7 +433,7 @@ class Service:
                             allowed = True
             if operation in {"factory.review_later", "task.assignment.release", "task.implementation.complete", "repo.add", "repo.remove"}:
                 allowed = member["role_name"] == "supervisor"
-            if operation in {"task.link", "evidence.reconcile"}:
+            if operation in {"task.link", "evidence.reconcile", "task.dependencies.remove"}:
                 allowed = member["role_name"] == "supervisor" or permitted("task.link")
             if operation in {"message.ack", "message.receipt"}:
                 allowed = True
@@ -4663,6 +4665,44 @@ class Service:
             connection.execute("UPDATE tasks SET parent_id=?, updated_at=? WHERE id=?", (parent_id, utc_now(), task_id))
             self._event(connection, factory["id"], actor, "task.linked", task_id=task_id, member_id=member_id,
                         data={"parent_id": parent_id, "previous_parent_id": expected})
+            return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+
+    def task_dependencies_remove(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Drop scheduling dependencies of an unassigned Ready task. Nothing else about any task changes."""
+        task_id, remove, expected = data.get("id"), data.get("remove"), data.get("expected")
+        if not isinstance(task_id, str) or not task_id or any(
+            not isinstance(ids, list) or not ids or len(set(ids)) != len(ids)
+            or any(not isinstance(item, str) or not item for item in ids) for ids in (remove, expected)
+        ):
+            raise ServiceError("task id, the dependencies to remove and the task's expected dependencies are required")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            task = connection.execute(
+                "SELECT state, stage, assignee_id FROM tasks WHERE id=? AND factory_id=?", (task_id, factory["id"])
+            ).fetchone()
+            if task is None:
+                raise ServiceError(f"task not found: {task_id}")
+            if task["state"] != "ready" or task["stage"] != "ready" or task["assignee_id"] is not None:
+                raise ServiceError("dependencies can only be removed from an unassigned Ready task")
+            current = [row[0] for row in connection.execute(
+                "SELECT depends_on_id FROM task_dependencies WHERE task_id=? ORDER BY depends_on_id", (task_id,))]
+            if sorted(expected) != current:
+                raise ServiceError("task dependencies changed; expected dependencies do not match")
+            if not set(remove) <= set(current):
+                raise ServiceError("only an existing dependency of this task can be removed")
+            connection.executemany(
+                "DELETE FROM task_dependencies WHERE task_id=? AND depends_on_id=?", [(task_id, item) for item in remove])
+            self._event(connection, factory["id"], actor, "task.dependencies_removed", task_id=task_id, member_id=member_id,
+                        data={"removed": sorted(remove), "previous": current,
+                              "remaining": sorted(set(current) - set(remove))})
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
 
     def evidence_reconcile(

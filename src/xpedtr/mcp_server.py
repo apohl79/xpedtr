@@ -67,6 +67,11 @@ _TOOLS = {
         "parent_id": {**_STRING, "description": "New parent task in this factory; omit to remove the parent"},
         "expected_parent_id": {**_STRING, "description": "The task's current parent from task.get; omit if it has none"},
     }, ["id"]),
+    "task.dependencies.remove": ("task.dependencies.remove", {
+        "id": {**_STRING, "description": "Unassigned Ready task that loses the dependencies; coordinators only. Its stage, owner, parent and gates do not change"},
+        "remove": {**_LIST, "description": "Dependencies to drop: task ids from this task's depends_on in task.get"},
+        "expected": {**_LIST, "description": "The task's complete current depends_on from task.get; the call is refused if it changed"},
+    }, ["id", "remove", "expected"]),
     "evidence.reconcile": ("evidence.reconcile", {
         "task": {**_STRING, "description": "Unfinished parent task that receives the record; its stage and gates do not change"},
         "child": {**_STRING, "description": "Done child of that task with distinct implementer, reviewer and verifier"},

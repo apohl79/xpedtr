@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -306,3 +307,81 @@ def test_delayed_spawn_after_stage_releases_assignee_only_gets_role(factory):
     assert 'Role: reviewer' in prompt and task not in prompt
     scheduler._finish_item(member, kind, eid)
     assert scheduler._next(member) is None
+
+
+def test_coordinator_removes_only_named_dependencies_of_an_unassigned_ready_task(factory):
+    service, fid = factory
+    service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
+    call, op = service.execute_member, 'task.dependencies.remove'
+    lead, supervisor, worker = (service.member_spawn({'role': role}, factory_id=fid)
+                                for role in ('team-lead', 'supervisor', 'implementer'))
+    gate = ready(service, fid, 'real prerequisite')
+    upstream = ready(service, fid, 'parent prerequisite')
+    parent = ready(service, fid, 'parent', [upstream])
+    chain = []
+    for index in range(5):
+        chain.append(service.task_create({
+            'title': f'child {index}', 'parent_id': parent, 'acceptance_criteria': ['observable'],
+            'depends_on': chain[-1:] + ([gate] if index == 4 else []),
+        }, factory_id=fid)['id'])
+        service.task_transition({'id': chain[-1], 'to': 'ready'}, factory_id=fid)
+    show = lambda task: service.task_show({'id': task}, factory_id=fid)
+    woken = lambda: {e['task_id'] for e in events(service, 'scheduler.ready_work')}
+    edge = lambda index, **change: {'id': chain[index], 'remove': [chain[index - 1]],
+                                    'expected': sorted(chain[index - 1:index] + ([gate] if index == 4 else [])), **change}
+    snapshot = lambda: ([show(task) for task in (gate, upstream, parent, *chain)], len(events(service, 'task.dependencies_removed')))
+
+    dispatch_ready(service)
+    assert woken() == {gate, upstream, chain[0]}
+    with pytest.raises(ServiceError, match='task dependency is not done'):
+        call(lead['member_token'], 'member.spawn', {'role': 'implementer', 'task': chain[1]})
+
+    before = snapshot()
+    with pytest.raises(ServiceError, match='permission denied'):
+        call(worker['member_token'], op, edge(1))
+    elsewhere = service.factory_create({'name': 'elsewhere', 'bootstrap_supervisor': False})['id']
+    with pytest.raises(ServiceError, match='task not found'):
+        call(service.member_spawn({'role': 'team-lead'}, factory_id=elsewhere)['member_token'], op, edge(1))
+    for change, error in [
+        ({'expected': [chain[1]]}, 'expected dependencies do not match'),
+        ({'expected': [chain[3]]}, 'expected dependencies do not match'),
+        ({'expected': [chain[3], gate, upstream]}, 'expected dependencies do not match'),
+        ({'remove': [upstream]}, 'only an existing dependency'),
+        ({'remove': []}, 'are required'), ({'remove': [chain[3], chain[3]]}, 'are required'),
+        ({'remove': 'all'}, 'are required'), ({'id': 'task_missing'}, 'task not found'),
+    ]:
+        with pytest.raises(ServiceError, match=error):
+            call(lead['member_token'], op, edge(4, **change))
+    with pytest.raises(ServiceError, match='invalid member operation fields'):
+        call(lead['member_token'], op, edge(4, add=[gate]))
+    intake = service.task_create({'title': 'not ready', 'depends_on': [upstream]}, factory_id=fid)['id']
+    with pytest.raises(ServiceError, match='unassigned Ready task'):
+        call(lead['member_token'], op, {'id': intake, 'remove': [upstream], 'expected': [upstream]})
+    assert snapshot() == before and before[1] == 0 and show(intake)['depends_on'] == [upstream]
+
+    for index in (1, 2, 3):
+        result = call(lead['member_token'], op, edge(index))
+        assert result['depends_on'] == [] and (result['state'], result['stage'], result['assignee_id'], result['parent_id']) == (
+            'ready', 'ready', None, parent)
+    with pytest.raises(ServiceError, match='expected dependencies do not match'):
+        call(lead['member_token'], op, edge(1))
+    assert call(supervisor['member_token'], op, edge(4))['depends_on'] == [gate]
+    after = snapshot()
+    strip = lambda views: [{k: v for k, v in view.items() if k != 'depends_on'} for view in views]
+    assert strip(after[0]) == strip(before[0]) and show(parent)['depends_on'] == [upstream]
+    audit = events(service, 'task.dependencies_removed')
+    assert [(e['task_id'], e['member_id'], e['actor']) for e in audit] == [
+        *[(chain[i], lead['id'], lead['id']) for i in (1, 2, 3)], (chain[4], supervisor['id'], supervisor['id'])]
+    assert json.loads(audit[-1]['data_json']) == {
+        'removed': [chain[3]], 'previous': sorted([chain[3], gate]), 'remaining': [gate]}
+
+    dispatch_ready(service)
+    assert woken() == {gate, upstream, *chain[:4]}
+    owners = [call(lead['member_token'], 'member.spawn', {'role': 'implementer', 'task': task})['id'] for task in chain[:4]]
+    assert len(set(owners)) == 4 and [show(task)['assignee_id'] for task in chain[:4]] == owners
+    with pytest.raises(ServiceError, match=f'task dependency is not done: {gate}'):
+        call(lead['member_token'], 'member.spawn', {'role': 'implementer', 'task': chain[4]})
+    with pytest.raises(ServiceError, match=f'task dependency is not done: {upstream}'):
+        call(lead['member_token'], 'member.spawn', {'role': 'implementer', 'task': parent})
+    with pytest.raises(ServiceError, match='unassigned Ready task'):
+        call(lead['member_token'], op, {'id': chain[1], 'remove': [chain[0]], 'expected': [chain[0]]})
