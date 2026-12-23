@@ -1080,7 +1080,7 @@ class Scheduler:
                         self.tool_reloads[socket] = time.monotonic(), request
                     await asyncio.shield(request)
                 except Exception as error:
-                    if self.tool_reloads.get(socket, (0, None))[1] is request:
+                    if request is not None and self.tool_reloads.get(socket, (0, None))[1] is request:
                         del self.tool_reloads[socket]  # A later resume asks again.
                     return str(error)
                 return ''
