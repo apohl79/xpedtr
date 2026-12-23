@@ -11,7 +11,8 @@ from .service import _id
 
 RESTART = "harness.restart"
 CONTINUE = ("Xpedtr event: board tools refreshed. Discover the current Xpedtr tools again before relying on an "
-            "earlier tool list. Continue work that waited on a missing tool from current board state. "
+            "earlier tool list. Check the preceding work turn against current board state and continue anything "
+            "still outstanding within your role, including work that waited on a missing tool. "
             "Do not replay completed or uncertain actions. Record any remaining blocker.")
 
 
@@ -88,9 +89,14 @@ def approved_restart(con, member, session, digest):
     return tuple(row) if row else None
 
 
+def manager(command):
+    """The Xkodr CLI installed beside the adapter; only it may restart the app-server."""
+    return Path(command).parent / "xkodr"
+
+
 def restart(command, env, socket):
     """Restart the app-server through Xkodr's own daemon manager and confirm it serves the same socket."""
-    result = subprocess.run([str(Path(command).parent / "xkodr"), "app-server", "daemon", "restart"],
+    result = subprocess.run([str(manager(command)), "app-server", "daemon", "restart"],
                             env=env, capture_output=True, text=True, timeout=180)
     try:
         report = json.loads(result.stdout.strip().splitlines()[-1])

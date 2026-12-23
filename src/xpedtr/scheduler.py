@@ -178,7 +178,7 @@ class Scheduler:
         self.service = service or Service(db)
         self.probes = probes
         self.tool_listings = tool_listings
-        self.tool_reloads: dict[str, asyncio.Future[None]] = {}
+        self.tool_reloads: dict[str, tuple[float, asyncio.Future[None]]] = {}
         self.mcp_command = mcp_command
         self.mcp_args = list(mcp_args)
         self.permission = permission
@@ -1070,13 +1070,18 @@ class Scheduler:
                 with self.db.connect() as con:
                     if not tool_refresh.stale(con, member_id, session, digest):
                         return None
+                socket = request = None
                 try:
                     socket = str(tool_refresh.control_socket(client.args, client.env)[0])
-                    if socket not in self.tool_reloads:
-                        # One request covers every thread the app-server has loaded.
-                        self.tool_reloads[socket] = asyncio.ensure_future(tool_refresh.reload(socket))
-                    await asyncio.shield(self.tool_reloads[socket])
+                    sent, request = self.tool_reloads.get(socket, (0.0, None))
+                    if request is None or time.monotonic() - sent > 30:
+                        # One request covers every loaded thread, so members resuming together share it.
+                        request = asyncio.ensure_future(tool_refresh.reload(socket))
+                        self.tool_reloads[socket] = time.monotonic(), request
+                    await asyncio.shield(request)
                 except Exception as error:
+                    if self.tool_reloads.get(socket, (0, None))[1] is request:
+                        del self.tool_reloads[socket]  # A later resume asks again.
                     return str(error)
                 return ''
 
@@ -1099,19 +1104,22 @@ class Scheduler:
                         socket, managed_socket = tool_refresh.control_socket(client.args, client.env)
                     except ValueError:
                         managed_socket = False
-                    if managed_socket:
+                    if managed_socket and tool_refresh.manager(member["command"]).is_file():
                         data["inbox_id"] = tool_refresh.request_restart(
                             self.service, con, member, session, digest, socket, reason)
                     self._event(con, member, "mcp.tools_refresh_failed", data)
 
             async def restart_harness(approval, socket):
+                """Restart once for a spent approval. False: not now, so this member keeps working."""
                 with turn_admission(self.db.path.parent, exclusive=True) as quiet:
                     with self.db.connect() as con:
                         if not quiet or con.execute("SELECT 1 FROM members WHERE status='busy' AND id<>?",
                                                     (member_id,)).fetchone():
-                            return  # Every other member finishes its turn first.
+                            return False  # Every other member finishes its turn first.
+                    if not tool_refresh.manager(member["command"]).is_file():
+                        return False
                     if not self._set_status(member_id, "busy", ("idle",)):
-                        return
+                        return False
                     with self.db.transaction() as con:
                         # The approval is spent before the restart, so a crash can never repeat it.
                         granted = con.execute("""SELECT 1 FROM inbox_items WHERE id=? AND status='approved'
@@ -1123,7 +1131,7 @@ class Scheduler:
                                         (event, approval))
                     if not granted:
                         self._set_status(member_id, "idle", ("busy",))
-                        return
+                        return False
                     self.tool_reloads.pop(socket, None)
                     try:
                         await asyncio.to_thread(tool_refresh.restart, member["command"], client.env, socket)
@@ -1132,8 +1140,10 @@ class Scheduler:
                         outcome = "harness.restart_failed", {"inbox_id": approval, "reason": str(error)[:300]}
                     with self.db.transaction() as con:
                         self._event(con, member, *outcome)
-                    await reconnect(ACPError("Harness restarted"), 0)
+                    # Naming MCP keeps the expected disconnect from opening a connection alert.
+                    await reconnect(ACPError("Harness restarted to refresh MCP tools"), 0)
                     self._set_status(member_id, "idle", ("busy",))
+                    return True
 
             async def connect(*, recovering_board=False):
                 nonlocal session_ref, episode
@@ -1397,8 +1407,7 @@ class Scheduler:
                                     self._set_status(member_id, 'idle', ('busy',))
                         await asyncio.sleep(self.poll_interval)
                         continue
-                    if restart:
-                        await restart_harness(*restart)
+                    if restart and await restart_harness(*restart):
                         await asyncio.sleep(self.poll_interval)
                         continue
                     if reconcile_board:
