@@ -43,8 +43,9 @@ def _native_instructions(member: dict[str, Any]) -> bool:
 
 
 SEARCH_SCOPE = (
-    "Limit file searches to the assigned repositories, worktrees and specific paths explicitly authorized by the user. "
-    "Never scan the filesystem root (find /), home directory, /Users or /Volumes, or follow links outside scope. "
+    "Read freely in the factory's registered repository checkouts, your worktrees and the context or documentation "
+    "paths those repositories reference; that needs no permission. "
+    "Never scan the filesystem root (find /), home directory, /Users or /Volumes, or follow links outside that scope. "
     "Do not access Downloads, Desktop, Documents, personal app data or network shares without explicit user permission "
     "for that path. If an artifact is missing, check task evidence and ask its owner for the exact path instead "
     "of widening the search. Pass these limits to delegated agents."
@@ -383,6 +384,13 @@ class Scheduler:
         token = secrets.token_urlsafe(32)
         now = utc_now()
         with self.db.transaction() as connection:
+            # A member adopts its role's current version when a session begins, never during a turn.
+            connection.execute(
+                """UPDATE members SET role_id=COALESCE((SELECT n.id FROM roles o JOIN roles n
+                       ON n.factory_id=o.factory_id AND n.name=o.name AND n.active=1
+                       WHERE o.id=members.role_id ORDER BY n.version DESC LIMIT 1), role_id) WHERE id=?""",
+                (member_id,),
+            )
             row = connection.execute(
                 """
                 SELECT m.*, f.status AS factory_status, f.worktree_root, f.policy_json,

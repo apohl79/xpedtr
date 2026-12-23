@@ -567,12 +567,18 @@ def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
         with service.db.connect() as connection:
             row = connection.execute("SELECT status, token_hash, session_ref FROM members WHERE id = ?", (member_id,)).fetchone()
             assert tuple(row) == ("starting", None, "mock-session")
+        service.role_update({"name": "implementer", "patch": {"instructions": "Updated brief."}, "scope": "factory"},
+                            factory_id=factory["id"])
         scheduler = Scheduler(service.db, mcp_command="xpedtr", permission=permission, poll_interval=0.01)
         await scheduler.start()
         await eventually(lambda: service.member_show({"id": member_id}, factory_id=factory["id"])["status"] == "idle")
         with service.db.connect() as connection:
             new_hash = connection.execute("SELECT token_hash FROM members WHERE id = ?", (member_id,)).fetchone()[0]
             assert new_hash and original_hash != new_hash
+            # The next session adopts the updated role instead of the version the member was created with.
+            assert [row[0] for row in connection.execute(
+                "SELECT role_version FROM runs WHERE member_id = ? ORDER BY started_at", (member_id,))
+            ] == ["implementer@1", "implementer@2"]
             assert connection.execute("SELECT COUNT(*) FROM runs WHERE member_id = ?", (member_id,)).fetchone()[0] == 2
         assert log.read_text().splitlines().count("session/new") == 1
         assert log.read_text().splitlines().count("session/load") == 1
