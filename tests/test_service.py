@@ -1192,11 +1192,22 @@ def test_supervisor_completes_released_parent_implementation_only_with_operator_
                              'implementation_from_child': child, 'released_member': replacement['id'], 'approval': approval}
     assert [item['member_id'] for item in service.events({'type': 'task.assignment_released'}, factory_id=fid)
             if item['task_id'] == parent] == [replacement['id'], old['id']]
-    with pytest.raises(ServiceError, match='implement stage'):
+    with pytest.raises(ServiceError, match='already used'):
         call(sup, op, args(approval=approval))
     with pytest.raises(ServiceError, match='implement stage'):
         call(sup, op, args())
+    used = [entry for entry in service.inbox_list({'all': True}, factory_id=fid) if entry['id'] == approval][0]
+    assert (used['status'], used['details']['used_event']) == ('approved', event['id'])
     assert service.task_show({'id': sibling}, factory_id=fid)['stage'] == 'implement'
+    service.pipeline_set({'stages': ['new', 'ready', 'plan', 'implement', 'verify', 'review', 'integrate', 'done']},
+                         factory_id=fid)
+    with pytest.raises(ServiceError, match='review stage does not directly follow implement'):
+        call(sup, op, {**sibling_args, 'approval': other_card})
+    with pytest.raises(ServiceError, match='review stage does not directly follow implement'):
+        call(sup, op, sibling_args)
+    assert service.task_show({'id': sibling}, factory_id=fid)['stage'] == 'implement'
+    service.pipeline_set({'stages': ['new', 'ready', 'plan', 'implement', 'review', 'verify', 'integrate', 'done']},
+                         factory_id=fid)
 
     for role, refusal in (('implementer', 'may not own stage'), ('reviewer', 'bound to another task')):
         with pytest.raises(ServiceError, match=refusal):

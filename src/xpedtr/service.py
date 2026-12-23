@@ -3454,8 +3454,8 @@ class Service:
 
     def _released_implementation(
         self, connection: sqlite3.Connection, factory_id: str, task_id: Any, child_id: Any, expected_member: Any,
-    ) -> tuple[int, str]:
-        """Check that a finished child can stand in for a released implementer; return the release event and next stage."""
+    ) -> int:
+        """Check that a finished child can stand in for a released implementer; return the release event."""
         task = connection.execute(
             "SELECT * FROM tasks WHERE id=? AND factory_id=?", (task_id, factory_id)
         ).fetchone()
@@ -3504,9 +3504,9 @@ class Service:
                  ON next_stage.factory_id=current_stage.factory_id AND next_stage.position=current_stage.position+1
                WHERE current_stage.factory_id=? AND current_stage.name='implement'""", (factory_id,),
         ).fetchone()
-        if following is None or following["name"] == "done":
-            raise ServiceError("the implement stage has no following stage to hand the task to")
-        return released["id"], following["name"]
+        if following is None or following["name"] != "review":
+            raise ServiceError("the review stage does not directly follow implement in this pipeline")
+        return released["id"]
 
     def task_implementation_complete(
         self,
@@ -3537,7 +3537,17 @@ class Service:
             ).fetchone()
             if supervisor is None or supervisor["role_name"] != "supervisor":
                 raise ServiceError("permission denied: task.implementation.complete")
-            release, following = self._released_implementation(connection, factory["id"], task_id, child_id, expected_member)
+            item, following = None, "review"
+            if approval is not None:
+                item = connection.execute(
+                    "SELECT status, details_json FROM inbox_items WHERE id=? AND factory_id=? AND kind='approval'",
+                    (approval, factory["id"]),
+                ).fetchone() if isinstance(approval, str) else None
+                if item is None or _load(item["details_json"], {}).get("type") != "task.implementation_complete":
+                    raise ServiceError(f"approval not found: {approval}")
+                if _load(item["details_json"], {}).get("used_event"):
+                    raise ServiceError("approval was already used")
+            release = self._released_implementation(connection, factory["id"], task_id, child_id, expected_member)
             request = {"type": "task.implementation_complete", "card": task_id, "child": child_id,
                        "released_member": expected_member, "release_event": release}
             if approval is None:
@@ -3561,13 +3571,7 @@ class Service:
                 self._event(connection, factory["id"], actor, "task.implementation_completion_requested",
                             task_id=task_id, data={"inbox_id": item_id, "child": child_id, "released_member": expected_member})
                 return {"status": "approval_required", "approval": item_id}
-            item = connection.execute(
-                "SELECT status, details_json FROM inbox_items WHERE id=? AND factory_id=? AND kind='approval'",
-                (approval, factory["id"]),
-            ).fetchone() if isinstance(approval, str) else None
-            details = _load(item["details_json"], {}) if item else {}
-            if details.get("type") != request["type"]:
-                raise ServiceError(f"approval not found: {approval}")
+            details = _load(item["details_json"], {})
             if details.get("card") != task_id:
                 raise ServiceError("approval is for a different card")
             if any(details.get(key) != value for key, value in request.items()):
@@ -3583,6 +3587,11 @@ class Service:
                 connection, factory["id"], actor, "task.transitioned", task_id=task_id,
                 data={"from": "implement", "to": following, "note": reason.strip(),
                       "implementation_from_child": child_id, "released_member": expected_member, "approval": approval},
+            )
+            connection.execute(
+                """UPDATE inbox_items SET details_json=json_set(details_json,'$.used_event',
+                       (SELECT MAX(id) FROM events WHERE factory_id=? AND task_id=? AND type='task.transitioned')) WHERE id=?""",
+                (factory["id"], task_id, approval),
             )
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
 
@@ -4171,7 +4180,7 @@ class Service:
                 if status == "approved":
                     try:
                         release = self._released_implementation(
-                            connection, factory["id"], details.get("card"), details.get("child"), details.get("released_member"))[0]
+                            connection, factory["id"], details.get("card"), details.get("child"), details.get("released_member"))
                     except ServiceError as error:
                         raise ServiceError(f"card changed since this request; reject it and ask again ({error})") from error
                     if release != details.get("release_event"):

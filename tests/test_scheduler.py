@@ -265,7 +265,8 @@ def test_worker_with_single_repo_task_launches_inside_its_own_worktree_of_that_r
     asyncio.run(scenario())
 
 
-def test_workers_on_a_multi_repo_card_each_launch_in_their_own_directory_never_the_factory_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize("named", [True, False])
+def test_workers_on_a_multi_repo_card_each_launch_in_their_own_directory_never_the_factory_root(tmp_path, monkeypatch, named):
     repos = [make_repository(tmp_path / name) for name in ("source-a", "source-b")]
     root = tmp_path / "trees"
     log = tmp_path / "launches"
@@ -294,27 +295,40 @@ def test_workers_on_a_multi_repo_card_each_launch_in_their_own_directory_never_t
         })
         fid = factory["id"]
         repo_ids = [repo["id"] for repo in factory["repos"]]
-        task = service.execute("task.create", {"title": "Assess both repositories", "repo_ids": repo_ids,
+        task = service.execute("task.create", {"title": "Assess both repositories", "repo_ids": repo_ids if named else [],
                                                "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
         for stage in ("ready", "plan", "implement"):
             service.task_transition({"id": task, "to": stage}, factory_id=fid)
-        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
-        await scheduler.start()
         placed = {}
-        try:
-            for role, following in (("implementer", "review"), ("reviewer", "verify"), ("verifier", "integrate")):
-                mid = service.execute("member.spawn", {"role": role, "harness": "fixture", "task": task}, factory_id=fid)["id"]
+
+        async def open_member(mid, method):
+            scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+            seen = len(log.read_text().splitlines()) if log.exists() else 0
+            await scheduler.start()
+            try:
+                await eventually(lambda: log.exists() and len(log.read_text().splitlines()) > seen)
                 await eventually(lambda: service.member_show({"id": mid}, factory_id=fid)["status"] == "idle")
-                own = root / mid
-                assert ["session/new", str(own), str(own)] in map(json.loads, log.read_text().splitlines())
-                assert service.member_open({"id": mid}, factory_id=fid)["cwd"] == str(own)
-                for repo in repo_ids:
-                    assert subprocess.run(["git", "-C", str(own / repo), "rev-parse", "--show-toplevel"], check=True,
-                                          capture_output=True, text=True).stdout.strip() == str(own / repo)
-                placed[role] = own
-                service.task_transition({"id": task, "to": following, "actor_member_id": mid}, factory_id=fid)
-        finally:
-            await scheduler.close()
+            finally:
+                await scheduler.close()
+            own = root / mid
+            assert list(map(json.loads, log.read_text().splitlines()[seen:])) == [[method, str(own), str(own)]]
+            assert service.member_open({"id": mid}, factory_id=fid)["cwd"] == str(own)
+            for repo in repo_ids:
+                assert subprocess.run(["git", "-C", str(own / repo), "rev-parse", "--show-toplevel"], check=True,
+                                      capture_output=True, text=True).stdout.strip() == str(own / repo)
+            return own
+
+        moved_root = tmp_path / "moved-root"
+        for role, following in (("implementer", "review"), ("reviewer", "verify"), ("verifier", "integrate")):
+            mid = service.execute("member.spawn", {"role": role, "harness": "fixture", "task": task}, factory_id=fid)["id"]
+            placed[role] = await open_member(mid, "session/new")
+            # Resume stays in the launch directory even after the factory's worktree root changes.
+            service.factory_update({"patch": {"worktree_root": str(moved_root)}}, factory_id=fid)
+            assert await open_member(mid, "session/load") == placed[role]
+            assert not moved_root.exists() and not (placed[role] / mid).exists()
+            service.factory_update({"patch": {"worktree_root": str(root)}}, factory_id=fid)
+            service.task_transition({"id": task, "to": following, "actor_member_id": mid}, factory_id=fid)
+            service.member_stop({"id": mid}, factory_id=fid)
         launched = [json.loads(line)[1:] for line in log.read_text().splitlines()]
         assert len(set(placed.values())) == 3 and all([str(root)] * 2 != entry for entry in launched)
         assert all(not path.is_relative_to(other) for path in placed.values() for other in placed.values() if path != other)
