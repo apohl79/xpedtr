@@ -106,6 +106,7 @@ MEMBER_INPUTS = {
     "member.list": set(),
     "message.send": {"to", "body", "task_id", "in_reply_to", "completion"},
     "message.ack": {"id"},
+    "message.receipt": {"task_id", "messages", "approval"},
     "decision.record": {"question", "answer", "scope", "task_id", "links"},
     "decision.search": {"query"},
     "user.ask": {"summary", "why", "time_needed", "options", "task_id"},
@@ -331,6 +332,7 @@ class Service:
             "message.list": self.message_list,
             "message.send": self.message_send,
             "message.ack": self.message_ack,
+            "message.receipt": self.message_receipt,
             "user.ask": self.user_ask,
             "decision.list": self.decision_list,
             "decision.show": self.decision_show,
@@ -431,7 +433,7 @@ class Service:
                 allowed = member["role_name"] == "supervisor"
             if operation in {"task.link", "evidence.reconcile"}:
                 allowed = member["role_name"] == "supervisor" or permitted("task.link")
-            if operation == "message.ack":
+            if operation in {"message.ack", "message.receipt"}:
                 allowed = True
             if operation == "task.update" and not allowed and permitted("task.update.own"):
                 task = connection.execute(
@@ -3841,6 +3843,110 @@ class Service:
             self._event(connection, factory["id"], actor, "message.acknowledged", member_id=member_id, data={"message_id": message_id})
             return _dict(connection.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
 
+    def message_receipt(
+        self,
+        data: dict[str, Any],
+        *,
+        factory_id: str | None = None,
+        actor: str = "user",
+        member_id: str | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Original messages bound to a task or its children, for that task's current assignee.
+
+        Without an approval this only files a request in the operator's Inbox. Receipts are returned
+        only once the operator approved this exact assignee, task and message list. A read changes nothing.
+        """
+        denied = ServiceError("permission denied: message.receipt")
+        task_id, sources, approval = data.get("task_id"), data.get("messages"), data.get("approval")
+        if not member_id:
+            raise denied
+        if (
+            not isinstance(task_id, str) or not task_id or not isinstance(sources, list) or not 0 < len(sources) <= 20
+            or any(not isinstance(item, dict) or set(item) != {"task", "id"}
+                   or not all(isinstance(value, str) and value for value in item.values()) for item in sources)
+        ):
+            raise ServiceError("task and one to twenty messages, each with its source task and id, are required")
+        pairs = sorted({(item["task"], item["id"]) for item in sources})
+        if len(pairs) != len(sources):
+            raise ServiceError("each message may be named once")
+        with self.db.transaction() as connection:
+            factory = self._factory(connection, factory_id)
+            if connection.execute(
+                """SELECT 1 FROM tasks t JOIN members m ON m.id=t.assignee_id AND m.factory_id=t.factory_id
+                   WHERE t.id=? AND t.factory_id=? AND t.assignee_id=? AND t.state NOT IN ('done','rejected')
+                     AND m.status IN ('starting','idle','busy','blocked')""",
+                (task_id, factory["id"], member_id),
+            ).fetchone() is None:
+                raise denied
+            receipts = []
+            for source, message_id in pairs:
+                # The append-only send event must confirm the sender and the task the row names.
+                rows = connection.execute(
+                    """SELECT m.id, m.task_id, m.body, m.created_at, m.delivered_at, m.acknowledged_at,
+                              s.id AS from_id, s.handle AS from_handle, sr.name AS from_role,
+                              r.id AS to_id, r.handle AS to_handle, rr.name AS to_role,
+                              e.id AS event_id, e.ts AS event_ts
+                       FROM messages m
+                       JOIN tasks t ON t.id=m.task_id AND t.factory_id=m.factory_id
+                       JOIN members s ON s.id=m.from_member_id AND s.factory_id=m.factory_id
+                       JOIN members r ON r.id=m.to_member_id AND r.factory_id=m.factory_id
+                       LEFT JOIN roles sr ON sr.id=s.role_id
+                       LEFT JOIN roles rr ON rr.id=r.role_id
+                       JOIN events e ON e.factory_id=m.factory_id AND e.type='message.sent' AND e.task_id=m.task_id
+                            AND e.actor=m.from_member_id AND json_extract(e.data_json,'$.message_id')=m.id
+                       WHERE m.id=? AND m.factory_id=? AND m.task_id=? AND m.to_user=0 AND (t.id=? OR t.parent_id=?)""",
+                    (message_id, factory["id"], source, task_id, task_id),
+                ).fetchall()
+                if len(rows) != 1:
+                    raise ServiceError(f"receipt not available: {message_id}")
+                row = rows[0]
+                receipts.append({
+                    "id": row["id"], "task_id": row["task_id"], "body": row["body"],
+                    "from": {"member_id": row["from_id"], "handle": row["from_handle"], "role": row["from_role"]},
+                    "to": {"member_id": row["to_id"], "handle": row["to_handle"], "role": row["to_role"]},
+                    "created_at": row["created_at"], "delivered_at": row["delivered_at"],
+                    "acknowledged_at": row["acknowledged_at"],
+                    "provenance": {"event_id": row["event_id"], "type": "message.sent", "ts": row["event_ts"],
+                                   "actor": row["from_id"]},
+                })
+            request = {"type": "message.receipt", "task": task_id, "member": member_id,
+                       "messages": [list(pair) for pair in pairs]}
+            if approval is None:
+                for item in connection.execute(
+                    """SELECT id, status, details_json FROM inbox_items
+                       WHERE factory_id=? AND kind='approval' AND status IN ('open','approved')""",
+                    (factory["id"],),
+                ):
+                    if _load(item["details_json"], {}) == request:
+                        return {"status": "approved" if item["status"] == "approved" else "approval_required",
+                                "approval": item["id"]}
+                item_id = _id("approval")
+                listed = ", ".join(f"{message_id} on {source}" for source, message_id in pairs)
+                connection.execute(
+                    """INSERT INTO inbox_items(id, factory_id, kind, summary, why, details_json, created_at)
+                       VALUES (?, ?, 'approval', ?, ?, ?, ?)""",
+                    (item_id, factory["id"], f"Let the assignee of {task_id} read {len(pairs)} original message(s)",
+                     f"Member {member_id}, the current assignee of {task_id}, asks to read these original messages "
+                     f"bound to that card or its children: {listed}. Approval lets only this member read only these "
+                     "messages while it remains the assignee of the unfinished card. Nothing is acknowledged or changed.",
+                     _dump(request), utc_now()),
+                )
+                self._event(connection, factory["id"], actor, "message.receipt_requested", task_id=task_id,
+                            member_id=member_id, data={"inbox_id": item_id, "messages": request["messages"]})
+                return {"status": "approval_required", "approval": item_id}
+            item = connection.execute(
+                "SELECT status, details_json FROM inbox_items WHERE id=? AND factory_id=? AND kind='approval'",
+                (approval, factory["id"]),
+            ).fetchone() if isinstance(approval, str) else None
+            if item is None or _load(item["details_json"], {}).get("type") != "message.receipt":
+                raise ServiceError(f"approval not found: {approval}")
+            if _load(item["details_json"], {}) != request:
+                raise ServiceError("approval does not match this assignee, task and message list")
+            if item["status"] != "approved":
+                raise ServiceError("the operator has not approved this request")
+            return {"task": task_id, "approval": approval, "receipts": receipts}
+
     def user_ask(
         self,
         data: dict[str, Any],
@@ -4181,10 +4287,16 @@ class Service:
                         {"name": details["name"], "patch": details["patch"], "scope": "installation"},
                         factory_id=factory["id"], actor=actor,
                     )
-            if row["kind"] == "approval" and details.get("type") == "task.implementation_complete":
+            if row["kind"] == "approval" and details.get("type") in {"task.implementation_complete", "message.receipt"}:
                 if status == "answered":
                     raise ServiceError("this request must be approved or rejected")
-                if status == "approved":
+                if status == "approved" and details["type"] == "message.receipt":
+                    if not connection.execute(
+                        "SELECT 1 FROM tasks WHERE id=? AND factory_id=? AND assignee_id=? AND state NOT IN ('done','rejected')",
+                        (details.get("task"), factory["id"], details.get("member")),
+                    ).fetchone():
+                        raise ServiceError("assignment changed since this request; reject it")
+                elif status == "approved":
                     try:
                         release = self._released_implementation(
                             connection, factory["id"], details.get("card"), details.get("child"), details.get("released_member"))

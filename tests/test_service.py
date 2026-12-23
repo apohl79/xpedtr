@@ -1221,3 +1221,125 @@ def test_supervisor_completes_released_parent_implementation_only_with_operator_
     verifier = spawn('verifier', parent)
     done = call(verifier['member_token'], 'task.transition', {'id': parent, 'to': 'integrate'})
     assert (done['stage'], done['reviewer_id'], done['verifier_id']) == ('integrate', reviewer['id'], verifier['id'])
+
+
+def test_assignee_reads_only_operator_approved_original_messages_bound_to_its_task_or_children(service):
+    fid = assignment_factory(service)
+    service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
+    spawn = lambda role, task=None, factory=fid: service.member_spawn({'role': role, **({'task': task} if task else {})}, factory_id=factory)
+    call = service.execute_member
+    lead = spawn('team-lead')
+    parent, other = assignment_task(service, fid, 'integrate the revision'), assignment_task(service, fid, 'unrelated card')
+    child = service.task_create({'title': 'review the revision', 'acceptance_criteria': ['ok'], 'parent_id': parent}, factory_id=fid)['id']
+    grandchild = service.task_create({'title': 'nested', 'acceptance_criteria': ['ok'], 'parent_id': child}, factory_id=fid)['id']
+    owner, reviewer, outsider = spawn('integrator', parent), spawn('reviewer'), spawn('integrator', other)
+    token, send = owner['member_token'], lambda sender, to, body, task=None: call(
+        sender['member_token'], 'message.send', {'to': to, 'body': body, **({'task_id': task} if task else {})})
+    review = send(reviewer, lead['id'], '  Review of revision 13:\n\n  approved, exact text.  ', child)
+    handoff = send(lead, owner['id'], 'Accessibility handoff', parent)
+    unlinked, foreign = send(reviewer, lead['id'], 'no task'), send(reviewer, lead['id'], 'other card', other)
+    nested = send(reviewer, lead['id'], 'too deep', grandchild)
+    to_user = service.message_send({'to': 'user', 'body': 'for the operator', 'task_id': parent}, factory_id=fid, member_id=lead['id'], actor=lead['id'])
+    chat = service.message_send({'to': owner['id'], 'body': 'operator chat', 'task_id': parent}, factory_id=fid)
+    pairs = [{'task': child, 'id': review['id']}, {'task': parent, 'id': handoff['id']}]
+    args = lambda **change: {'task_id': parent, 'messages': pairs, **change}
+    snapshot = lambda: [service.message_list({}, factory_id=fid), service.execute('events', {}, factory_id=fid),
+                        service.inbox_list({'all': True}, factory_id=fid)]
+
+    before = snapshot()
+    for message, source in [(unlinked, parent), (foreign, other), (foreign, parent), (nested, grandchild), (to_user, parent),
+                            (chat, parent), (review, parent), (handoff, child), ({'id': 'msg_missing'}, parent)]:
+        with pytest.raises(ServiceError, match=f"receipt not available: {message['id']}"):
+            call(token, 'message.receipt', args(messages=[{'task': source, 'id': message['id']}]))
+    for bad in ([], [{'id': review['id']}], [{'task': child, 'id': review['id'], 'body': 'x'}], pairs + pairs[:1], 'all',
+                [{'task': child, 'id': review['id']}] * 21):
+        with pytest.raises(ServiceError, match='required|named once'):
+            call(token, 'message.receipt', args(messages=bad))
+    with pytest.raises(ServiceError, match='invalid member operation fields'):
+        call(token, 'message.receipt', args(member='x'))
+    for stranger in (lead, reviewer, outsider):
+        with pytest.raises(ServiceError, match='permission denied'):
+            call(stranger['member_token'], 'message.receipt', args())
+    with pytest.raises(ServiceError, match='permission denied'):
+        call(token, 'message.receipt', args(task_id=child))
+    with pytest.raises(ServiceError, match='permission denied'):
+        service.execute('message.receipt', args(), factory_id=fid)
+    assert snapshot() == before
+
+    request = call(token, 'message.receipt', args())
+    assert request['status'] == 'approval_required' and call(token, 'message.receipt', args(messages=pairs[::-1])) == request
+    [item] = [entry for entry in service.inbox_list({'all': True}, factory_id=fid) if entry['kind'] == 'approval']
+    assert item['id'] == request['approval'] and review['id'] in item['why'] and owner['id'] in item['why']
+    assert service.message_list({}, factory_id=fid) == before[0]
+    approved = args(approval=request['approval'])
+    with pytest.raises(ServiceError, match='has not approved'):
+        call(token, 'message.receipt', approved)
+    with pytest.raises(ServiceError, match='approved or rejected'):
+        service.inbox_answer({'id': request['approval'], 'answer': 'yes'}, factory_id=fid)
+    with pytest.raises(ServiceError, match='does not match'):
+        call(token, 'message.receipt', args(messages=pairs[:1], approval=request['approval']))
+    with pytest.raises(ServiceError, match='approval not found'):
+        call(token, 'message.receipt', args(approval='approval_missing'))
+    service.inbox_approve({'id': request['approval']}, factory_id=fid)
+    assert call(token, 'message.receipt', args()) == {'status': 'approved', 'approval': request['approval']}
+
+    before = snapshot()
+    result = call(token, 'message.receipt', approved)
+    assert snapshot() == before
+    sent = {event['data']['message_id']: event for event in service.execute('events', {'type': 'message.sent'}, factory_id=fid)}
+    stored = {row['id']: row for row in before[0]}
+    assert result['task'] == parent and result['approval'] == request['approval']
+    assert {entry['id']: entry for entry in result['receipts']} == {
+        message['id']: {
+            'id': message['id'], 'task_id': task, 'body': stored[message['id']]['body'],
+            'from': {'member_id': sender['id'], 'handle': sender['handle'], 'role': sender_role},
+            'to': {'member_id': recipient['id'], 'handle': recipient['handle'], 'role': recipient_role},
+            'created_at': message['created_at'], 'delivered_at': stored[message['id']]['delivered_at'], 'acknowledged_at': None,
+            'provenance': {'event_id': sent[message['id']]['id'], 'type': 'message.sent',
+                           'ts': sent[message['id']]['ts'], 'actor': sender['id']},
+        } for message, task, sender, sender_role, recipient, recipient_role in [
+            (review, child, reviewer, 'reviewer', lead, 'team-lead'), (handoff, parent, lead, 'team-lead', owner, 'integrator')]
+    }
+    assert stored[review['id']]['body'] == 'Review of revision 13:\n\n  approved, exact text.'
+
+    for message, source in [(foreign, other), (unlinked, parent)]:
+        with pytest.raises(ServiceError, match='receipt not available'):
+            call(token, 'message.receipt', args(messages=pairs + [{'task': source, 'id': message['id']}], approval=request['approval']))
+    with pytest.raises(ServiceError, match='does not match'):
+        call(token, 'message.receipt', args(messages=pairs[1:], approval=request['approval']))
+    for stranger in (lead, outsider):
+        with pytest.raises(ServiceError, match='permission denied'):
+            call(stranger['member_token'], 'message.receipt', approved)
+    beta = service.factory_create({'name': 'elsewhere', 'bootstrap_supervisor': False})['id']
+    beta_task = assignment_task(service, beta, 'same shape elsewhere')
+    with pytest.raises(ServiceError, match='permission denied'):
+        call(spawn('integrator', beta_task, beta)['member_token'], 'message.receipt', approved)
+
+    # A row whose task no longer matches its append-only send event is refused.
+    with service.db.transaction() as connection:
+        connection.execute('UPDATE messages SET task_id=? WHERE id=?', (parent, foreign['id']))
+    with pytest.raises(ServiceError, match='receipt not available'):
+        call(token, 'message.receipt', args(messages=[{'task': parent, 'id': foreign['id']}]))
+
+    # The grant follows the assignment: a replaced assignee keeps nothing and the next one starts over.
+    supervisor = spawn('supervisor')['member_token']
+
+    def replace(member):
+        service.member_stop({'id': member['id']}, factory_id=fid)
+        call(supervisor, 'task.assignment.release', {'id': parent, 'expected_member': member['id']})
+        return spawn('integrator', parent)
+
+    successor = replace(owner)
+    with pytest.raises(ServiceError, match='revoked'):
+        call(token, 'message.receipt', approved)
+    with pytest.raises(ServiceError, match='does not match'):
+        call(successor['member_token'], 'message.receipt', approved)
+    stale = call(successor['member_token'], 'message.receipt', args())['approval']
+    assert stale != request['approval']
+    successor = replace(successor)
+    with pytest.raises(ServiceError, match='assignment changed'):
+        service.inbox_approve({'id': stale}, factory_id=fid)
+    with service.db.transaction() as connection:
+        connection.execute("UPDATE tasks SET state='done' WHERE id=?", (parent,))
+    with pytest.raises(ServiceError, match='permission denied'):
+        call(successor['member_token'], 'message.receipt', args())

@@ -81,6 +81,13 @@ _TOOLS = {
                                      "completion": {"type": "boolean", "description": "Supervisor only: explicitly deliver a Done task result to user in chat, once per task. Requires task. No user reply needed."},
                                      "in_reply_to": {"type": "string", "description": "Operator direct message ID for a solicited chat reply to user"}}, ["to", "body"]),
     "message.ack": ("message.ack", {"id": _STRING}, ["id"]),
+    "message.receipt": ("message.receipt", {
+        "task": {**_STRING, "description": "Unfinished task you are currently assigned to"},
+        "messages": {"type": "array", "minItems": 1, "maxItems": 20, "description": "Agent-to-agent messages to read, each bound to that task or one of its direct children",
+                     "items": {"type": "object", "properties": {"task": {**_STRING, "description": "Task the message is linked to"}, "id": {**_STRING, "description": "Message id"}},
+                               "required": ["task", "id"], "additionalProperties": False}},
+        "approval": {**_STRING, "description": "Approval id returned by the first call, once the operator approved it in the Inbox. Omit to file the request; nothing is returned without it. Reading never acknowledges or changes a message"},
+    }, ["task", "messages"]),
     "decision.record": ("decision.record", {"question": _STRING, "answer": _STRING, "scope": _STRING, "task": _STRING, "links": _LIST}, ["question", "answer", "scope"]),
     "decision.search": ("decision.search", {"query": _STRING}, ["query"]),
     "user.ask": ("user.ask", {"summary": _STRING, "why": _STRING, "time_needed": _STRING, "options": _LIST, "task": _STRING}, ["summary", "why", "time_needed", "options"]),

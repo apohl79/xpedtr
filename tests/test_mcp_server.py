@@ -227,3 +227,66 @@ def test_sdk_service_factory_isolation_and_payloads(tmp_path):
                         assert result.isError and "permission denied" in result.content[0].text
 
     asyncio.run(run())
+
+
+def test_assignee_reads_approved_original_messages_over_mcp_without_changing_them(tmp_path):
+    service = Service(Database(tmp_path / "factory.db"))
+    service.setup()
+    with service.db.transaction() as connection:
+        connection.execute(
+            """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+               supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+               VALUES ('test-harness', 'acp', '/bin/true', '[]', '[]',
+               '{"native_resume_verified":true}', '{}', 0, 1, 1, 'now', 'now')"""
+        )
+    fid = service.factory_create({"name": "receipts", "bootstrap_supervisor": False})["id"]
+    parent = service.task_create({"title": "integrate", "acceptance_criteria": ["ok"]}, factory_id=fid)["id"]
+    service.task_transition({"id": parent, "to": "ready"}, factory_id=fid)
+    child = service.task_create({"title": "review", "acceptance_criteria": ["ok"], "parent_id": parent}, factory_id=fid)["id"]
+    owner = service.member_spawn({"role": "integrator", "task": parent}, factory_id=fid)
+    reviewer, lead = (service.member_spawn({"role": role}, factory_id=fid) for role in ("reviewer", "team-lead"))
+    body = "Review of revision 13\n\n- exact *original* text"
+    sent = service.execute_member(reviewer["member_token"], "message.send", {"to": lead["id"], "body": body, "task_id": child})
+    private = service.execute_member(reviewer["member_token"], "message.send", {"to": lead["id"], "body": "unrelated"})
+    messages = [{"task": child, "id": sent["id"]}]
+
+    async def session_for(token, use):
+        manager, endpoint = create_mcp(service)
+        async with manager.run():
+            transport = httpx.ASGITransport(app=endpoint)
+            async with httpx.AsyncClient(transport=transport, headers={"Authorization": f"Bearer {token}"}) as client:
+                async with streamable_http_client("http://localhost/mcp", http_client=client) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+
+                        async def call(args, *, error=False):
+                            result = await session.call_tool("message.receipt", args)
+                            assert bool(result.isError) == error, result
+                            return result.content[0].text if error else json.loads(result.content[0].text)
+
+                        await use(session, call)
+
+    async def owner_flow(session, call):
+        assert "message.receipt" in {tool.name for tool in (await session.list_tools()).tools}
+        assert "receipt not available" in await call({"task": parent, "messages": [{"task": parent, "id": private["id"]}]}, error=True)
+        await call({"task": parent, "messages": messages, "member": owner["id"]}, error=True)
+        request = await call({"task": parent, "messages": messages})
+        assert request["status"] == "approval_required"
+        assert "has not approved" in await call({"task": parent, "messages": messages, "approval": request["approval"]}, error=True)
+        service.inbox_approve({"id": request["approval"]}, factory_id=fid)
+        before = service.message_list({}, factory_id=fid), service.execute("events", {}, factory_id=fid)
+        [receipt] = (await call({"task": parent, "messages": messages, "approval": request["approval"]}))["receipts"]
+        assert (receipt["id"], receipt["task_id"], receipt["body"]) == (sent["id"], child, body)
+        assert (receipt["from"]["member_id"], receipt["to"]["member_id"]) == (reviewer["id"], lead["id"])
+        assert receipt["created_at"] == sent["created_at"] and receipt["acknowledged_at"] is None
+        assert receipt["provenance"]["type"] == "message.sent" and receipt["provenance"]["actor"] == reviewer["id"]
+        assert before == (service.message_list({}, factory_id=fid), service.execute("events", {}, factory_id=fid))
+        return_approval.append(request["approval"])
+
+    async def stranger_flow(session, call):
+        assert "permission denied" in await call(
+            {"task": parent, "messages": messages, "approval": return_approval[0]}, error=True)
+
+    return_approval = []
+    asyncio.run(session_for(owner["member_token"], owner_flow))
+    asyncio.run(session_for(lead["member_token"], stranger_flow))
