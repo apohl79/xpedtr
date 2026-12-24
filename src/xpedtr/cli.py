@@ -362,13 +362,15 @@ def create_parser() -> argparse.ArgumentParser:
     transition.add_argument("id")
     transition.add_argument("--to", required=True)
     transition.add_argument("--note", default="")
-    block = _add_operation(task, "block", "task.block", ("id", "on", "reason", "summary", "options", "owner", "wake_task", "follow_up_at"))
+    block = _add_operation(task, "block", "task.block", ("id", "on", "reason", "summary", "options", "owner", "wake_task", "follow_up_at", "needs"))
     block.add_argument("id")
     block.add_argument("--on", choices=("user", "task", "member", "external"), required=True)
     block.add_argument("--reason", required=True)
     block.add_argument("--summary")
     block.add_argument("--owner", help="member id responsible for following up")
     block.add_argument("--wake-task", help="prerequisite task id for a task blocker")
+    block.add_argument("--needs", choices=("spend", "credentials", "irreversible"),
+                       help="for --on user: stop work for the user; without it the block is a notice under autonomy=proceed")
     block.add_argument("--follow-up-at", help="follow-up deadline as an ISO timestamp with timezone")
     block.add_argument("--option", dest="options", action="append", help="reply choice for a user blocker (repeatable)")
     unblock = _add_operation(task, "unblock", "task.unblock", ("id",))
@@ -436,7 +438,7 @@ def create_parser() -> argparse.ArgumentParser:
     def add_user_ask(parser: argparse.ArgumentParser) -> None:
         parser.set_defaults(
             _operation="user.ask",
-            _fields=("summary", "why", "time_needed", "options", "task_id"),
+            _fields=("summary", "why", "time_needed", "options", "task_id", "needs"),
             _factory_scoped=True,
         )
         parser.add_argument("--summary", required=True)
@@ -444,6 +446,8 @@ def create_parser() -> argparse.ArgumentParser:
         parser.add_argument("--time-needed")
         parser.add_argument("--option", dest="options", action="append", default=[])
         parser.add_argument("--task", dest="task_id")
+        parser.add_argument("--needs", choices=("spend", "credentials", "irreversible"),
+                            help="stop work for the user; without it the question is a notice under autonomy=proceed")
 
     add_user_ask(user.add_parser("ask", help="create a question for the user inbox"))
     add_user_ask(commands.add_parser("user.ask", help="create a question for the user inbox"))

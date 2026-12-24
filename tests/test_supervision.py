@@ -107,7 +107,7 @@ def test_hourly_stall_review_ignores_chatter_and_resets_on_task_movement(factory
     review(155, False)
     review(180)  # The task really moved; the previous hourly schedule does not apply.
     review_clock(214)
-    service.user_ask({"task_id": task, "summary": "Approve setup?", "why": "Only design was approved"}, factory_id=fid)
+    service.user_ask({"task_id": task, "summary": "Approve setup?", "why": "It costs money", "needs": "spend"}, factory_id=fid)
     review(215, False)  # The linked question is a handoff, not another hour of inactivity.
     review(274, True)
 
@@ -337,7 +337,7 @@ def test_two_unresolved_reviews_queue_one_investigation_across_restart(factory, 
     with service.db.connect() as con:
         assert IncidentTurn.pending(con, queued['member_id']).inbox == alert['id']
     service.task_transition({'id': mixed, 'to': 'backlog', 'note': 'Deferred with dependency'}, factory_id=fid)
-    service.execute_member(sup['member_token'], 'user.ask', {'task_id': task, 'summary': 'Source?', 'why': 'Need route'})
+    service.execute_member(sup['member_token'], 'user.ask', {'task_id': task, 'summary': 'Source?', 'why': 'Need route', 'needs': 'credentials'})
     reconcile(service)
     assert [i['kind'] for i in service.inbox_list({}, factory_id=fid)] == ['user.ask']
 

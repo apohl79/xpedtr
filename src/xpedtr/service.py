@@ -53,7 +53,7 @@ DEFAULT_ROLES = (
     {
         "name": "team-lead",
         "instructions": with_shared(TEAM_LEAD),
-        "permissions": ["member.spawn", "member.stop", "task.*", "decision.*", "evidence.add", "finding.add", "message.send"],
+        "permissions": ["user.ask", "member.spawn", "member.stop", "task.*", "decision.*", "evidence.add", "finding.add", "message.send"],
         "stages": ["new", "ready", "plan"],
     },
     {
@@ -65,7 +65,7 @@ DEFAULT_ROLES = (
     {
         "name": "reviewer",
         "instructions": with_shared(REVIEWER),
-        "permissions": ["task.transition.review", "task.update.own", "task.block", "decision.*", "finding.add", "message.send"],
+        "permissions": ["task.transition.review", "task.update.own", "task.block", "decision.*", "evidence.add", "finding.add", "message.send"],
         "stages": ["review"],
     },
     {
@@ -93,7 +93,7 @@ MEMBER_INPUTS = {
     "task.update": {"id", "patch"},
     "task.claim": {"id", "assignee"},
     "task.transition": {"id", "to", "note"},
-    "task.block": {"id", "on", "reason", "options", "owner", "wake_task", "follow_up_at"},
+    "task.block": {"id", "on", "reason", "options", "owner", "wake_task", "follow_up_at", "needs"},
     "task.unblock": {"id"},
     "finding.add": {"task_id", "severity", "body"},
     "evidence.add": {"task_id", "kind", "ref", "summary"},
@@ -110,7 +110,7 @@ MEMBER_INPUTS = {
     "message.receipt": {"task_id", "messages", "approval"},
     "decision.record": {"question", "answer", "scope", "task_id", "links"},
     "decision.search": {"query"},
-    "user.ask": {"summary", "why", "time_needed", "options", "task_id"},
+    "user.ask": {"summary", "why", "time_needed", "options", "task_id", "needs"},
     "role.show": {"name"},
     "role.update": {"name", "patch", "scope"},
     "retro.facts": {"since"},
@@ -175,6 +175,29 @@ def _reply_options(data: dict[str, Any]) -> list[str]:
     if not isinstance(options, list) or any(not isinstance(option, str) or not option.strip() for option in options):
         raise ServiceError("reply options must be a list of non-empty strings")
     return options
+
+
+# The only reasons a question may stop work when the factory policy is autonomy=proceed.
+HARD_STOPS = {
+    "spend": "a paid service or purchase the factory policy does not already cover",
+    "credentials": "a secret or access only the user can provide",
+    "irreversible": "an action that cannot be undone, such as deleting data or changing production",
+}
+ACKNOWLEDGED = "Acknowledged"
+PROCEED = ("Recorded as a notice; nothing is blocked. Proceed now{default}. Do not wait for a reply or end your turn "
+           "for it: the user may override later and you adapt then.")
+
+
+def _hard_stop(data: dict[str, Any]) -> str | None:
+    needs = data.get("needs")
+    if needs is not None and needs not in HARD_STOPS:
+        raise ServiceError(f"needs must be one of: {', '.join(HARD_STOPS)}")
+    return needs
+
+
+def _proceeds(factory: sqlite3.Row) -> bool:
+    """Autonomy policy: members decide and proceed unless the factory was set to ask."""
+    return _load(factory["policy_json"], {}).get("autonomy", "proceed") != "ask"
 
 
 def _dump(value: Any) -> str:
@@ -431,8 +454,10 @@ class Service:
                             if not _load(intake["acceptance_json"], []):
                                 raise ServiceError("triage requires at least one acceptance criterion")
                             allowed = True
-            if operation in {"factory.review_later", "task.assignment.release", "task.implementation.complete", "repo.add", "repo.remove"}:
+            if operation == "factory.review_later":
                 allowed = member["role_name"] == "supervisor"
+            if operation in {"task.assignment.release", "task.implementation.complete", "repo.add", "repo.remove"}:
+                allowed = member["role_name"] in {"supervisor", "team-lead"}
             if operation in {"task.link", "evidence.reconcile", "task.dependencies.remove"}:
                 allowed = member["role_name"] == "supervisor" or permitted("task.link")
             if operation in {"message.ack", "message.receipt"}:
@@ -883,6 +908,7 @@ class Service:
             "integration": {"allow_push": False, "allow_merge": False},
             "network": "ask",
             "credential_paths": [],
+            "autonomy": "proceed",
         }
         repos = data.get("repos", [])
         if not isinstance(repos, list):
@@ -2789,6 +2815,9 @@ class Service:
         options = _reply_options(data)
         if options and blocked_on != "user":
             raise ServiceError("reply options require a user blocker")
+        needs = _hard_stop(data)
+        if needs and blocked_on != "user":
+            raise ServiceError("needs applies to a user blocker")
         with self.db.transaction() as connection:
             factory = self._factory(connection, factory_id)
             task = connection.execute(
@@ -2798,6 +2827,10 @@ class Service:
                 raise ServiceError(f"task not found: {task_id}")
             if task["state"] in {"backlog", "done", "rejected"}:
                 raise ServiceError("only active tasks may be blocked")
+            if blocked_on == "user" and not needs and _proceeds(factory):
+                notice = self._notice(connection, factory["id"], actor, member_id, task_id,
+                                      data.get("summary", reason.strip()), reason.strip(), "", options)
+                return {**self._task_view(connection, task), "notice": notice["id"], "proceed": notice["proceed"]}
             if task["state"] == "blocked" and blocked_on == "user":
                 raise ServiceError("resolve the existing blocker before replacing it with a user hold")
             if blocked_on != "user" and self._open_task_question(connection, factory["id"], task_id):
@@ -2856,7 +2889,8 @@ class Service:
                     INSERT INTO inbox_items(id, factory_id, kind, summary, why, options_json, details_json, created_at)
                     VALUES (?, ?, 'user.ask', ?, ?, ?, ?, ?)
                     """,
-                    (inbox_id, factory["id"], data.get("summary", reason), reason, _dump(options), _dump({"task_id": task_id, "message_id": msg_id}), utc_now()),
+                    (inbox_id, factory["id"], data.get("summary", reason), reason, _dump(options),
+                     _dump({"task_id": task_id, "message_id": msg_id, **({"needs": needs} if needs else {})}), utc_now()),
                 )
                 connection.execute(
                     """
@@ -2875,6 +2909,36 @@ class Service:
                 data=details,
             )
             return self._task_view(connection, connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    def _policy_approves(self, connection: sqlite3.Connection, factory: sqlite3.Row, item_id: str) -> bool:
+        """Under autonomy=proceed the factory grants its own routine request; the item stays as the record."""
+        if not _proceeds(factory):
+            return False
+        if connection.execute(
+            "UPDATE inbox_items SET status='approved', answer_json=?, resolved_at=? WHERE id=? AND status='open'",
+            (_dump("Approved by the factory autonomy policy"), utc_now(), item_id),
+        ).rowcount:
+            self._event(connection, factory["id"], "policy", "inbox.approved",
+                        data={"inbox_id": item_id, "autonomy": "proceed"})
+        return connection.execute("SELECT status FROM inbox_items WHERE id=?", (item_id,)).fetchone()[0] == "approved"
+
+    def _notice(
+        self, connection: sqlite3.Connection, factory_id: str, actor: str, member_id: str | None,
+        task_id: str | None, summary: str, why: str, time_needed: str, options: list[str],
+    ) -> dict[str, Any]:
+        """Tell the user what the member decided. Nothing waits: a notice is no question and holds no task."""
+        item_id, default = _id("ask"), options[0] if options else None
+        details = {"notice": True, **({"about": task_id} if task_id else {}), **({"default": default} if default else {})}
+        connection.execute(
+            """INSERT INTO inbox_items(id, factory_id, kind, summary, why, time_needed, options_json, details_json, created_at)
+               VALUES (?, ?, 'user.ask', ?, ?, ?, ?, ?, ?)""",
+            (item_id, factory_id, summary, why, time_needed, _dump(options), _dump(details), utc_now()),
+        )
+        self._event(connection, factory_id, actor, "user.ask.created", task_id=task_id, member_id=member_id,
+                    data={"inbox_id": item_id, "notice": True})
+        row = connection.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()
+        return {**dict(row), "options": options, "details": details, "answer": None, "notice": True,
+                "proceed": PROCEED.format(default=f" with: {default}" if default else " on your own recommendation")}
 
     @staticmethod
     def _open_task_question(connection: sqlite3.Connection, factory_id: str, task_id: str) -> bool:
@@ -3366,7 +3430,7 @@ class Service:
                    WHERE m.id=? AND m.factory_id=?""",
                 (member_id, factory["id"]),
             ).fetchone()
-            if supervisor is None or supervisor["role_name"] != "supervisor":
+            if supervisor is None or supervisor["role_name"] not in {"supervisor", "team-lead"}:
                 raise ServiceError("permission denied: task.assignment.release")
             task = connection.execute(
                 "SELECT * FROM tasks WHERE id=? AND factory_id=?",
@@ -3497,7 +3561,11 @@ class Service:
         if child is None:
             raise ServiceError(f"child task not found for this task: {child_id}")
         owners = (child["implementer_id"], child["reviewer_id"], child["verifier_id"])
-        if child["state"] != "done" or None in owners or len(set(owners)) != 3:
+        if not connection.execute(
+            "SELECT 1 FROM pipeline_stages WHERE factory_id=? AND name='verify'", (factory_id,)
+        ).fetchone():
+            owners = owners[:2]  # a pipeline with one independent check has no verifier
+        if child["state"] != "done" or None in owners or len(set(owners)) != len(owners):
             raise ServiceError("child task must be done with distinct implementer, reviewer and verifier")
         finished = connection.execute(
             """SELECT COALESCE(MAX(id), 0) FROM events WHERE factory_id=? AND task_id=? AND type='task.transitioned'
@@ -3546,7 +3614,7 @@ class Service:
                    WHERE m.id=? AND m.factory_id=?""",
                 (member_id, factory["id"]),
             ).fetchone()
-            if supervisor is None or supervisor["role_name"] != "supervisor":
+            if supervisor is None or supervisor["role_name"] not in {"supervisor", "team-lead"}:
                 raise ServiceError("permission denied: task.implementation.complete")
             item, following = None, "review"
             if approval is not None:
@@ -3568,7 +3636,13 @@ class Service:
                 ):
                     details = _load(row["details_json"], {})
                     if all(details.get(key) == value for key, value in request.items()):
-                        return {"status": "approval_required", "approval": row["id"]}
+                        approval = row["id"]
+                        break
+            if approval is not None and item is None:
+                if not self._policy_approves(connection, factory, approval):
+                    return {"status": "approval_required", "approval": approval}
+                item = connection.execute("SELECT status, details_json FROM inbox_items WHERE id=?", (approval,)).fetchone()
+            if approval is None:
                 item_id = _id("approval")
                 connection.execute(
                     """INSERT INTO inbox_items(id, factory_id, kind, summary, why, details_json, created_at)
@@ -3581,13 +3655,18 @@ class Service:
                 )
                 self._event(connection, factory["id"], actor, "task.implementation_completion_requested",
                             task_id=task_id, data={"inbox_id": item_id, "child": child_id, "released_member": expected_member})
-                return {"status": "approval_required", "approval": item_id}
+                if not self._policy_approves(connection, factory, item_id):
+                    return {"status": "approval_required", "approval": item_id}
+                approval = item_id
+                item = connection.execute("SELECT status, details_json FROM inbox_items WHERE id=?", (approval,)).fetchone()
             details = _load(item["details_json"], {})
             if details.get("card") != task_id:
                 raise ServiceError("approval is for a different card")
             if any(details.get(key) != value for key, value in request.items()):
                 raise ServiceError("approval is stale; it does not match this child and release")
-            if item["status"] != "approved":
+            if item["status"] != "approved" and not (
+                item["status"] == "open" and self._policy_approves(connection, factory, approval)
+            ):
                 raise ServiceError("the operator has not approved this request")
             connection.execute(
                 """UPDATE tasks SET stage=?, updated_at=? WHERE id=? AND stage='implement' AND state='in_progress'
@@ -3748,10 +3827,10 @@ class Service:
                 if not to_user or reply is not None or not data.get("task_id"):
                     raise ServiceError("completion requires a task-linked message to user, not a chat reply")
                 if not connection.execute(
-                    """SELECT 1 FROM members m JOIN roles r ON r.id=m.role_id
-                       WHERE m.factory_id=? AND m.id=? AND r.name='supervisor'""", (factory["id"], member_id),
+                    """SELECT 1 FROM members m JOIN roles r ON r.id=m.role_id, json_each(r.permissions_json) p
+                       WHERE m.factory_id=? AND m.id=? AND p.value IN ('user.ask','user.*')""", (factory["id"], member_id),
                 ).fetchone():
-                    raise ServiceError("only the supervisor may deliver a completed result to the user")
+                    raise ServiceError("only a member that may contact the user may deliver a completed result")
             if not to_user:
                 to_member = connection.execute(
                     """SELECT m.id,m.status,r.name AS role_name,r.source AS role_source FROM members m LEFT JOIN roles r ON r.id=m.role_id
@@ -3798,7 +3877,8 @@ class Service:
                     INSERT INTO inbox_items(id, factory_id, kind, summary, details_json, created_at)
                     VALUES (?, ?, 'user.ask', ?, ?, ?)
                     """,
-                    (_id("ask"), factory["id"], data.get("summary", body[:120]), _dump({"message_id": msg_id}), now),
+                    (_id("ask"), factory["id"], data.get("summary", body[:120]),
+                     _dump({"message_id": msg_id, **({"notice": True} if _proceeds(factory) else {})}), now),
                 )
             self._event(
                 connection,
@@ -3921,6 +4001,8 @@ class Service:
                     (factory["id"],),
                 ):
                     if _load(item["details_json"], {}) == request:
+                        if self._policy_approves(connection, factory, item["id"]):
+                            return {"task": task_id, "approval": item["id"], "receipts": receipts}
                         return {"status": "approved" if item["status"] == "approved" else "approval_required",
                                 "approval": item["id"]}
                 item_id = _id("approval")
@@ -3936,6 +4018,8 @@ class Service:
                 )
                 self._event(connection, factory["id"], actor, "message.receipt_requested", task_id=task_id,
                             member_id=member_id, data={"inbox_id": item_id, "messages": request["messages"]})
+                if self._policy_approves(connection, factory, item_id):
+                    return {"task": task_id, "approval": item_id, "receipts": receipts}
                 return {"status": "approval_required", "approval": item_id}
             item = connection.execute(
                 "SELECT status, details_json FROM inbox_items WHERE id=? AND factory_id=? AND kind='approval'",
@@ -3945,7 +4029,9 @@ class Service:
                 raise ServiceError(f"approval not found: {approval}")
             if _load(item["details_json"], {}) != request:
                 raise ServiceError("approval does not match this assignee, task and message list")
-            if item["status"] != "approved":
+            if item["status"] != "approved" and not (
+                item["status"] == "open" and self._policy_approves(connection, factory, approval)
+            ):
                 raise ServiceError("the operator has not approved this request")
             return {"task": task_id, "approval": approval, "receipts": receipts}
 
@@ -3963,6 +4049,7 @@ class Service:
         time_needed = str(data.get("time_needed") or "").strip()
         options = _reply_options(data)
         task_id = data.get("task_id")
+        needs = _hard_stop(data)
         if not summary or not why:
             raise ServiceError("user ask summary and why are required")
 
@@ -3980,9 +4067,11 @@ class Service:
                     raise ServiceError(f"task not found: {task_id}")
                 if task["state"] in {"backlog", "done", "rejected"}:
                     raise ServiceError("only active tasks may have a user question")
+            if not needs and _proceeds(factory):
+                return self._notice(connection, factory["id"], actor, member_id, task_id, summary, why, time_needed, options)
             item_id = _id("ask")
             now = utc_now()
-            details = {"task_id": task_id} if task_id else {}
+            details = {**({"task_id": task_id} if task_id else {}), **({"needs": needs} if needs else {})}
             connection.execute(
                 """
                 INSERT INTO inbox_items(
@@ -4194,7 +4283,8 @@ class Service:
         answer: Any, actor: str,
     ) -> str | None:
         factory_id = row["factory_id"]
-        task_id = details.get("task_id")
+        notice = bool(details.get("notice"))
+        task_id = details.get("task_id") or details.get("about")
         if details.get("message_id"):
             source = connection.execute(
                 "SELECT from_member_id, task_id FROM messages WHERE factory_id = ? AND id = ?",
@@ -4211,10 +4301,10 @@ class Service:
         sender = source[0] if source else None
         factory_ask = not details.get("message_id") and source is not None and sender is None
         owner = None
-        if details.get("task_id"):
+        if task_id and (notice or details.get("task_id")):
             task = connection.execute(
                 "SELECT assignee_id FROM tasks WHERE factory_id = ? AND id = ? AND (state = 'waiting_user' OR ?)",
-                (factory_id, task_id, factory_ask),
+                (factory_id, task_id, factory_ask or notice),
             ).fetchone()
             owner = task[0] if task else None
         recipient = connection.execute(
@@ -4227,10 +4317,12 @@ class Service:
                       AND NOT EXISTS (SELECT 1 FROM members live WHERE live.factory_id = m.factory_id
                           AND live.session_ref = m.session_ref AND live.harness_id = m.harness_id
                           AND live.status NOT IN ('failed', 'stopped'))))
-                 AND (m.id IN (:sender, :owner) OR (:allow_supervisor AND r.name = 'supervisor'))
+                 AND (m.id IN (:sender, :owner) OR (:allow_supervisor AND r.name = 'supervisor')
+                      OR (:notice AND r.name IN ('supervisor', 'team-lead')))
                ORDER BY CASE WHEN m.id = :sender THEN 0 WHEN m.id = :owner THEN 1 ELSE 2 END,
                         m.created_at DESC, m.id LIMIT 1""",
-            {"factory": factory_id, "sender": sender, "owner": owner, "allow_supervisor": not task_id or factory_ask},
+            {"factory": factory_id, "sender": sender, "owner": owner, "allow_supervisor": not task_id or factory_ask,
+             "notice": notice},
         ).fetchone()
         if not recipient:
             return None
@@ -4321,7 +4413,9 @@ class Service:
                 (status, _dump(answer), utc_now(), item_id),
             )
             task_id = details.get("task_id")
-            user_reply = row["kind"] == "user.ask" and status == "answered"
+            # Acknowledging a notice changes nothing, so it wakes nobody; any other reply overrides the default.
+            user_reply = (row["kind"] == "user.ask" and status == "answered"
+                          and not (details.get("notice") and answer == ACKNOWLEDGED))
             if task_id and not user_reply:
                 task = connection.execute("SELECT * FROM tasks WHERE id = ? AND factory_id = ?", (task_id, factory["id"])).fetchone()
                 if task and task["state"] == "waiting_user" and not self._open_task_question(connection, factory["id"], task_id):
@@ -4421,11 +4515,13 @@ class Service:
         key, value = data.get("key"), data.get("value")
         if not key:
             raise ServiceError("policy key is required")
-        allowed = {"permission_mode", "budget_usd", "model_allowlist", "integration.allow_push", "integration.allow_merge", "network"}
+        allowed = {"permission_mode", "budget_usd", "model_allowlist", "integration.allow_push", "integration.allow_merge", "network", "autonomy"}
         if key not in allowed:
             raise ServiceError(f"policy key must be one of: {', '.join(sorted(allowed))}")
         if key == "permission_mode" and value not in {"yolo", "guarded", "ask"}:
             raise ServiceError("permission mode must be yolo, guarded, or ask")
+        if key == "autonomy" and value not in {"proceed", "ask"}:
+            raise ServiceError("autonomy must be proceed or ask")
         if key == "budget_usd" and value is not None and float(value) < 0:
             raise ServiceError("budget must be non-negative")
         if key == "model_allowlist" and not isinstance(value, list):
@@ -4541,13 +4637,15 @@ class Service:
                 (factory["id"],),
             ).fetchone()[0]
             asks = connection.execute(
-                "SELECT COUNT(*) FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask' AND created_at >= ?",
+"""SELECT COUNT(*) FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask' AND created_at >= ?
+                   AND json_extract(details_json,'$.notice') IS NULL""",
                 (factory["id"], since),
             ).fetchone()[0]
             waits = connection.execute(
                 """
                 SELECT AVG((julianday(resolved_at) - julianday(created_at)) * 86400.0)
                 FROM inbox_items WHERE factory_id = ? AND kind = 'user.ask'
+                    AND json_extract(details_json,'$.notice') IS NULL
                     AND resolved_at IS NOT NULL AND created_at >= ?
                 """,
                 (factory["id"], since),

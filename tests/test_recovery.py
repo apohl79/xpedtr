@@ -92,7 +92,7 @@ def test_release_reopens_review_without_deciding_a_question(factory):
     service.execute_member(sup['member_token'], 'task.assignment.release', {'id': task, 'expected_member': worker})
     dispatch_ready(service)
     assert events(service, 'scheduler.blocker_review')
-    ask = service.user_ask({'task_id': task, 'summary': 'Which route?', 'why': 'Need owner'}, factory_id=fid)
+    ask = service.user_ask({'task_id': task, 'summary': 'Which route?', 'why': 'Need owner', 'needs': 'credentials'}, factory_id=fid)
     with service.db.connect() as con:
         assert ask['id'] in next_review(con, fid, sup['id'])[2]
         assert not pending_review(con, fid)[1]

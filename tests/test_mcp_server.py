@@ -67,6 +67,7 @@ def test_real_sdk_transport_and_fail_closed():
 def test_sdk_service_factory_isolation_and_payloads(tmp_path):
     service = Service(Database(tmp_path / "factory.db"))
     alpha = service.execute("factory.create", {"name": "alpha"})
+    service.execute("policy.set", {"key": "autonomy", "value": "ask"}, factory_id=alpha["id"])
     beta = service.execute("factory.create", {"name": "beta"})
     other_task = service.execute("task.create", {"title": "other"}, factory_id=beta["id"])
     role = service.execute("role.update", {
@@ -240,6 +241,7 @@ def test_assignee_reads_approved_original_messages_over_mcp_without_changing_the
                '{"native_resume_verified":true}', '{}', 0, 1, 1, 'now', 'now')"""
         )
     fid = service.factory_create({"name": "receipts", "bootstrap_supervisor": False})["id"]
+    service.policy_set({"key": "autonomy", "value": "ask"}, factory_id=fid)
     parent = service.task_create({"title": "integrate", "acceptance_criteria": ["ok"]}, factory_id=fid)["id"]
     service.task_transition({"id": parent, "to": "ready"}, factory_id=fid)
     child = service.task_create({"title": "review", "acceptance_criteria": ["ok"], "parent_id": parent}, factory_id=fid)["id"]

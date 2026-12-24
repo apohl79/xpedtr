@@ -19,6 +19,11 @@ from starlette.responses import JSONResponse
 _STRING = {"type": "string"}
 _OBJECT = {"type": "object"}
 _LIST = {"type": "array", "items": _STRING}
+_NEEDS = {"type": "string", "enum": ["spend", "credentials", "irreversible"], "description": (
+    "Set only when work must stop for the user: spend (a paid service or purchase policy does not cover), credentials "
+    "(a secret or access only the user can provide) or irreversible (cannot be undone: deleting data, changing "
+    "production). Omit otherwise: the call then records a notice, blocks nothing and you proceed with your first option. "
+    "Pushes, pull requests, merges, network use and tool installs follow factory policy and are never a reason")}
 
 # MCP names are stable even where the service uses a different operation name.
 _TOOLS = {
@@ -41,7 +46,8 @@ _TOOLS = {
     "task.update": ("task.update", {"id": _STRING, "patch": _OBJECT}, ["id", "patch"]),
     "task.claim": ("task.claim", {"id": _STRING, "assignee": {"type": "string", "description": "Assign to this factory member id (requires task.assign); omit to claim for yourself"}}, ["id"]),
     "task.transition": ("task.transition", {"id": _STRING, "to": {"type": "string", "description": "Pipeline stage, or backlog to defer with a reason in note. From backlog, use new to return to intake."}, "note": _STRING}, ["id", "to"]),
-    "task.block": ("task.block", {"id": _STRING, "on": _STRING, "reason": _STRING, "options": _LIST,
+    "task.block": ("task.block", {"id": _STRING, "on": {**_STRING, "description": "task, member, external or user. user needs the user.ask permission and stops work only with needs"},
+                                "reason": _STRING, "options": {**_LIST, "description": "For on=user: put the choice you will act on first"}, "needs": _NEEDS,
                                 "owner": {"type": "string", "description": "Factory member id responsible for following up; defaults to the assignee or team lead"},
                                 "wake_task": {"type": "string", "description": "Prerequisite task id for a task blocker"},
                                 "follow_up_at": {"type": "string", "description": "Agreed follow-up deadline as an ISO timestamp including timezone"}}, ["id", "on", "reason"]),
@@ -56,11 +62,11 @@ _TOOLS = {
         "expected_member": {**_STRING, "description": "Failed or stopped worker member id currently assigned to this task"},
     }, ["id", "expected_member"]),
     "task.implementation.complete": ("task.implementation.complete", {
-        "id": {**_STRING, "description": "Unblocked task in Implement whose implementer was released and that has no owner; supervisor only"},
+        "id": {**_STRING, "description": "Unblocked task in Implement whose implementer was released and that has no owner; team lead or supervisor"},
         "child": {**_STRING, "description": "Done child of this task, with distinct implementer, reviewer and verifier, that delivered the implementation"},
         "expected_member": {**_STRING, "description": "Member id of the last implementer released from this task"},
         "reason": {**_STRING, "description": "Why no implementer can complete this stage; shown to the operator and recorded"},
-        "approval": {**_STRING, "description": "Approval id returned by the first call, once the operator approved it in the Inbox. Omit to file the request; nothing moves without it"},
+        "approval": {**_STRING, "description": "Only when the first call returned approval_required: that approval id, once the operator approved it in the Inbox"},
     }, ["id", "child", "expected_member", "reason"]),
     "task.link": ("task.link", {
         "id": {**_STRING, "description": "Task to link; coordinators only. A link is a record and never moves either task"},
@@ -83,7 +89,7 @@ _TOOLS = {
     }, ["task", "child", "sha256", "review", "verify", "decision"]),
     "member.list": ("member.list", {}, []),
     "message.send": ("message.send", {"to": {**_STRING, "description": "Actual factory member ID or handle. Use user only for the human recipient, never to relay an agent handoff."}, "body": _STRING, "task": _STRING,
-                                     "completion": {"type": "boolean", "description": "Supervisor only: explicitly deliver a Done task result to user in chat, once per task. Requires task. No user reply needed."},
+                                     "completion": {"type": "boolean", "description": "Team lead or supervisor: deliver a Done task result to user in chat, once per task. Requires task. No user reply needed."},
                                      "in_reply_to": {"type": "string", "description": "Operator direct message ID for a solicited chat reply to user"}}, ["to", "body"]),
     "message.ack": ("message.ack", {"id": _STRING}, ["id"]),
     "message.receipt": ("message.receipt", {
@@ -91,11 +97,13 @@ _TOOLS = {
         "messages": {"type": "array", "minItems": 1, "maxItems": 20, "description": "Agent-to-agent messages to read, each bound to that task or one of its direct children",
                      "items": {"type": "object", "properties": {"task": {**_STRING, "description": "Task the message is linked to"}, "id": {**_STRING, "description": "Message id"}},
                                "required": ["task", "id"], "additionalProperties": False}},
-        "approval": {**_STRING, "description": "Approval id returned by the first call, once the operator approved it in the Inbox. Omit to file the request; nothing is returned without it. Reading never acknowledges or changes a message"},
+        "approval": {**_STRING, "description": "Only when the first call returned approval_required: that approval id, once the operator approved it in the Inbox. Reading never acknowledges or changes a message"},
     }, ["task", "messages"]),
     "decision.record": ("decision.record", {"question": _STRING, "answer": _STRING, "scope": _STRING, "task": _STRING, "links": _LIST}, ["question", "answer", "scope"]),
     "decision.search": ("decision.search", {"query": _STRING}, ["query"]),
-    "user.ask": ("user.ask", {"summary": _STRING, "why": _STRING, "time_needed": _STRING, "options": _LIST, "task": _STRING}, ["summary", "why", "time_needed", "options"]),
+    "user.ask": ("user.ask", {"summary": {**_STRING, "description": "What you decided and will do, or with needs the one question"}, "why": _STRING, "time_needed": _STRING,
+                              "options": {**_LIST, "description": "Put the choice you will act on first"}, "task": _STRING, "needs": _NEEDS},
+                 ["summary", "why", "time_needed", "options"]),
     "role.get": ("role.show", {"name": _STRING}, ["name"]),
     "role.update": ("role.update", {"name": _STRING, "patch": _OBJECT, "scope": _STRING}, ["name", "patch", "scope"]),
     "retro.facts": ("retro.facts", {"since": _STRING}, ["since"]),

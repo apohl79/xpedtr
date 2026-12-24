@@ -139,7 +139,7 @@ def test_message_turn_starts_deadline_even_if_lead_never_acts(tmp_path):
     service.execute_member(lead['member_token'], 'message.ack', {'id': reply['id']})
     assert scheduler._next(lead) is None
     assert 'unresolved stage' in scheduler._next(supervisor)[2]
-    service.user_ask({'task_id': task, 'summary': 'Which scope?', 'why': 'Need boundary'},
+    service.user_ask({'task_id': task, 'summary': 'Which key?', 'why': 'No session has it', 'needs': 'credentials'},
                      factory_id=lead['factory_id'])
     with service.db.connect() as con:
         assert stages.next_intervention(con, supervisor) is None

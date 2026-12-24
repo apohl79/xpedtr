@@ -188,7 +188,7 @@ def test_partial_deferral_reaches_supervisor_for_scoped_triage(factory):
     kind, eid, _ = scheduler._next(member)
     scheduler._finish_item(member, kind, eid)
     task = service.task_create({'title': 'Validate fixture and hardware'}, factory_id=fid)['id']
-    ask = service.user_ask({'task_id': task, 'summary': 'Which validation?', 'why': 'Choose scope'},
+    ask = service.user_ask({'task_id': task, 'summary': 'Which validation?', 'why': 'Choose scope', 'needs': 'irreversible'},
                            factory_id=fid, member_id=member['id'])
     answer = 'Run the fixture; defer only hardware validation.'
     service.inbox_answer({'id': ask['id'], 'answer': answer}, factory_id=fid)
@@ -201,7 +201,7 @@ def test_partial_deferral_reaches_supervisor_for_scoped_triage(factory):
 def test_linked_open_question_does_not_consume_a_lead_turn(factory):
     service, fid = factory
     task = service.task_create({'title': 'Human choice'}, factory_id=fid)['id']
-    service.task_block({'id': task, 'on': 'user', 'reason': 'Choose direction'}, factory_id=fid)
+    service.task_block({'id': task, 'on': 'user', 'reason': 'Choose direction', 'needs': 'irreversible'}, factory_id=fid)
     dispatch_ready(service)
     assert service.member_list({}, factory_id=fid) == []
     service.member_spawn({'role': 'team-lead'}, factory_id=fid)
@@ -232,6 +232,7 @@ def test_hold_for_a_pending_receipt_approval_is_a_human_wait_until_the_operator_
 
     service, fid = factory
     service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
+    service.policy_set({'key': 'autonomy', 'value': 'ask'}, factory_id=fid)  # the operator disposes of the request
     call = service.execute_member
     supervisor, lead, reviewer = (service.member_spawn({'role': role}, factory_id=fid)
                                   for role in ('supervisor', 'team-lead', 'reviewer'))

@@ -328,6 +328,7 @@ def test_user_ask_creates_inbox_item_and_rejects_cross_factory_task(
     service: Service,
 ) -> None:
     first = service.execute("factory.create", {"name": "alpha"})
+    service.execute("policy.set", {"key": "autonomy", "value": "ask"})
     task = service.execute("task.create", {"title": "choose a direction"})
     second = service.execute("factory.create", {"name": "beta"})
 
@@ -790,7 +791,7 @@ def test_supervisor_releases_only_failed_assignment_and_preserves_task_history(s
 
     with pytest.raises(ServiceError, match='permission denied'):
         service.execute_member(
-            lead['member_token'], 'task.assignment.release',
+            reviewer['member_token'], 'task.assignment.release',
             {'id': task, 'expected_member': worker['id']},
         )
     beta = service.factory_create({'name': 'other factory', 'bootstrap_supervisor': False})['id']
@@ -1049,6 +1050,7 @@ def test_coordinator_links_done_child_and_reconciles_exact_gate_evidence_without
 
 def test_supervisor_completes_released_parent_implementation_only_with_operator_approval_for_that_card(service):
     fid = assignment_factory(service)
+    service.policy_set({'key': 'autonomy', 'value': 'ask'}, factory_id=fid)
     service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
     spawn = lambda role, task=None: service.member_spawn({'role': role, **({'task': task} if task else {})}, factory_id=fid)
     supervisor, lead = spawn('supervisor'), spawn('team-lead')
@@ -1106,7 +1108,7 @@ def test_supervisor_completes_released_parent_implementation_only_with_operator_
     with pytest.raises(ServiceError, match='not the last released implementer'):
         call(sup, 'task.implementation.complete', args(id=stale, child=stale_child, expected_member=early_worker['id']))
 
-    for token in (lead['member_token'], owners['implementer']['member_token']):
+    for token in (owners['reviewer']['member_token'], owners['implementer']['member_token']):
         with pytest.raises(ServiceError, match='permission denied'):
             call(token, 'task.implementation.complete', args())
     with pytest.raises(ServiceError, match='permission denied'):
@@ -1178,7 +1180,7 @@ def test_supervisor_completes_released_parent_implementation_only_with_operator_
     assert service.inbox_approve({'id': approval}, factory_id=fid)['status'] == 'approved'
     assert service.task_show({'id': parent}, factory_id=fid)['stage'] == 'implement'
     with pytest.raises(ServiceError, match='permission denied'):
-        call(lead['member_token'], op, args(approval=approval))
+        call(owners['reviewer']['member_token'], op, args(approval=approval))
     with pytest.raises(ServiceError, match='not the last released implementer'):
         call(sup, op, args(approval=approval, expected_member=old['id']))
 
@@ -1225,6 +1227,7 @@ def test_supervisor_completes_released_parent_implementation_only_with_operator_
 
 def test_assignee_reads_only_operator_approved_original_messages_bound_to_its_task_or_children(service):
     fid = assignment_factory(service)
+    service.policy_set({'key': 'autonomy', 'value': 'ask'}, factory_id=fid)
     service.factory_update({'patch': {'concurrency_cap': 32}}, factory_id=fid)
     spawn = lambda role, task=None, factory=fid: service.member_spawn({'role': role, **({'task': task} if task else {})}, factory_id=factory)
     call = service.execute_member

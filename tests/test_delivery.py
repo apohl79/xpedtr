@@ -20,8 +20,8 @@ def test_selective_handoffs_through_mcp_and_operator_chat(tmp_path):
         return service.execute(operation, args, factory_id=factory)
     op("pipeline.set", stages=["new", "done"])
     add_member(service, factory, "supervisor", "supervisor-test")
-    # Even granting another role permission to contact the user must not let it sign a handoff.
-    op("role.update", name="implementer", patch={"permissions": ["user.ask", "message.send"]})
+    # A role that may not contact the user cannot sign a handoff.
+    op("role.update", name="implementer", patch={"permissions": ["message.send"]})
     add_member(service, factory, "implementer", "impl-test")
 
     async def run():
@@ -51,7 +51,7 @@ def test_selective_handoffs_through_mcp_and_operator_chat(tmp_path):
                         with service.db.connect() as con:
                             assert pending_deliveries(con, factory) == pending
                         client.headers["Authorization"] = "Bearer impl-test"
-                        assert "only the supervisor" in await call("message.send", expect_error=True, **args)
+                        assert "permission denied" in await call("message.send", expect_error=True, **args)
                         client.headers["Authorization"] = "Bearer supervisor-test"
                         sent = await call("message.send", **args)
                         assert sent == await call("message.send", **args)

@@ -65,9 +65,9 @@ def test_own_task_stage_and_user_contact_permissions(service):
     with pytest.raises(ServiceError, match="permission denied"):
         service.execute_member(implementer, "task.update", {"id": other["id"], "patch": {"body": "no"}})
     with pytest.raises(ServiceError, match="permission denied"):
-        service.execute_member(team_lead, "message.send", {"to": "user", "body": "no"})
+        service.execute_member(reviewer, "message.send", {"to": "user", "body": "no"})
     with pytest.raises(ServiceError, match="permission denied"):
-        service.execute_member(team_lead, "task.block", {"id": task["id"], "on": "user", "reason": "no"})
+        service.execute_member(implementer, "task.block", {"id": task["id"], "on": "user", "reason": "no"})
     assert service.execute_member(implementer, "task.transition", {"id": task["id"], "to": "review"})["stage"] == "review"
     with pytest.raises(ServiceError, match="permission denied"):
         service.execute_member(implementer, "task.transition", {"id": task["id"], "to": "verify"})
@@ -176,6 +176,7 @@ def test_member_spawn_never_returns_child_token(service):
 
 def test_intake_triage_and_existing_worker_assignment(service):
     fid = service.execute('factory.create', {'name': 'triage'})['id']
+    service.execute('policy.set', {'key': 'autonomy', 'value': 'ask'}, factory_id=fid)
     supervisor = member(service, fid, 'supervisor', 'sup')
     lead = member(service, fid, 'team-lead', 'lead')
     worker = member(service, fid, 'implementer', 'worker')

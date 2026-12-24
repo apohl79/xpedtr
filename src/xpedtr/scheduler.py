@@ -45,10 +45,9 @@ def _native_instructions(member: dict[str, Any]) -> bool:
 SEARCH_SCOPE = (
     "Read freely in the factory's registered repository checkouts, your worktrees and the context or documentation "
     "paths those repositories reference; that needs no permission. "
-    "Never scan the filesystem root (find /), home directory, /Users or /Volumes, or follow links outside that scope. "
-    "Do not access Downloads, Desktop, Documents, personal app data or network shares without explicit user permission "
-    "for that path. If an artifact is missing, check task evidence and ask its owner for the exact path instead "
-    "of widening the search. Pass these limits to delegated agents."
+    "Never scan the filesystem root (find /), home directory, /Users or /Volumes, and stay out of Downloads, Desktop, "
+    "Documents, personal app data and network shares. If an artifact is missing, check task evidence, then ask its "
+    "owner for the path while you continue with what you have. Pass these limits to delegated agents."
 )
 
 
@@ -616,10 +615,8 @@ class Scheduler:
                 ).fetchone():
                     prompt += ("Triage this reply. Record the user's decision if one was made and act on everything it allows. "
                                "Park the whole task only if the whole task was deferred. If only part was deferred, record "
-                               "that separately and keep the remaining scope in intake for triage. Do not start work "
-                               "outside the user's goal or factory policy. Review intake for work with "
-                               "clear acceptance criteria; unblock only resolved blockers and move eligible work to ready "
-                               f"for the team lead. If nothing can start, explain the remaining blocker. {HANDOFF_ROUTING}\n")
+                               "that separately and keep the remaining scope moving. Send the decision to the lead, unblock "
+                               f"what it resolves and move eligible work to ready. {HANDOFF_ROUTING}\n")
                 prompt += f"{message['body']}\nAcknowledge this message with message.ack."
                 return ("message", message["id"], prompt)
             if event:
@@ -641,17 +638,14 @@ class Scheduler:
                 if event["type"] == "scheduler.blocker_review":
                     return ("blocker_review", str(event["id"]), prompt +
                             f" Changed or overdue blockers: {', '.join(json.loads(event['data_json']).get('tasks', []))}. "
-                            "Read these tasks with task.get. Record the responsible member (owner), concrete wake "
-                            "condition (reason), and either a prerequisite id (wake_task) or a real follow_up_at "
-                            "timestamp via task.block. For a reviewed and verified design-only deliverable with "
-                            "documented acceptance, resolve only a merge-permission hold and assign an authorized "
-                            "integrator for board-only handoff. Preserve all downstream execution holds. "
-                            "Keep a block only for a concrete outstanding condition. Check dependency status, member "
-                            "handoffs and recorded decisions. Unblock resolved waits; coordinate the next authorized action. "
-                            "Move deferred work to backlog with task.transition(id, to='backlog', note=reason). Do not "
-                            "start deferred work, bypass gates, or assume approval. For a real human decision, ask the "
-                            "supervisor to open one linked question. Do not duplicate existing questions or repeat pings "
-                            "when nothing has changed.")
+                            "Read these tasks with task.get and clear every block you can now. A wait for an approval, "
+                            "acceptance, confirmation or input that the factory can decide or produce itself is not a "
+                            "blocker: decide it, record the decision, task.unblock and tell the owner to continue. "
+                            "Keep a block only for a concrete outstanding condition, with the responsible member (owner), "
+                            "the condition (reason) and a prerequisite id (wake_task) or a real follow_up_at via task.block. "
+                            "Move work the user deferred to backlog with task.transition(id, to='backlog', note=reason) "
+                            "and do not start it. Only spend, credentials or an irreversible step wait for the user. "
+                            "Do not duplicate questions or repeat pings when nothing has changed.")
                 if event["type"] == "member.spawn_requested":
                     prompt += f"\nRole: {member['role_name']}"
                     if not _native_instructions(member):
@@ -664,12 +658,12 @@ class Scheduler:
                         "implement": "Assign the implementation to a suitable implementer.",
                         "review": "Assign an independent reviewer for the existing artifact and evidence.",
                         "verify": "Assign an independent verifier for the reviewed artifact.",
-                        "integrate": "Assign an authorized integrator; do not assume merge or push permission.",
+                        "integrate": "Assign an integrator; factory policy says whether it pushes and merges.",
                     }.get(stage, "Select a member with the permissions required for this configured stage.")
                     prompt += (f"\nCoordinate the unowned {stage} stage. {direction} Stage gates: {task['gates_json']}. "
                                "Use member.spawn(role, task) for a task-specific worker; rework resumes the original role session. "
                                "At capacity, leave the handoff pending, not blocked; you remain accountable until pickup. Do not repeat finished stages or pass an independent gate yourself. If assignment otherwise cannot "
-                               "proceed, record the concrete blocker and notify the supervisor with message.send.")
+                               "proceed, resolve the cause yourself and record what you did.")
                 if len(member["repositories"]) > 1:
                     prompt += "\nRepository worktrees (repository id to path): " + json.dumps(member["repositories"])
                 if task:
@@ -691,12 +685,13 @@ class Scheduler:
                 data = json.loads(event["data_json"])
                 if event["type"] == "task.blocked":
                     prompt += (f"\nCoordinate this member blocker: {data['reason']}\nInspect task.get and existing handoffs. "
-                               "If findings call for authorized rework, unblock the coordination hold with task.unblock, "
-                               "then tell the assigned reviewer or verifier via task-linked message.send to return it to "
-                               "implement with task.transition. Do not pass their gate. For a real missing prerequisite, "
-                               "keep the block and contact the responsible member. Escalate unresolved authority or user "
-                               "decisions to the supervisor for user.ask; respect recorded deferrals. A board note alone "
-                               "does not notify anyone.")
+                               "If the member waits for your acceptance, confirmation or an input you can decide or find, "
+                               "decide it now, task.unblock and tell the member to continue via task-linked message.send. "
+                               "If findings call for rework, task.unblock, then tell the assigned reviewer or verifier "
+                               "to return it to implement with task.transition. Do not pass their gate. For a real missing "
+                               "prerequisite, keep the block and contact the responsible member. Only spend, credentials "
+                               "or an irreversible step go to the user (user.ask with needs). A board note alone does "
+                               "not notify anyone.")
                 if event["type"] == "task.unblocked" and "answer" in data:
                     prompt += "\nUser answer: " + json.dumps(data["answer"], ensure_ascii=False)
                 return ("event", str(event["id"]), prompt)
@@ -736,19 +731,17 @@ class Scheduler:
                     ).fetchone()[0]
                     if lead:
                         return ("intake", str(intake), "Triage the intake backlog using Xpedtr MCP. Review the unassigned "
-                                "new-stage tasks, not parked backlog cards. Read each card with task.get and check its state, "
-                                "decisions, dependencies, linked questions and existing evidence against your delegated scope. An "
-                                "entry or an answered question is not authorization. Move authorized unfinished work with clear "
-                                f"acceptance criteria to the configured next stage ({successor}) using task.transition, unless it "
-                                "is done; do not rerun completed work or close intake as completed. Move explicit deferrals to "
-                                "backlog with task.transition and a reason. Keep only concrete outstanding waits blocked; escalate "
-                                "new scope, unclear authorization, permissions and human decisions to the supervisor once.")
+                                "new-stage tasks, not parked backlog cards. Read each card with task.get. Move every unfinished "
+                                "card that serves an objective to the configured next stage "
+                                f"({successor}) using task.transition; write missing acceptance criteria yourself with "
+                                "task.update. Do not rerun completed work or close intake as completed. Move explicit "
+                                "deferrals to backlog with task.transition and a reason. Keep only concrete outstanding "
+                                "waits blocked.")
                     return ("intake", str(intake), "Triage the intake backlog using Xpedtr MCP. Review the unassigned "
-                            "new-stage tasks, not parked backlog cards. Check decisions, dependencies and the user's scope. An entry or "
-                            "an answered question is not authorization. Move authorized work with clear acceptance criteria "
-                            f"to the configured next stage ({successor}) using task.transition, unless it is done; "
-                            "do not close intake as completed. Move deferred work to backlog with task.transition and a reason. "
-                            "Keep only concrete outstanding waits blocked; escalate decisions that actually need user input.")
+                            "new-stage tasks, not parked backlog cards. Move every unfinished card that serves the user's goal "
+                            f"to the configured next stage ({successor}) using task.transition; write missing acceptance "
+                            "criteria yourself with task.update. Do not close intake as completed. Move deferred work to "
+                            "backlog with task.transition and a reason. Keep only concrete outstanding waits blocked.")
             if member["role_name"] == "supervisor":
                 return self._review(connection, member["factory_id"], member["id"])
             return None

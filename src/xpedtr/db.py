@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 
 def utc_now() -> str:
@@ -186,6 +186,17 @@ class Database:
                        WHERE name = 'supervisor' AND json(permissions_json) = ?""",
                     ('["user.ask","decision.*","role.*","factory.policy.propose","task.create","message.send"]',),
                 )
+            if version < 13:
+                # The lead drives objectives and the reviewer records acceptance evidence. Customized sets stay untouched.
+                for name, added, previous in (
+                    ("team-lead", "user.ask",
+                     '["member.spawn","member.stop","task.*","decision.*","evidence.add","finding.add","message.send"]'),
+                    ("reviewer", "evidence.add",
+                     '["task.transition.review","task.update.own","task.block","decision.*","finding.add","message.send"]'),
+                ):
+                    connection.execute(
+                        """UPDATE roles SET permissions_json = json_insert(permissions_json, '$[#]', ?)
+                           WHERE name = ? AND json(permissions_json) = ?""", (added, name, previous))
             connection.execute("DROP TRIGGER IF EXISTS events_no_delete")
             if version < SCHEMA_VERSION:
                 connection.execute(

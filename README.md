@@ -48,6 +48,34 @@ from Xkodr 2.11.0 or later. Xpedtr sends the member’s pinned role as session
 metadata on every new or resumed session (maximum 10,000 UTF-8 bytes), not as
 a process config override. This does not rewrite existing thread history.
 
+### Autonomy
+
+A factory finishes its objective without asking for routine approvals. The
+policy key `autonomy` is `proceed` by default:
+
+- `user.ask` and `task.block --on user` record a **notice**. Nothing waits; the
+  member continues with its first option. The Inbox lists notices under
+  **Notices**: acknowledge one, or reply to override the decision.
+- A question stops work only when it names a hard stop with `needs`: `spend`
+  (a paid service or purchase), `credentials` (a secret or access only you
+  have) or `irreversible` (deleting data, changing production).
+- The factory approves its own requests to advance a released card and to read
+  original task messages. Restarting the shared Xkodr app-server still needs
+  your approval, because it interrupts sessions outside Xpedtr.
+- Pushes and merges follow `integration.allow_push` and
+  `integration.allow_merge`. Where merge is off, an open, checked pull request
+  is the finished state of a task.
+
+The team lead drives an objective from intake to the delivered result and may
+contact you directly. The supervisor turns your messages into objective cards
+and clears stalls. `xpedtr policy set autonomy ask` restores a blocking
+question for every `user.ask`.
+
+An upgrade adds `user.ask` to an unmodified team-lead role and `evidence.add`
+to an unmodified reviewer role. Stored role instructions are never rewritten:
+existing factories keep their text until you apply the new defaults with
+`xpedtr role update NAME --patch '{"instructions": ...}'`.
+
 ### Incident investigator
 
 Automatic investigation is off by default. In **Installation → Incident investigator**,
@@ -159,16 +187,16 @@ has changed since its last review**. A supervisor may also set one follow-up wit
 `factory.review_later(at, reason)`; a newer request replaces the previous one.
 An active factory with unfinished, non-backlog work also gets an hourly supervisor
 review when no task has moved, even without new events. The supervisor works
-through root blockers and asks once for any missing human decision; if every
-action is already taken, it stays quiet. Backlog-only and finished factories
+through root blockers, decides what the factory can decide itself and asks only
+for a hard stop; if every action is already taken, it stays quiet. Backlog-only and finished factories
 do not get hourly reviews. The review
 checks ownership, recent completions, downstream blockers, and missing handoffs.
 A completed child task is not permission to unblock or execute its parent.
 
 Most completions are internal. Use the `user-delivery` label only for a result
-owed to the user. On Done, this requests a supervisor handoff. The handoff stays
-pending until the supervisor sends the result to the user with a task-linked
-`message.send` and `completion=true`. Receiving a result doesn't require a reply.
+owed to the user. On Done, this requests a handoff. The handoff stays
+pending until the team lead or the supervisor sends the result to the user with
+a task-linked `message.send` and `completion=true`. Receiving a result doesn't require a reply.
 
 Done tasks leave the board seven days after completion, unless a user delivery
 is still pending. Open **Board → View archive** to search them by title or task

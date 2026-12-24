@@ -76,7 +76,7 @@ def test_no_dispatch_for_ineligible_work_or_inactive_factory(factory):
     waiting = ready(service, fid, 'blocked')
     service.task_block({'id': waiting, 'on': 'external', 'reason': 'waiting'}, factory_id=fid)
     asked = ready(service, fid, 'open question')
-    service.user_ask({'task_id': asked, 'summary': 'Needed?', 'why': 'Need scope'}, factory_id=fid)
+    service.user_ask({'task_id': asked, 'summary': 'Needed?', 'why': 'Need scope', 'needs': 'credentials'}, factory_id=fid)
     worker = service.member_spawn({'role': 'implementer'}, factory_id=fid)['id']
     claimed = ready(service, fid, 'claimed')
     service.task_claim({'id': claimed, 'member_id': worker}, factory_id=fid)
@@ -254,13 +254,13 @@ def test_custom_gate_dispatch_and_return_to_intake(factory):
             con.execute('UPDATE members SET status=? WHERE id=?', (value, mid))
 
     # The old gate wake is no longer actionable. The runnable lead owns the returned card, not the supervisor.
-    assert kind(coordinator) == 'intake' and 'to the supervisor' in scheduler._next(coordinator)[2]
+    assert kind(coordinator) == 'intake' and 'Read each card with task.get' in scheduler._next(coordinator)[2]
     assert kind(intake) != 'intake'
     status(supervisor, 'busy')  # The supervisor may still be triaging this batch.
     assert kind(coordinator) is None
     status(supervisor, 'idle')
     status(lead, 'stopped')
-    assert kind(intake) == 'intake' and 'user input' in scheduler._next(intake)[2]
+    assert kind(intake) == 'intake' and "the user's goal" in scheduler._next(intake)[2]
     status(lead, 'busy')  # A busy lead keeps ownership and delays the batch.
     assert kind(intake) != 'intake'
     status(lead, 'idle')

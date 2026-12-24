@@ -12,6 +12,7 @@ from xpedtr.service import Service, ServiceError
 def board(tmp_path):
     service = Service(Database(tmp_path / 'factory.db'))
     fid = service.execute('factory.create', {'name': 'demo', 'no_supervisor': True})['id']
+    service.execute('policy.set', {'key': 'autonomy', 'value': 'ask'}, factory_id=fid)  # these tests cover blocking questions
     with service.db.transaction() as con:
         for role in ('team-lead', 'supervisor', 'implementer', 'reviewer'):
             con.execute("""INSERT INTO members(id, factory_id, handle, role_id, status, token_hash, created_at, updated_at)

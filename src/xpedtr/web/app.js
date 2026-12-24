@@ -114,7 +114,7 @@ async function refresh(keepInfo = false) {
       ["task.list", "inbox.list", "member.list", "repo.list", "events"].map(operation => api(operation, operation === "task.list" ? { view: "board" } : {}))
     );
     if (state.initialized && "Notification" in window && Notification.permission === "granted") {
-      for (const item of state.inbox.filter(item => !previous.has(item.id))) new Notification(item.summary, { body: item.why });
+      for (const item of state.inbox.filter(item => !previous.has(item.id) && !isNotice(item))) new Notification(item.summary, { body: item.why });
     }
   } else {
     Object.assign(state, { tasks: [], inbox: [], members: [], repos: [], events: [] });
@@ -152,7 +152,7 @@ function renderShell() {
   $("#installation").classList.toggle("active", state.tab === "Installation");
   const bootstrap = state.factory?.bootstrap;
   $("#factory-actions").innerHTML = state.factory && state.factory.status !== "archived" && state.tab !== "Installation" ? (bootstrap && ["pending", "failed_prelaunch", "failed_ambiguous", "failed_resumable"].includes(bootstrap.status) ? `<span class="muted">Supervisor ${bootstrap.status === "failed_resumable" ? "session interrupted" : esc(bootstrap.status)}: ${esc(bootstrap.reason)}</span>${state.factory.status === "active" && bootstrap.status !== "failed_ambiguous" ? button(bootstrap.status === "failed_resumable" ? "Resume supervisor" : "Retry supervisor", "retry-bootstrap") : ""}` : "") + (state.factory.bootstrap ? button("Restart supervisor", "restart-supervisor") : "") + button(state.factory.status === "paused" ? "Resume" : "Pause", "pause") : "";
-  const tabMarkup = state.tab === "Installation" || !state.factory || state.factory.status === "archived" ? "" : tabs.map(tab => `<button class="${state.tab === tab ? "active" : ""}" aria-current="${state.tab === tab ? "page" : "false"}" data-tab="${esc(tab)}">${esc(tab)}${tab === "Inbox" && state.inbox.length ? `<span class="badge">${state.inbox.length}</span>` : ""}</button>`).join("");
+  const tabMarkup = state.tab === "Installation" || !state.factory || state.factory.status === "archived" ? "" : tabs.map(tab => `<button class="${state.tab === tab ? "active" : ""}" aria-current="${state.tab === tab ? "page" : "false"}" data-tab="${esc(tab)}">${esc(tab)}${tab === "Inbox" && state.inbox.some(item => !isNotice(item)) ? `<span class="badge">${state.inbox.filter(item => !isNotice(item)).length}</span>` : ""}</button>`).join("");
   if ($("#tabs").innerHTML !== tabMarkup) $("#tabs").innerHTML = tabMarkup;
 }
 
@@ -262,29 +262,35 @@ function pipelineStrip(names) {
 function questionText(item, field) {
   return item.markdown?.[field] ?? esc(item[field]);
 }
+// A notice reports a decision the factory already acts on. It waits for nobody; a reply overrides it.
+function isNotice(item) {
+  return item.kind === "user.ask" && !!item.details?.notice;
+}
 function inbox() {
   const kinds = { "user.ask": "Question", approval: "Approval request", permission: "Permission request" };
-  const questions = state.inbox.filter(item => item.kind !== "operator.alert");
+  const questions = state.inbox.filter(item => item.kind !== "operator.alert" && !isNotice(item));
+  const notices = state.inbox.filter(isNotice);
   const acknowledgments = state.inbox.filter(item => item.kind === "operator.alert");
-  const items = state.inboxFolder === "acknowledgments" ? acknowledgments : questions;
+  const items = state.inboxFolder === "acknowledgments" ? acknowledgments : state.inboxFolder === "notices" ? notices : questions;
   const folders = `<nav class="inbox-folders" aria-label="Inbox folders">
     <button type="button" class="${state.inboxFolder === "questions" ? "active" : ""}" aria-current="${state.inboxFolder === "questions" ? "page" : "false"}" data-inbox-folder="questions">Questions<span class="badge">${questions.length}</span></button>
+    <button type="button" class="${state.inboxFolder === "notices" ? "active" : ""}" aria-current="${state.inboxFolder === "notices" ? "page" : "false"}" data-inbox-folder="notices">Notices<span class="badge">${notices.length}</span></button>
     <button type="button" class="${state.inboxFolder === "acknowledgments" ? "active" : ""}" aria-current="${state.inboxFolder === "acknowledgments" ? "page" : "false"}" data-inbox-folder="acknowledgments">Acknowledgments<span class="badge">${acknowledgments.length}</span></button>
   </nav>`;
   const rows = items.map(item => {
     const why = (item.why || "").trim();
     const alert = item.kind === "operator.alert";
     return `<article class="card inbox-item">
-      <div class="inbox-message"><small>${esc(alert ? "Factory health" : item.is_message ? "Message" : kinds[item.kind] || item.kind)}</small><h3 class="question-text">${questionText(item, "summary")}</h3>
+      <div class="inbox-message"><small>${esc(alert ? "Factory health" : isNotice(item) ? (item.details.default ? `Notice · proceeding with: ${item.details.default}` : "Notice · work continues") : item.is_message ? "Message" : item.details?.needs ? `Question · work waits (${item.details.needs})` : kinds[item.kind] || item.kind)}</small><h3 class="question-text">${questionText(item, "summary")}</h3>
         ${why && why !== item.summary.trim() ? `<div class="question-text">${questionText(item, "why")}</div>` : ""}
         ${alert && item.details?.investigation ? (item.details.advice ? `<details data-detail="investigation:${esc(item.id)}"><summary>Investigation · ${esc(item.details.investigation)}</summary><div class="question-text investigation-report">${item.markdown?.advice ?? esc(item.details.advice)}</div></details>` : `<p class="muted">Investigation · ${esc(item.details.investigation)}</p>`) : ""}
         ${alert && item.details?.release ? `<p>Release · ${esc(item.details.release.status)}${item.details.release.reason ? `: ${esc(item.details.release.reason)}` : ""}</p>` : ""}
         ${item.time_needed ? `<p class="muted">Time needed: ${esc(item.time_needed)}</p>` : ""}
       </div>
-      <div class="actions">${button(alert ? "Acknowledge" : "Reply…", alert ? "ack-health" : "reply", `data-id="${esc(item.id)}"`)}</div>
+      <div class="actions">${isNotice(item) ? button("Acknowledge", "ack-health", `data-id="${esc(item.id)}"`) + button("Override…", "reply", `data-id="${esc(item.id)}"`) : button(alert ? "Acknowledge" : "Reply…", alert ? "ack-health" : "reply", `data-id="${esc(item.id)}"`)}</div>
     </article>`;
   });
-  return `${heading("inbox", state.inboxFolder === "acknowledgments" ? "Acknowledgments" : "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", items.length)}${folders}<div class="queue">${rows.join("") || `<p class="empty">${state.inboxFolder === "acknowledgments" ? "No acknowledgments waiting." : "Your inbox is clear."}</p>`}</div>`;
+  return `${heading("inbox", state.inboxFolder === "acknowledgments" ? "Acknowledgments" : state.inboxFolder === "notices" ? "Decided without you" : "Waiting for you", "Notification" in window && Notification.permission === "default" ? button("Enable notifications", "notifications") : "", items.length)}${folders}<div class="queue">${rows.join("") || `<p class="empty">${state.inboxFolder === "acknowledgments" ? "No acknowledgments waiting." : state.inboxFolder === "notices" ? "No notices." : "Your inbox is clear."}</p>`}</div>`;
 }
 const conversation = { factory: null, id: null, threads: [], pages: [], next: null, request: 0, drafts: new Map(), sending: new Set() };
 async function selectConversation(id) {
