@@ -420,19 +420,24 @@ function harnessModelPickers(role, harnesses, models, prefix = "") {
   return `<label class="picker">Harness<select name="${prefix}harness" data-role-harness>${harnessOptions}</select></label><label class="picker">Model<select name="${prefix}model">${modelOptions}</select></label><label class="picker">Effort<select name="${prefix}effort" ${levels.length ? "" : "disabled"}>${effortOptions}</select></label>`;
 }
 async function roles() {
-  const [roles, pipeline, harnesses, models, defaultHarness] = await Promise.all([api("role.list"), api("pipeline.show"), api("harness.list", {}, null), api("model.list", {}, null), api("harness.default", {}, null)]);
+  const [roles, pipeline, harnesses, models, defaultHarness, settings] = await Promise.all([api("role.list"), api("pipeline.show"), api("harness.list", {}, null), api("model.list", {}, null), api("harness.default", {}, null), api("installation.show", {}, null)]);
   state.defaultHarness = defaultHarness.default_harness;
+  const investigator = settings.investigator;
   const rows = roles.map(role => {
     const name = esc(role.name);
     const model = models.find(item => item.id === role.selected_model);
-    const configuration = [role.selected_harness || defaultHarness.default_harness || "Auto", model?.provider_model || role.selected_model || "Harness default", role.selected_effort].filter(Boolean).join(" · ");
+    // The investigator serves every factory: its harness, model and effort are installation settings, not role choices.
+    const installed = role.name === "investigator";
+    const configuration = installed
+      ? (investigator.enabled ? [investigator.harness, investigator.model || "No model selected", investigator.effort].join(" · ") : "Off")
+      : [role.selected_harness || defaultHarness.default_harness || "Auto", model?.provider_model || role.selected_model || "Harness default", role.selected_effort].filter(Boolean).join(" · ");
     const description = role.instructions.split("\n").filter(line => line.startsWith("You are")).pop() || role.instructions.split("\n")[0];
     return `<details class="role-entry" data-detail="role:${name}">
       <summary><span class="role-name"><strong>${name}</strong><small>v${esc(role.version)}</small></span><span class="role-config">${esc(configuration)}</span></summary>
       <div class="role-body"><p>${esc(description)}</p>
         <details class="instructions" data-detail="instructions:${name}"><summary>Full instructions</summary><div>${esc(role.instructions)}</div></details>
-        <form class="role-pickers" data-role-form="${name}">${harnessModelPickers(role, harnesses, models)}</form>
-        <div class="actions">${button("History", "role-history", `data-name="${name}" data-scope="factory"`)}${button("Edit", "edit-role", `data-name="${name}"`)}</div>
+        ${installed ? `<p class="muted">The investigator serves every factory. Its harness, model and effort are installation settings.</p>${facts([["Harness", investigator.harness], ["Model and effort", investigator.model ? `${investigator.model} · ${investigator.effort}` : "No model selected"]])}` : `<form class="role-pickers" data-role-form="${name}">${harnessModelPickers(role, harnesses, models)}</form>`}
+        <div class="actions">${button("History", "role-history", `data-name="${name}" data-scope="factory"`)}${installed ? button("Configure investigator", "edit-investigator") : button("Edit", "edit-role", `data-name="${name}"`)}</div>
       </div></details>`;
   });
   return `${heading("roles", "Pipeline", button("Edit pipeline", "edit-pipeline"))}${pipelineStrip(pipeline.map(stage => stage.name))}${heading("team", "Role library", button("New role", "new-role"), roles.length)}<div class="role-library">${rows.join("")}</div>`;
