@@ -234,9 +234,13 @@ def test_upgrade_gives_unmodified_lead_and_reviewer_roles_their_new_permission(t
     previous = {"team-lead": ["member.spawn", "member.stop", "task.*", "decision.*", "evidence.add", "finding.add", "message.send"],
                 "reviewer": ["task.transition.review", "task.update.own", "task.block", "decision.*", "finding.add", "message.send"],
                 "verifier": ["task.transition.verify", "custom"]}
+    custom = old.execute("factory.create", {"name": "custom", "bootstrap_supervisor": False})["id"]
+    customized = ["task.*", "message.send"]
     connection = sqlite3.connect(path)
     for name, permissions in previous.items():
         connection.execute("UPDATE roles SET permissions_json=? WHERE name=?", (json.dumps(permissions, separators=(",", ":")), name))
+    assert connection.execute("UPDATE roles SET permissions_json=? WHERE name='team-lead' AND factory_id=?",
+                              (json.dumps(customized, separators=(",", ":")), custom)).rowcount == 1
     connection.execute("DELETE FROM schema_migrations WHERE version >= 13")
     connection.commit()
     connection.close()
@@ -247,3 +251,4 @@ def test_upgrade_gives_unmodified_lead_and_reviewer_roles_their_new_permission(t
     assert role("team-lead") == previous["team-lead"] + ["user.ask"]
     assert role("reviewer") == previous["reviewer"] + ["evidence.add"]
     assert role("verifier") == previous["verifier"]
+    assert upgraded.execute("role.show", {"name": "team-lead"}, factory_id=custom)["permissions"] == customized
