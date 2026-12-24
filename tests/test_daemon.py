@@ -460,6 +460,7 @@ def test_daemon_shutdown_with_open_event_stream(daemon) -> None:
 
 def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Path) -> None:
     from xpedtr.db import Database
+    from xpedtr.scheduler import SEARCH_SCOPE
     from xpedtr.service import Service
 
     source = tmp_path / "source"
@@ -477,6 +478,7 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     env["MOCK_ACP_PROMPT_LOG"] = str(prompt_log)
     process, _ = start()
     factory = command(env, "factory", "create", "scheduler-test", "--budget-usd", "1", "--concurrency-cap", "1")
+    command(env, "policy", "set", "autonomy", "ask")  # this test covers blocking questions and their replies
     command(env, "repo", "add", str(source))
     service = Service(Database(Path(env["XPEDTR_HOME"]) / "factory.db"))
     source_fixture = Path(__file__).parent / "fixtures" / "mock_xkodr_acp.py"
@@ -518,7 +520,9 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     message = command(env, "message", "send", "--to", member["id"], "--body", "deliver once running")
     wait_for(lambda: next(item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == message["id"])["delivered_at"])
     plain_prompt = next(json.loads(line) for line in prompt_log.read_text().splitlines() if message["id"] in json.loads(line))
-    assert plain_prompt == f"Message {message['id']}:\ndeliver once running\nAcknowledge this message with message.ack."
+    # The fixture harness takes no native role instructions, so each prompt ends with the search scope.
+    assert plain_prompt == (f"Message {message['id']}:\ndeliver once running\nAcknowledge this message with message.ack."
+                            f"\n\n{SEARCH_SCOPE}")
     announcement = command(env, "message", "send", "--to", "user", "--body", "Import complete")
     question = next(item for item in command(env, "inbox", "list") if item["details"].get("message_id") == announcement["id"])
     reply = command(env, "inbox", "answer", question["id"], "--answer", "thanks for the import")
@@ -544,7 +548,8 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     linked = command(env, "message", "send", "--to", member["id"], "--body", "linked instruction", "--task", task["id"])
     wait_for(lambda: next(item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == linked["id"])["delivered_at"])
     linked_prompt = next(json.loads(line) for line in prompt_log.read_text().splitlines() if linked["id"] in json.loads(line))
-    assert linked_prompt == f"Message {linked['id']}:\nTask: {task['id']}\nlinked instruction\nAcknowledge this message with message.ack."
+    assert linked_prompt == (f"Message {linked['id']}:\nTask: {task['id']}\nlinked instruction\n"
+                             f"Acknowledge this message with message.ack.\n\n{SEARCH_SCOPE}")
     command(env, "task", "transition", task["id"], "--to", "ready")
     command(env, "task", "claim", task["id"], "--member", member["id"])
     owned = command(env, "user", "ask", "--summary", "Which source?", "--why", "Confirm", "--task", task["id"])
@@ -574,10 +579,12 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     process.terminate()
     process.communicate(timeout=6)
     start()
+    # The ready task brought in a team lead, which shares the supervisor's slot. Both resume their one session.
+    assert sorted(item["role_name"] for item in command(env, "member", "list")) == ["supervisor", "team-lead"]
+    wait_for(lambda: log.read_text().splitlines().count("session/load") == 2)
     wait_for(lambda: service.member_show({"id": member["id"]}, factory_id=factory["id"])["status"] == "idle")
     methods = log.read_text().splitlines()
-    assert methods.count("session/new") == 1
-    assert methods.count("session/load") == 1
+    assert methods.count("session/new") == 2
     with service.db.connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM runs WHERE member_id = ?", (member["id"],)).fetchone()[0] >= 2
     command(env, "member", "stop", member["id"], "--yes")
@@ -589,8 +596,8 @@ def test_real_daemon_supervises_mock_member_across_restart(daemon, tmp_path: Pat
     command(env, "factory", "resume")
     wait_for(lambda: next(item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == queued["id"])["delivered_at"])
     assert any("wake after pause" in json.loads(line) for line in prompt_log.read_text().splitlines())
-    assert log.read_text().splitlines().count("session/new") == 1
-    assert log.read_text().splitlines().count("session/load") == 2
+    assert log.read_text().splitlines().count("session/new") == 2
+    assert log.read_text().splitlines().count("session/load") == 3
     command(env, "member", "stop", member["id"], "--yes")
 
 

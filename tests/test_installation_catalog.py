@@ -149,7 +149,8 @@ def test_distinct_providers_can_offer_same_model_after_v2_migration(tmp_path):
             "id": provider, "harness_id": "test", "provider_model": "shared",
             "provider": provider, "cost_class": "metered",
         })
-    assert {item["provider"] for item in service.execute("model.list")} == {None, "first", "second"}
+    # The row registered before providers existed takes the first provider the harness reports for it.
+    assert {item["id"]: item["provider"] for item in service.execute("model.list")} == {"old": "first", "second": "second"}
     with service.db.connect() as connection:
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("SELECT model_id FROM members WHERE id = 'member'").fetchone()[0] == "old"
@@ -157,4 +158,4 @@ def test_distinct_providers_can_offer_same_model_after_v2_migration(tmp_path):
         "id": "duplicate", "harness_id": "test", "provider_model": "shared",
         "provider": "first", "cost_class": "metered",
     })
-    assert again["id"] == "first"
+    assert again["id"] == "old"

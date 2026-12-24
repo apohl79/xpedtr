@@ -212,9 +212,10 @@ def test_linked_open_question_does_not_consume_a_lead_turn(factory):
 def test_targeted_resume_precedes_new_background_lead_at_capacity(dispatch, tmp_path):
     cli, _, prompts, wait, _, _, _ = dispatch
     source = make_repository(tmp_path / 'source')
-    factory = cli('factory', 'create', 'targeted-first', '--repo', str(source),
-                  '--worktree-root', str(tmp_path / 'trees'), '--concurrency-cap', '1')
-    member = factory['bootstrap']['member_id']
+    cli('factory', 'create', 'targeted-first', '--repo', str(source), '--no-supervisor',
+        '--worktree-root', str(tmp_path / 'trees'), '--concurrency-cap', '1')
+    # A supervisor and a lead share a slot; a member without an assignment competes with a new lead for it.
+    member = cli('member', 'spawn', 'implementer')['id']
     wait(lambda: cli('member', 'show', member)['status'] == 'idle')
     cli('factory', 'pause')
     cli('member', 'stop', member, '--yes')
@@ -225,6 +226,7 @@ def test_targeted_resume_precedes_new_background_lead_at_capacity(dispatch, tmp_
     wait(lambda: any(msg['id'] in p and 'Direct work first' in p for p in prompts()))
     assert [m['id'] for m in cli('member', 'list')] == [member]
     assert not cli('events', '--type', 'scheduler.blocker_review')
+    assert [e['data']['reason'] for e in cli('events', '--type', 'scheduler.dispatch_deferred')] == ['factory concurrency cap reached']
 
 
 def test_hold_for_a_pending_receipt_approval_is_a_human_wait_until_the_operator_disposes_it(factory):
