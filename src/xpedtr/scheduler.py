@@ -1166,12 +1166,18 @@ class Scheduler:
                             self._event(connection, member, "member.launch_attempted", {})
                         attempted_open = True
                         resumed, since = session_ref, time.monotonic()
+                        load_timeout = self.startup_timeout
+                        if isinstance(client, CLIHarness):
+                            load_timeout = max(load_timeout, 240)
+                        elif recovering_board and resumed:
+                            # A long history can outlast startup on every retry of the same session.
+                            load_timeout = max(load_timeout, 120)
                         opened = await asyncio.wait_for(client.open_session(
                             mcp_stdio_command=self.mcp_command,
                             mcp_stdio_args=[*self.mcp_args, "--member-token-file", member["token_file"]],
                             mcp_http_url=None, session_id=session_ref, model=member["provider_model"],
                             provider=member["provider"], effort=effort,
-                        ), max(self.startup_timeout, 240) if isinstance(client, CLIHarness) else self.startup_timeout)
+                        ), load_timeout)
                         if verify:
                             session_ref = opened
                             with self.db.transaction() as con:

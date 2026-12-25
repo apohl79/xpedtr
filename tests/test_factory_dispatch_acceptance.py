@@ -323,10 +323,11 @@ def test_parked_worker_releases_slot_and_resumes_original_session(dispatch, tmp_
     assert any(e['member_id'] == worker and 'resume' in e['data']['reason'] for e in cli('events', '--type', 'member.failed'))
 
 
-@pytest.mark.parametrize("prolonged, restart, busy_recovery", [
-    (False, False, False), (True, False, False), (True, True, False), (False, False, True),
+@pytest.mark.parametrize("prolonged, restart, busy_recovery, slow_load", [
+    (False, False, False, False), (True, False, False, False), (True, True, False, False),
+    (False, False, True, False), pytest.param(False, False, False, True, id="slow-load"),
 ])
-def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp_path, prolonged, restart, busy_recovery):
+def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp_path, prolonged, restart, busy_recovery, slow_load):
     cli, _, prompts, wait, db, process, start = dispatch
     outage = tmp_path / 'mcp-outage'
     fixture = tmp_path / 'lost_board.py'
@@ -339,6 +340,12 @@ def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp
             send({'method': 'session/update', 'params': {'sessionId': session, 'update': {
                 'sessionUpdate': 'tool_call_update', 'title': 'xpedtr: task.list',
             'status': 'failed', 'rawOutput': {'message': 'connection lost'}}}})''')
+    if slow_load:
+        assert '        params = message["params"]' in source_code
+        source_code = source_code.replace('        params = message["params"]', '''        if method == "session/load":
+            import time
+            time.sleep(31)
+        params = message["params"]''')
     if busy_recovery:
         fixture = tmp_path / 'xkodr-acp'
         refusal = tmp_path / 'busy-recovery'
