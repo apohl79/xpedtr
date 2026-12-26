@@ -131,3 +131,51 @@ def test_bridge_failure_before_daemon_is_reachable(factory, tmp_path):
     fault, = events(service, 'mcp.failed')
     assert fault['member_id'] == member['id'] and member['member_token'] not in str(fault)
     assert service.inbox_list({}, factory_id=fid)[0]['details']['incident'] == 'mcp_failure'
+
+
+def test_saved_xkodr_thread_reloads_current_catalog_once_after_failed_probe(factory, tmp_path, monkeypatch):
+    from xpedtr import tool_refresh
+    from xpedtr.mcp_server import catalog_digest
+
+    service, fid = factory
+    service.repo_add({'path': str(make_repository(tmp_path / 'repo'))}, factory_id=fid)
+    with service.db.transaction() as con:
+        con.execute("UPDATE harnesses SET command=?,args_json=? WHERE id='fixture'",
+                    (sys.executable, json.dumps([str(FIXTURE)])))
+        con.execute('UPDATE factories SET worktree_root=? WHERE id=?', (str(tmp_path / 'trees'), fid))
+    mid = service.member_spawn({'role': 'team-lead'}, factory_id=fid)['id']
+    with service.db.transaction() as con:
+        con.execute("UPDATE members SET session_ref='mock-session' WHERE id=?", (mid,))
+        service._event(con, fid, 'scheduler', 'mcp.tools_current', member_id=mid,
+                       data={'session_ref': 'mock-session', 'digest': catalog_digest()})
+    calls = []
+
+    async def reload(socket):
+        calls.append('reload')
+
+    monkeypatch.setattr(tool_refresh, 'is_xkodr', lambda member: True)
+    monkeypatch.setattr(tool_refresh, 'reload', reload)
+    monkeypatch.setattr('xpedtr.scheduler._RECONNECT_DELAYS', (0, 0))
+
+    async def scenario():
+        scheduler = Scheduler(service.db, service=service, mcp_command=sys.executable,
+                              probes={}, tool_listings={}, poll_interval=.02)
+
+        async def prompt(*args, **kwargs):
+            if scheduler.probes:
+                calls.append('probe')
+                if calls.count('probe') == 3:
+                    next(iter(scheduler.probes.values())).confirmed = True
+            return True
+
+        monkeypatch.setattr(scheduler, '_prompt', prompt)
+        await scheduler.start()
+        try:
+            await eventually(lambda: events(service, 'member.started') or events(service, 'member.failed'))
+        finally:
+            await scheduler.close()
+
+    asyncio.run(scenario())
+    assert calls == ['probe', 'reload', 'probe', 'probe']
+    assert len(events(service, 'mcp.verified')) == 1
+    assert not events(service, 'mcp.reconciliation_pending')

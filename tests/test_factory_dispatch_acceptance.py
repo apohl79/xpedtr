@@ -364,7 +364,7 @@ def test_failed_board_call_rechecks_session_without_replaying_work(dispatch, tmp
         fixture.chmod(0o755)
     with db.transaction() as con:
         con.execute("UPDATE harnesses SET command=?,args_json=? WHERE id='fixture'",
-                    (str(fixture), '[]') if busy_recovery else (sys.executable, json.dumps([str(fixture)])))
+                    (str(fixture), json.dumps(['--socket', str(tmp_path / 'fixture.sock')])) if busy_recovery else (sys.executable, json.dumps([str(fixture)])))
     source = make_repository(tmp_path / 'source')
     factory = cli('factory', 'create', 'lost-board', '--repo', str(source), '--worktree-root', str(tmp_path / 'trees'))
     mid = factory['bootstrap']['member_id']

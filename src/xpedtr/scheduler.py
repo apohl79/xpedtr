@@ -1073,11 +1073,9 @@ class Scheduler:
 
             digest = catalog_digest()
 
-            async def reload_tools(session):
-                """Ask Xkodr to list the board tools again. None: already current; otherwise the error, if any."""
-                with self.db.connect() as con:
-                    if not tool_refresh.stale(con, member_id, session, digest):
-                        return None
+            recovery_reload_sent = False
+
+            async def reload_tools():
                 socket = request = None
                 try:
                     socket = str(tool_refresh.control_socket(client.args, client.env)[0])
@@ -1154,7 +1152,7 @@ class Scheduler:
                     return True
 
             async def connect(*, recovering_board=False):
-                nonlocal session_ref, episode
+                nonlocal session_ref, episode, recovery_reload_sent
                 transport_only = False
                 for attempt in range(len(_RECONNECT_DELAYS) + 1):
                     attempted_open = False
@@ -1167,6 +1165,14 @@ class Scheduler:
                             self._event(connection, member, "member.launch_attempted", {})
                         attempted_open = True
                         resumed, since = session_ref, time.monotonic()
+                        refresh = None
+                        if refreshable and resumed and not recovery_reload_sent:
+                            # A loaded thread can lose its servers even when its catalog hasn't changed.
+                            with self.db.connect() as con:
+                                degraded = mcp_readiness.needs_check(con, member_id)
+                            if degraded:
+                                refresh = await reload_tools()
+                                recovery_reload_sent = not refresh
                         load_timeout = self.startup_timeout
                         if isinstance(client, CLIHarness):
                             load_timeout = max(load_timeout, 240)
@@ -1184,9 +1190,16 @@ class Scheduler:
                             with self.db.transaction() as con:
                                 con.execute("UPDATE members SET session_ref=? WHERE id=? AND token_hash=?",
                                             (opened, member_id, key))
-                            refresh = await reload_tools(opened) if refreshable and resumed else None
+                            if refreshable and resumed:
+                                with self.db.connect() as con:
+                                    stale = tool_refresh.stale(con, member_id, opened, digest)
+                                if not stale:
+                                    refresh = None
+                                elif refresh is None:
+                                    refresh = await reload_tools()
                             try:
                                 await check_board()
+                                recovery_reload_sent = False
                             except Exception as error:
                                 episode = mcp_readiness.report(self.service, member_id, f"Readiness failed: {type(error).__name__}")
                                 if recovering_board:
