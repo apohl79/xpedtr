@@ -13,6 +13,23 @@ def service(tmp_path: Path) -> Service:
     return Service(Database(tmp_path / "factory.db"))
 
 
+def test_routine_operations_bootstrap_without_scanning_database(service, monkeypatch):
+    checks = []
+    health = service.db.health
+
+    def checked_health():
+        checks.append(health())
+        return checks[-1]
+
+    monkeypatch.setattr(service.db, "health", checked_health)
+    assert service.execute("installation.show")["permission_mode"] == "yolo"
+    assert service.execute("factory.list") == []
+    assert not checks
+    assert service.execute("status")["integrity"] == "ok"
+    assert service.setup()["integrity"] == "ok"
+    assert len(checks) == 2
+
+
 def add_harness(
     service: Service,
     harness_id: str,

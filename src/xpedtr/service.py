@@ -236,6 +236,10 @@ class Service:
         self.db.initialize()
 
     def setup(self, permission_mode: str = "yolo") -> dict[str, Any]:
+        self._ensure_defaults(permission_mode)
+        return {"ready": True, "permission_mode": permission_mode, **self.db.health()}
+
+    def _ensure_defaults(self, permission_mode: str = "yolo") -> None:
         if permission_mode not in {"yolo", "guarded", "ask"}:
             raise ServiceError("permission mode must be yolo, guarded, or ask")
         now = utc_now()
@@ -280,7 +284,6 @@ class Service:
                             now,
                         ),
                     )
-        return {"ready": True, "permission_mode": permission_mode, **self.db.health()}
 
     def execute(
         self,
@@ -292,7 +295,7 @@ class Service:
         member_id: str | None = None,
     ) -> Any:
         data = payload or {}
-        self.setup()
+        self._ensure_defaults()
         handlers = {
             "status": self.status,
             "factory.list": self.factory_list,
@@ -399,7 +402,7 @@ class Service:
             payload = {}
         if not isinstance(payload, dict) or set(payload) - MEMBER_INPUTS[operation]:
             raise ServiceError("invalid member operation fields")
-        self.setup()
+        self._ensure_defaults()
         with self.db.transaction() as connection:
             member = connection.execute(
                 """
@@ -621,7 +624,7 @@ class Service:
         return {"id": item_id, "factory_id": factory_id, "kind": "approval", "status": "open", "details": details}
 
     def status(self, data: dict[str, Any], **_: Any) -> dict[str, Any]:
-        self.setup()
+        self._ensure_defaults()
         with self.db.connect() as connection:
             factories = connection.execute(
                 "SELECT COUNT(*) FROM factories WHERE status <> 'archived'"
