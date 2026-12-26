@@ -37,3 +37,27 @@ but not on `PATH`, run `PATH="$(brew --prefix openjdk)/bin:$PATH" sh formal/chec
 
 Report TLC and Python results separately, including any skipped or blocked
 checks. A passing bounded model is not a proof of the Python implementation.
+
+# Versioning and commits
+
+## Version
+
+- The single source of truth is `__version__` in `src/xpedtr/__init__.py`.
+  `pyproject.toml` reads it; do not add a second version string.
+- Use semantic versioning. Bump `__version__` in the same commit as the
+  change that needs it: patch for fixes, minor for backward-compatible
+  features, major for breaking changes. Docs, tests and CI-only changes do
+  not bump it.
+- A release is the tag `vX.Y.Z` on `main`, and it must equal `__version__`.
+  The release workflow (`.github/workflows/release.yml`) rejects a mismatch.
+  `xpedtr update check` and `xpedtr update deploy` use these releases. Create
+  a tag only when the user asks for a release.
+
+## Commits
+
+- Use Conventional Commits: `type(scope): summary`, for example
+  `feat(update): add release deploy` or `fix(daemon): resume paused agents`.
+  Types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`,
+  `chore`. Mark breaking changes with `!` or a `BREAKING CHANGE:` footer.
+- Write the summary in the imperative mood, lower case, no trailing period.
+- Do not commit or push unless the user asks.
