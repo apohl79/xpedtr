@@ -536,6 +536,41 @@ class Scheduler:
 
     def _next(self, member: dict[str, Any]) -> tuple[str, str, str] | None:
         with self.db.connect() as connection:
+            factory_status = connection.execute(
+                "SELECT status FROM factories WHERE id = ?", (member["factory_id"],)
+            ).fetchone()
+            if factory_status is None:
+                return None
+            control = connection.execute(
+                """SELECT id, type FROM events e
+                   WHERE e.factory_id = ? AND e.member_id = ?
+                     AND e.type IN ('factory.agent_pause', 'factory.agent_resume')
+                     AND e.id NOT IN (
+                         SELECT json_extract(data_json, '$.event_id') FROM events
+                         WHERE factory_id = ? AND member_id = ?
+                           AND type IN ('scheduler.prompt_completed', 'supervisor.prompt_completed')
+                           AND json_extract(data_json, '$.event_id') IS NOT NULL
+                     )
+                   ORDER BY e.id LIMIT 1""",
+                (member["factory_id"], member["id"], member["factory_id"], member["id"]),
+            ).fetchone()
+            if control:
+                if control["type"] == "factory.agent_pause":
+                    prompt = (
+                        "Xpedtr event: factory paused. Stop work at a safe checkpoint, make no further changes, "
+                        "and wait for the factory to resume. Briefly report what is complete and what remains."
+                    )
+                elif control["type"] == "factory.agent_resume" and factory_status["status"] == "active":
+                    prompt = (
+                        "Xpedtr event: factory resumed. Continue your assigned work from the current state. "
+                        "Check the board and any queued instructions before acting."
+                    )
+                else:
+                    prompt = None
+                if prompt:
+                    return ("factory_control", str(control["id"]), prompt)
+            if factory_status["status"] == "paused":
+                return None
             # Alternate overdue reviews with regular work under continuous traffic.
             if member["role_name"] == "supervisor" and member.get("review_next"):
                 if review := self._review(connection, member["factory_id"], member["id"]):
@@ -747,7 +782,7 @@ class Scheduler:
                 return self._review(connection, member["factory_id"], member["id"])
             return None
 
-    def _set_status(self, member_id: str, status: str, allowed: tuple[str, ...]) -> bool:
+    def _set_status(self, member_id: str, status: str, allowed: tuple[str, ...], *, allow_paused: bool = False) -> bool:
         with self.db.transaction() as connection:
             if status == "busy" and connection.execute(
                 """SELECT COUNT(*) >= COALESCE((SELECT CAST(value_json AS INTEGER)
@@ -762,10 +797,11 @@ class Scheduler:
                 UPDATE members SET status = ?, updated_at = ?
                 WHERE id = ? AND status IN ({','.join('?' for _ in allowed)})
                 AND (? <> 'busy' OR EXISTS (
-                    SELECT 1 FROM factories f WHERE f.id = members.factory_id AND f.status = 'active'
+                    SELECT 1 FROM factories f WHERE f.id = members.factory_id
+                    AND (f.status = 'active' OR (? = 1 AND f.status = 'paused'))
                 ))
                 """,
-                (status, utc_now(), member_id, *allowed, status),
+                (status, utc_now(), member_id, *allowed, status, int(allow_paused)),
             )
             return result.rowcount == 1
 
@@ -1419,8 +1455,8 @@ class Scheduler:
                     ).fetchone()
                 if row is None or row["status"] in {"stopped", "failed"} or row["factory_status"] == "archived":
                     return
-                if row["factory_status"] == "active" and row["status"] == "idle" and time.monotonic() >= retry_at:
-                    if board_degraded:
+                if row["factory_status"] in {"active", "paused"} and row["status"] == "idle" and time.monotonic() >= retry_at:
+                    if row["factory_status"] == "active" and board_degraded:
                         if time.monotonic() >= board_retry_at:
                             with turn_admission(self.db.path.parent) as admitted:
                                 if admitted and self._set_status(member_id, "busy", ("idle",)):
@@ -1434,10 +1470,10 @@ class Scheduler:
                                     self._set_status(member_id, 'idle', ('busy',))
                         await asyncio.sleep(self.poll_interval)
                         continue
-                    if restart and await restart_harness(*restart):
+                    if row["factory_status"] == "active" and restart and await restart_harness(*restart):
                         await asyncio.sleep(self.poll_interval)
                         continue
-                    if reconcile_board:
+                    if row["factory_status"] == "active" and reconcile_board:
                         with turn_admission(self.db.path.parent) as admitted:
                             if admitted and self._set_status(member_id, "busy", ("idle",)):
                                 with self.db.transaction() as con:
@@ -1464,9 +1500,13 @@ class Scheduler:
                         await asyncio.sleep(self.poll_interval)
                         continue
                     item = self._next(member)
+                    if row["factory_status"] == "paused" and item and item[0] != "factory_control":
+                        item = None
                     if item:
                         with turn_admission(self.db.path.parent) as admitted:
-                            if admitted and self._set_status(member_id, "busy", ("idle",)):
+                            if admitted and self._set_status(
+                                member_id, "busy", ("idle",), allow_paused=item[0] == "factory_control"
+                            ):
                                 if transcript is not None:
                                     transcript.boundary()
                                 guard = (member, item) if item[0] in ('stage', 'handoff') else None

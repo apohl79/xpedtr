@@ -524,7 +524,7 @@ def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
             if permission_count == 2:
                 entered.set()
                 await release.wait()
-            if permission_count == 4:
+            if permission_count == 6:
                 stop_entered.set()
                 await asyncio.Event().wait()
             return "yes"
@@ -583,7 +583,7 @@ def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
         assert log.read_text().splitlines().count("session/new") == 1
         assert log.read_text().splitlines().count("session/load") == 1
         assert changed.read_text() == "uncommitted"
-        assert permission_count == 3
+        assert permission_count == 5
         pending = service.message_send({"to": member_id, "body": "pending"}, factory_id=factory["id"])
         await asyncio.wait_for(stop_entered.wait(), 4)
         service.member_stop({"id": member_id}, factory_id=factory["id"])
@@ -592,6 +592,87 @@ def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
             assert connection.execute("SELECT token_hash FROM members WHERE id = ?", (member_id,)).fetchone()[0] is None
             assert connection.execute("SELECT delivered_at FROM messages WHERE id = ?", (pending["id"],)).fetchone()[0] is None
         await scheduler.close()
+
+    asyncio.run(scenario())
+
+
+def test_factory_pause_and_resume_prompt_active_members_without_dispatching_work(tmp_path, monkeypatch):
+    log = tmp_path / "acp.log"
+    prompt_log = tmp_path / "prompts.log"
+    monkeypatch.setenv("MOCK_ACP_LOG", str(log))
+    monkeypatch.setenv("MOCK_ACP_PROMPT_LOG", str(prompt_log))
+    source = make_repository(tmp_path / "source")
+
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        with service.db.transaction() as connection:
+            connection.execute(
+                """INSERT INTO harnesses(id, kind, command, args_json, env_allowlist_json,
+                    supports_json, authority_json, priority, installed, healthy, created_at, updated_at)
+                    VALUES ('fixture', 'acp', ?, ?, '["MOCK_ACP_LOG","MOCK_ACP_PROMPT_LOG"]',
+                            '{"native_resume_verified":true}', '{}', 0, 1, 1, 'now', 'now')""",
+                (sys.executable, json.dumps([str(FIXTURE)])),
+            )
+        factory = service.factory_create({
+            "name": "alpha", "worktree_root": str(tmp_path / "trees"), "repos": [str(source)],
+        })
+        member_id = factory["bootstrap"]["member_id"]
+
+        permission_count = 0
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def permission(*_):
+            nonlocal permission_count
+            permission_count += 1
+            if permission_count == 2:
+                entered.set()
+                await release.wait()
+            return "yes"
+
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", permission=permission, poll_interval=0.01)
+        await scheduler.start()
+        try:
+            await eventually(lambda: service.member_show({"id": member_id}, factory_id=factory["id"])["status"] == "idle")
+            inflight = service.message_send({"to": member_id, "body": "finish the current step"},
+                                            factory_id=factory["id"])
+            await asyncio.wait_for(entered.wait(), 4)
+            service.factory_pause({}, factory_id=factory["id"])
+            await asyncio.sleep(0.1)
+            assert not any(
+                "Xpedtr event: factory paused." in prompt
+                for prompt in map(json.loads, prompt_log.read_text().splitlines())
+            )
+            release.set()
+            await eventually(lambda: next(
+                item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == inflight["id"]
+            )["delivered_at"] is not None)
+            await eventually(lambda: any(
+                "Xpedtr event: factory paused." in prompt
+                for prompt in map(json.loads, prompt_log.read_text().splitlines())
+            ))
+            queued = service.message_send({"to": member_id, "body": "must wait until resume"},
+                                          factory_id=factory["id"])
+            await asyncio.sleep(0.1)
+            message = next(item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == queued["id"])
+            assert message["delivered_at"] is None
+
+            service.factory_resume({}, factory_id=factory["id"])
+            await eventually(lambda: any(
+                "Xpedtr event: factory resumed." in prompt
+                for prompt in map(json.loads, prompt_log.read_text().splitlines())
+            ))
+            await eventually(lambda: next(
+                item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == queued["id"]
+            )["delivered_at"] is not None)
+            prompts = list(map(json.loads, prompt_log.read_text().splitlines()))
+            pause_index = next(i for i, prompt in enumerate(prompts) if "Xpedtr event: factory paused." in prompt)
+            resume_index = next(i for i, prompt in enumerate(prompts) if "Xpedtr event: factory resumed." in prompt)
+            message_index = next(i for i, prompt in enumerate(prompts) if "must wait until resume" in prompt)
+            assert pause_index < resume_index < message_index
+        finally:
+            await scheduler.close()
 
     asyncio.run(scenario())
 

@@ -1167,11 +1167,42 @@ class Service:
         target = data.get("id") or factory_id
         with self.db.transaction() as connection:
             factory = self._factory(connection, target, allow_archived=status == "archived")
+            previous_status = factory["status"]
+            resume_targets = []
+            if status == "active" and previous_status == "paused":
+                last_resume = connection.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM events WHERE factory_id = ? AND type = 'factory.resumed'",
+                    (factory["id"],),
+                ).fetchone()[0]
+                resume_targets = [
+                    row["member_id"] for row in connection.execute(
+                        """SELECT DISTINCT e.member_id FROM events e
+                           JOIN members m ON m.id = e.member_id
+                           WHERE e.factory_id = ? AND e.type = 'factory.agent_pause' AND e.id > ?
+                             AND m.status IN ('starting', 'idle', 'busy', 'blocked')
+                             AND NOT EXISTS (SELECT 1 FROM events a WHERE a.member_id = m.id
+                                             AND a.type = 'member.attached')""",
+                        (factory["id"], last_resume),
+                    )
+                ]
             connection.execute(
                 "UPDATE factories SET status = ?, updated_at = ? WHERE id = ?",
                 (status, utc_now(), factory["id"]),
             )
             self._event(connection, factory["id"], actor, f"factory.{status}")
+            if status == "paused" and previous_status != "paused":
+                members = connection.execute(
+                    """SELECT m.id FROM members m WHERE m.factory_id = ?
+                       AND m.status IN ('starting', 'idle', 'busy', 'blocked')
+                       AND NOT EXISTS (SELECT 1 FROM events a WHERE a.member_id = m.id
+                                       AND a.type = 'member.attached')""",
+                    (factory["id"],),
+                ).fetchall()
+                for member in members:
+                    self._event(connection, factory["id"], actor, "factory.agent_pause", member_id=member["id"])
+            elif status == "active":
+                for member_id in resume_targets:
+                    self._event(connection, factory["id"], actor, "factory.agent_resume", member_id=member_id)
             if status == "archived":
                 connection.execute(
                     "UPDATE selected_factory SET factory_id = NULL WHERE singleton = 1 AND factory_id = ?",

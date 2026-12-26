@@ -96,6 +96,32 @@ def test_intake_to_worker_through_member_mcp(dispatch, tmp_path):
     assert cli('task', 'show', tid)['stage'] == 'implement'
 
 
+def test_factory_pause_and_resume_reach_active_agents_through_cli(dispatch, tmp_path):
+    cli, _, prompts, wait, _, process, _ = dispatch
+    source = make_repository(tmp_path / 'source')
+    factory = cli('factory', 'create', 'pause-resume', '--repo', str(source),
+                  '--worktree-root', str(tmp_path / 'trees'))
+    member = factory['bootstrap']['member_id']
+    wait(lambda: cli('member', 'show', member)['status'] == 'idle')
+
+    cli('factory', 'pause')
+    wait(lambda: any('Xpedtr event: factory paused.' in prompt for prompt in prompts()))
+    queued = cli('message', 'send', '--to', member, '--body', 'Hold until resume')
+    time.sleep(0.2)
+    assert next(item for item in cli('message', 'list') if item['id'] == queued['id'])['delivered_at'] is None
+
+    cli('factory', 'resume')
+    wait(lambda: any('Xpedtr event: factory resumed.' in prompt for prompt in prompts()))
+    wait(lambda: next(item for item in cli('message', 'list') if item['id'] == queued['id'])['delivered_at'])
+    ordered = prompts()
+    pause_index = next(i for i, prompt in enumerate(ordered) if 'Xpedtr event: factory paused.' in prompt)
+    resume_index = next(i for i, prompt in enumerate(ordered) if 'Xpedtr event: factory resumed.' in prompt)
+    queued_index = next(i for i, prompt in enumerate(ordered) if 'Hold until resume' in prompt)
+    assert pause_index < resume_index < queued_index
+    process.terminate()
+    process.communicate(timeout=10)
+
+
 def test_unowned_stage_handoffs_through_member_mcp(dispatch, tmp_path):
     cli, member_call, prompts, wait, _, process, start = dispatch
     source = make_repository(tmp_path / 'source')

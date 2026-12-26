@@ -203,7 +203,7 @@ The scheduler owns one prompt queue per member.
 - Each factory has its own worktree root, concurrency cap, policy, roles, and pipeline.
 - A host-wide cap limits simultaneous scheduler-managed turns across factories. Externally driven, attached sessions are outside this limit. Idle sessions do not use slots. A supervisor can reconnect while all slots are occupied; its next turn waits for capacity.
 - Factories cannot read each other's data through MCP because tokens are scoped by factory and member.
-- `paused` stops prompting but keeps state. `archived` makes the factory read-only. Deleting a factory permanently removes its database records, including event history. Source repositories, worktrees, and native session files are not deleted.
+- `paused` stops normal prompting but keeps state. Xpedtr lets an in-flight turn finish, then asks each active managed agent to pause; agents wait for resume. On resume, Xpedtr asks those agents to continue before delivering queued messages or normal work. `archived` makes the factory read-only. Deleting a factory permanently removes its database records, including event history. Source repositories, worktrees, and native session files are not deleted.
 - The daemon runs as a user login service (launchd on macOS, systemd user unit on Linux), restarts on failure, and resumes members after reboot.
 
 ### Bootstrap from a running agent
