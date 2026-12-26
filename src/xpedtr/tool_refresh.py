@@ -47,6 +47,22 @@ async def reload(socket):
         raise RuntimeError(f"Xkodr did not accept the MCP reload ({type(error).__name__})") from None
 
 
+async def steer(socket, session, text):
+    """Queue text on the active turn for a loaded Xkodr session."""
+    thread = await _xkodr_review_rpc(socket, "thread/resume", {"threadId": session})
+    turns = thread.get("thread", {}).get("turns", []) if isinstance(thread.get("thread"), dict) else []
+    active = next((turn for turn in reversed(turns)
+                   if isinstance(turn, dict) and turn.get("status") == "inProgress"), None)
+    if not isinstance(active, dict) or not isinstance(active.get("id"), str):
+        return False
+    await _xkodr_review_rpc(socket, "turn/steer", {
+        "threadId": session,
+        "expectedTurnId": active["id"],
+        "input": [{"type": "text", "text": text}],
+    })
+    return True
+
+
 def stale(con, member_id, session, digest):
     row = con.execute("""SELECT json_extract(data_json,'$.digest'), json_extract(data_json,'$.session_ref')
         FROM events WHERE member_id=? AND type='mcp.tools_current' ORDER BY id DESC LIMIT 1""", (member_id,)).fetchone()

@@ -75,6 +75,10 @@ _ACTIVE_TURN_REFUSALS = {
     "the Xkodr thread has an active turn started elsewhere; wait for it to finish before prompting",
 }
 _INVESTIGATION_TIMEOUT = 3600
+_FACTORY_PAUSE_PROMPT = (
+    "Xpedtr event: factory paused. Stop work at a safe checkpoint, make no further changes, "
+    "and wait for the factory to resume. Briefly report what is complete and what remains."
+)
 
 
 def _connection_error(error: Exception) -> bool:
@@ -548,7 +552,8 @@ class Scheduler:
                      AND e.id NOT IN (
                          SELECT json_extract(data_json, '$.event_id') FROM events
                          WHERE factory_id = ? AND member_id = ?
-                           AND type IN ('scheduler.prompt_completed', 'supervisor.prompt_completed')
+                           AND type IN ('scheduler.prompt_completed', 'supervisor.prompt_completed',
+                                        'scheduler.prompt_steered')
                            AND json_extract(data_json, '$.event_id') IS NOT NULL
                      )
                    ORDER BY e.id LIMIT 1""",
@@ -556,10 +561,7 @@ class Scheduler:
             ).fetchone()
             if control:
                 if control["type"] == "factory.agent_pause":
-                    prompt = (
-                        "Xpedtr event: factory paused. Stop work at a safe checkpoint, make no further changes, "
-                        "and wait for the factory to resume. Briefly report what is complete and what remains."
-                    )
+                    prompt = _FACTORY_PAUSE_PROMPT
                 elif control["type"] == "factory.agent_resume" and factory_status["status"] == "active":
                     prompt = (
                         "Xpedtr event: factory resumed. Continue your assigned work from the current state. "
@@ -1363,7 +1365,8 @@ class Scheduler:
             busy_rejections = 0
             retry_at = 0.0
 
-            async def send_prompt(text, investigation=None, intervention=None, *, queued_work=False):
+            async def send_prompt(text, investigation=None, intervention=None, *, queued_work=False,
+                                  steer_pending_pause=True):
                 nonlocal episode, busy_rejections, retry_at
                 if scope := member.get("search_scope_prompt"):
                     text += "\n\n" + scope
@@ -1374,7 +1377,16 @@ class Scheduler:
                                 return False
                         investigation.capturing = True
                     try:
-                        result = await self._prompt(client, member_id, text, investigation, intervention)
+                        turn = asyncio.create_task(self._prompt(client, member_id, text, investigation, intervention))
+                        steering = None
+                        if tool_refresh.is_xkodr(member) and session_ref and steer_pending_pause:
+                            steering = asyncio.create_task(steer_pause_during_turn(turn))
+                        try:
+                            result = await turn
+                        finally:
+                            if steering is not None:
+                                steering.cancel()
+                                await asyncio.gather(steering, return_exceptions=True)
                         episode = None
                         return result
                     except Exception as error:
@@ -1399,6 +1411,42 @@ class Scheduler:
                         if investigation:
                             investigation.last_message = None
                             investigation.report = ''
+
+            async def steer_pause_during_turn(turn):
+                try:
+                    socket, _ = tool_refresh.control_socket(client.args, client.env)
+                    while not turn.done():
+                        with self.db.connect() as connection:
+                            event = connection.execute(
+                                """SELECT e.id FROM events e JOIN factories f ON f.id=e.factory_id
+                                   WHERE e.factory_id=? AND e.member_id=? AND e.type='factory.agent_pause'
+                                     AND f.status='paused'
+                                     AND NOT EXISTS (
+                                         SELECT 1 FROM events done WHERE done.factory_id=e.factory_id
+                                           AND done.member_id=e.member_id
+                                           AND done.type IN ('scheduler.prompt_completed',
+                                                             'supervisor.prompt_completed',
+                                                             'scheduler.prompt_steered')
+                                           AND json_extract(done.data_json, '$.event_id')=e.id
+                                     )
+                                   ORDER BY e.id LIMIT 1""",
+                                (member["factory_id"], member_id),
+                            ).fetchone()
+                        if event:
+                            try:
+                                accepted = await tool_refresh.steer(socket, session_ref, _FACTORY_PAUSE_PROMPT)
+                            except Exception:
+                                return
+                            if accepted:
+                                with self.db.transaction() as connection:
+                                    self._event(connection, member, "scheduler.prompt_steered",
+                                                {"event_id": event["id"]})
+                                return
+                        await asyncio.sleep(self.poll_interval)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return
 
             if incident:
                 while True:
@@ -1511,7 +1559,10 @@ class Scheduler:
                                     transcript.boundary()
                                 guard = (member, item) if item[0] in ('stage', 'handoff') else None
                                 work_in_flight = True
-                                sent = await send_prompt(item[2], intervention=guard, queued_work=True)
+                                sent = await send_prompt(
+                                    item[2], intervention=guard, queued_work=True,
+                                    steer_pending_pause=item[2] != _FACTORY_PAUSE_PROMPT,
+                                )
                                 if sent is None:
                                     work_in_flight = False
                                     self._set_status(member_id, 'idle', ('busy',))

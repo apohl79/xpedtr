@@ -596,7 +596,7 @@ def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_factory_pause_and_resume_prompt_active_members_without_dispatching_work(tmp_path, monkeypatch):
+def test_factory_pause_steers_active_xkodr_turn_and_resumes_without_dispatching_work(tmp_path, monkeypatch):
     log = tmp_path / "acp.log"
     prompt_log = tmp_path / "prompts.log"
     monkeypatch.setenv("MOCK_ACP_LOG", str(log))
@@ -622,13 +622,29 @@ def test_factory_pause_and_resume_prompt_active_members_without_dispatching_work
         permission_count = 0
         entered = asyncio.Event()
         release = asyncio.Event()
+        resume_entered = asyncio.Event()
+        resume_release = asyncio.Event()
+        gates = [(entered, release)]
+        gate_next = False
+        steered = asyncio.Event()
+        steering_messages = []
+
+        async def steer(_socket, _session, text):
+            steering_messages.append(text)
+            steered.set()
+            return True
+
+        monkeypatch.setattr(scheduler_module.tool_refresh, "is_xkodr", lambda _member: True)
+        monkeypatch.setattr(scheduler_module.tool_refresh, "steer", steer)
 
         async def permission(*_):
-            nonlocal permission_count
+            nonlocal permission_count, gate_next
             permission_count += 1
-            if permission_count == 2:
-                entered.set()
-                await release.wait()
+            if permission_count == 2 or gate_next:
+                gate_next = False
+                gate_entered, gate_release = gates.pop(0)
+                gate_entered.set()
+                await gate_release.wait()
             return "yes"
 
         scheduler = Scheduler(service.db, mcp_command="xpedtr", permission=permission, poll_interval=0.01)
@@ -639,24 +655,32 @@ def test_factory_pause_and_resume_prompt_active_members_without_dispatching_work
                                             factory_id=factory["id"])
             await asyncio.wait_for(entered.wait(), 4)
             service.factory_pause({}, factory_id=factory["id"])
-            await asyncio.sleep(0.1)
-            assert not any(
-                "Xpedtr event: factory paused." in prompt
-                for prompt in map(json.loads, prompt_log.read_text().splitlines())
-            )
+            await asyncio.wait_for(steered.wait(), 4)
+            assert steering_messages == [scheduler_module._FACTORY_PAUSE_PROMPT]
             release.set()
             await eventually(lambda: next(
                 item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == inflight["id"]
             )["delivered_at"] is not None)
-            await eventually(lambda: any(
-                "Xpedtr event: factory paused." in prompt
-                for prompt in map(json.loads, prompt_log.read_text().splitlines())
-            ))
             queued = service.message_send({"to": member_id, "body": "must wait until resume"},
                                           factory_id=factory["id"])
             await asyncio.sleep(0.1)
             message = next(item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == queued["id"])
             assert message["delivered_at"] is None
+
+            gates.append((resume_entered, resume_release))
+            gate_next = True
+            service.factory_resume({}, factory_id=factory["id"])
+            await asyncio.wait_for(resume_entered.wait(), 4)
+            service.factory_pause({}, factory_id=factory["id"])
+            async with asyncio.timeout(4):
+                while len(steering_messages) < 2:
+                    await asyncio.sleep(0.01)
+            assert steering_messages == [scheduler_module._FACTORY_PAUSE_PROMPT] * 2
+            resume_release.set()
+            await eventually(lambda: service.member_show({"id": member_id}, factory_id=factory["id"])["status"] == "idle")
+            assert next(
+                item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == queued["id"]
+            )["delivered_at"] is None
 
             service.factory_resume({}, factory_id=factory["id"])
             await eventually(lambda: any(
@@ -667,10 +691,27 @@ def test_factory_pause_and_resume_prompt_active_members_without_dispatching_work
                 item for item in service.message_list({}, factory_id=factory["id"]) if item["id"] == queued["id"]
             )["delivered_at"] is not None)
             prompts = list(map(json.loads, prompt_log.read_text().splitlines()))
-            pause_index = next(i for i, prompt in enumerate(prompts) if "Xpedtr event: factory paused." in prompt)
             resume_index = next(i for i, prompt in enumerate(prompts) if "Xpedtr event: factory resumed." in prompt)
             message_index = next(i for i, prompt in enumerate(prompts) if "must wait until resume" in prompt)
-            assert pause_index < resume_index < message_index
+            assert not any("Xpedtr event: factory paused." in prompt for prompt in prompts)
+            assert resume_index < message_index
+            with service.db.connect() as connection:
+                assert connection.execute(
+                    "SELECT 1 FROM events WHERE member_id=? AND type='scheduler.prompt_steered'",
+                    (member_id,),
+                ).fetchone()
+            await eventually(lambda: service.member_show({"id": member_id}, factory_id=factory["id"])["status"] == "idle")
+            service.factory_pause({}, factory_id=factory["id"])
+            await eventually(lambda: sum(
+                "Xpedtr event: factory paused." in prompt
+                for prompt in map(json.loads, prompt_log.read_text().splitlines())
+            ) == 1)
+            assert len(steering_messages) == 2
+            with service.db.connect() as connection:
+                assert connection.execute(
+                    "SELECT COUNT(*) FROM events WHERE member_id=? AND type='scheduler.prompt_steered'",
+                    (member_id,),
+                ).fetchone()[0] == 2
         finally:
             await scheduler.close()
 
