@@ -102,6 +102,14 @@ def create_app(service: Service, token: str, port: int) -> Starlette:
                 result = {"url": f"http://{host}/"}
             elif operation == "setup":
                 result = service.setup(**params)
+            elif operation == "update.check":
+                from .update import check
+
+                result = await asyncio.to_thread(check)
+            elif operation == "update.deploy":
+                from .update import schedule_deploy
+
+                result = await asyncio.to_thread(schedule_deploy)
             elif operation in ("harness.test", "harness.detect", "harness.refresh_models", "member.launch", "inbox.reveal"):
                 result = await asyncio.to_thread(service.execute, operation, params, factory_id=factory_id)
             else:

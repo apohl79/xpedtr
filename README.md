@@ -26,6 +26,18 @@ uv tool install --upgrade .
 
 The installer does not start the daemon or configure a factory.
 
+## Version and updates
+
+`xpedtr --version` prints the installed version. `xpedtr update check`
+compares it with the latest GitHub release. To deploy that release, run
+`xpedtr update deploy --yes` from an installed, running service.
+
+Deploy pauses factories that are active, installs the tagged release, checks
+the version and daemon health, then resumes only the factories it paused.
+Factories already paused stay paused. If installation or health checks fail,
+Xpedtr attempts to restore the previous tagged version and leaves factories
+paused. This command restarts the local service.
+
 ## Use
 
 ```sh

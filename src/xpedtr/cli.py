@@ -11,6 +11,7 @@ from pathlib import Path
 from textwrap import indent
 from typing import Any
 
+from . import __version__
 from .client import Client
 from .service import ServiceError
 
@@ -115,6 +116,7 @@ def create_parser() -> argparse.ArgumentParser:
         description="Manage local Xpedtr factories and agent teams.",
         allow_abbrev=False,
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--factory", help="use this factory instead of the selected factory")
     parser.add_argument("--json", action="store_true", help="write stable JSON output")
     parser.add_argument("--yes", action="store_true", help="confirm a destructive action")
@@ -553,6 +555,16 @@ def create_parser() -> argparse.ArgumentParser:
         if action in {"uninstall", "stop", "restart"}:
             manager.set_defaults(_confirmation=f"{action} the Xpedtr service")
 
+    update = _family(commands, "update")
+    check_update = update.add_parser("check", help="check the latest GitHub release")
+    check_update.set_defaults(_runner="update", _update_action="check")
+    deploy_update = update.add_parser("deploy", help="pause factories and install the latest release")
+    deploy_update.set_defaults(
+        _runner="update",
+        _update_action="deploy",
+        _confirmation="deploy the Xpedtr update",
+    )
+
     return parser
 
 
@@ -597,6 +609,9 @@ def _execute(args: argparse.Namespace) -> Any:
         if action == "logs":
             return function(limit=args.limit)
         return function()
+    if runner == "update":
+        updater = import_module("xpedtr.update")
+        return getattr(updater, args._update_action)()
 
     service = Client()
     factory_id = getattr(args, "factory", None) if getattr(args, "_factory_scoped", True) else None
@@ -669,6 +684,18 @@ def _human_text(operation: str, value: Any) -> str:
             "factories": value["factories"], "active_members": value["members"],
             "database": value["database"], "integrity": value["integrity"],
         })
+    if operation == "update.check":
+        if value.get("reason") == "no release published yet":
+            return "No Xpedtr GitHub release has been published yet."
+        if value["update_available"]:
+            return f"Update available: Xpedtr {value['latest_version']} ({value['release_url']}). Current: {value['current_version']}."
+        return f"Xpedtr {value['current_version']} is up to date."
+    if operation == "update.deploy":
+        if value.get("reason") == "no release published yet":
+            return "No Xpedtr GitHub release has been published yet."
+        if not value["updated"]:
+            return f"Xpedtr {value['current_version']} is up to date."
+        return f"Updated Xpedtr to {value['version']}; resumed {len(value['factories_resumed'])} active factories."
     verbs = {"factory.create": "Created", "factory.select": "Selected", "factory.archive": "Archived",
              "factory.pause": "Paused", "factory.resume": "Resumed"}
     if operation in verbs:
@@ -723,6 +750,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             operation = getattr(args, "_operation", "")
             if getattr(args, "_runner", None) == "service":
                 operation = f"service.{args._service_action}"
+            elif getattr(args, "_runner", None) == "update":
+                operation = f"update.{args._update_action}"
             print(_human_text(operation, result).translate(_TERMINAL_ESCAPES))
         return 0
     except CLIParseError as error:

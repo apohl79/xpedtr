@@ -8,6 +8,8 @@ import tempfile
 import time
 from typing import Any
 
+from . import __version__
+
 
 def probe_initialize(
     command: str, args: list[str], env_allowlist: list[str], *, timeout: float = 8.0
@@ -21,7 +23,7 @@ def probe_initialize(
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
             "protocolVersion": 1, "clientCapabilities": {},
-            "clientInfo": {"name": "xpedtr", "version": "0.1.0"},
+            "clientInfo": {"name": "xpedtr", "version": __version__},
         },
     }
     deadline = time.monotonic() + timeout

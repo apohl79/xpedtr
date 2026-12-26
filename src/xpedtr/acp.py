@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from . import __version__
+
 
 class ACPError(RuntimeError):
     pass
@@ -111,7 +113,7 @@ class ACPClient:
                 {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
-                    "clientInfo": {"name": "xpedtr", "version": "0.1.0"},
+                    "clientInfo": {"name": "xpedtr", "version": __version__},
                 },
             )
             if not isinstance(result, dict) or result.get("protocolVersion") != 1:
