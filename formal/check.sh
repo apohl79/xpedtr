@@ -18,7 +18,7 @@ done
 (
     cd "$work"
     curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o tla2tools.jar
-    echo '146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89  tla2tools.jar' | shasum -a 256 -c -
+    echo '9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1  tla2tools.jar' | shasum -a 256 -c -
     for model in $models; do
         java -XX:+UseParallelGC -Xmx1g -cp tla2tools.jar tlc2.TLC -workers 2 "$model"
     done
