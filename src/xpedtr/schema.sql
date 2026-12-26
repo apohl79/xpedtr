@@ -224,6 +224,7 @@ CREATE TABLE IF NOT EXISTS events (
     data_json TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS events_member_type ON events(member_id, type);
 CREATE INDEX IF NOT EXISTS events_factory_task_id ON events(factory_id, task_id, id);
 CREATE INDEX IF NOT EXISTS events_factory_ts ON events(factory_id, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS events_factory_type ON events(factory_id, type, ts DESC);

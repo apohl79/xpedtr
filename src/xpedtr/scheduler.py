@@ -283,7 +283,7 @@ class Scheduler:
                 SELECT 1 FROM events e
                 WHERE e.factory_id = ? AND e.id > COALESCE((
                     SELECT MAX(id) FROM events
-                    WHERE factory_id = e.factory_id AND member_id = ? AND type = 'member.stopped'
+                    WHERE factory_id = ? AND member_id = ? AND type = 'member.stopped'
                 ), 0) AND (
                     (e.type = 'message.sent' AND EXISTS (
                         SELECT 1 FROM messages m
@@ -301,7 +301,7 @@ class Scheduler:
                      ))
                 ) LIMIT 1
                 """,
-                (member["factory_id"], member_id, member_id, member_id, member_id),
+                (member["factory_id"], member["factory_id"], member_id, member_id, member_id, member_id),
             ).fetchone()
             if pending is None and (member["role_name"] != "supervisor" or not self._review(connection, member["factory_id"], member_id)):
                 return
@@ -585,15 +585,16 @@ class Scheduler:
                         AND NOT {newer_claim}
                         AND (e.member_id = t.assignee_id OR (e.member_id IS NULL
                          AND json_extract(e.data_json, '$.inbox_id') IS NULL))))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM events done
-                      WHERE done.factory_id = e.factory_id AND done.member_id = ?
-                        AND done.type IN ('scheduler.prompt_completed', 'supervisor.prompt_completed')
-                        AND json_extract(done.data_json, '$.event_id') = e.id
+                  AND e.id NOT IN (
+                      SELECT json_extract(data_json, '$.event_id') FROM events
+                      WHERE factory_id = ? AND member_id = ?
+                        AND type IN ('scheduler.prompt_completed', 'supervisor.prompt_completed')
+                        AND json_extract(data_json, '$.event_id') IS NOT NULL
                   )
                 ORDER BY e.id LIMIT 1
                 """,
-                (member["factory_id"], member["id"], member["id"], member["role_name"], member["id"], member["id"], member["id"], member["id"]),
+                (member["factory_id"], member["id"], member["id"], member["role_name"], member["id"], member["id"], member["id"],
+                 member["factory_id"], member["id"]),
             ).fetchone()
             if message and (event is None or message["created_at"] < event["ts"]):
                 prompt = f"Message {message['id']}:\n"

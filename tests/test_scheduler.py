@@ -921,3 +921,26 @@ def test_search_scope_preserves_full_size_xkodr_role():
     scheduler_module._scope_searches(member)
     assert member['instructions'] == text
     assert 'Downloads' in member['search_scope_prompt']
+
+
+def test_poll_does_not_rescan_completion_history_for_every_event(tmp_path):
+    service = Service(Database(tmp_path / 'factory.db'))
+    service.setup()
+    factory = service.factory_create({'name': 'history'})['id']
+    scheduler = Scheduler(service.db, mcp_command='xpedtr')
+    member = {'factory_id': factory, 'id': 'worker', 'role_name': 'implementer', 'harness_kind': 'cli-codex', 'repositories': []}
+    with service.db.transaction() as con:
+        for _ in range(500):
+            service._event(con, factory, 'user', 'member.spawn_requested', member_id='worker')
+            event = con.execute('SELECT last_insert_rowid()').fetchone()[0]
+            service._event(con, factory, 'scheduler', 'scheduler.prompt_completed',
+                           member_id='worker', data={'event_id': event})
+        service._event(con, factory, 'scheduler', 'scheduler.prompt_completed', member_id='worker')
+        service._event(con, factory, 'user', 'member.spawn_requested', member_id='worker')
+        pending = con.execute('SELECT last_insert_rowid()').fetchone()[0]
+        # Bound VM work rather than elapsed time: a quadratic scan takes millions of steps.
+        con.set_progress_handler(lambda: 1, 500_000)
+        try:
+            assert scheduler._next(member)[:2] == ('event', str(pending))
+        finally:
+            con.set_progress_handler(None, 0)
