@@ -1075,12 +1075,12 @@ class Scheduler:
 
             recovery_reload_sent = False
 
-            async def reload_tools():
+            async def reload_tools(*, recovery=False):
                 socket = request = None
                 try:
                     socket = str(tool_refresh.control_socket(client.args, client.env)[0])
                     sent, request = self.tool_reloads.get(socket, (0.0, None))
-                    if request is None or time.monotonic() - sent > 30:
+                    if request is None or time.monotonic() - sent > 30 or (recovery and request.done()):
                         # One request covers every loaded thread, so members resuming together share it.
                         request = asyncio.ensure_future(tool_refresh.reload(socket))
                         self.tool_reloads[socket] = time.monotonic(), request
@@ -1171,8 +1171,8 @@ class Scheduler:
                             with self.db.connect() as con:
                                 degraded = mcp_readiness.needs_check(con, member_id)
                             if degraded:
-                                refresh = await reload_tools()
-                                recovery_reload_sent = not refresh
+                                refresh = await reload_tools(recovery=True)
+                                recovery_reload_sent = refresh == ''
                         load_timeout = self.startup_timeout
                         if isinstance(client, CLIHarness):
                             load_timeout = max(load_timeout, 240)

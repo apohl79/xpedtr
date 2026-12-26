@@ -155,11 +155,16 @@ def test_saved_xkodr_thread_reloads_current_catalog_once_after_failed_probe(fact
 
     monkeypatch.setattr(tool_refresh, 'is_xkodr', lambda member: True)
     monkeypatch.setattr(tool_refresh, 'reload', reload)
+    monkeypatch.setattr(tool_refresh, 'control_socket', lambda args, env: ('fixture.sock', False))
     monkeypatch.setattr('xpedtr.scheduler._RECONNECT_DELAYS', (0, 0))
 
     async def scenario():
         scheduler = Scheduler(service.db, service=service, mcp_command=sys.executable,
                               probes={}, tool_listings={}, poll_interval=.02)
+
+        previous = asyncio.get_running_loop().create_future()
+        previous.set_result(None)
+        scheduler.tool_reloads['fixture.sock'] = (asyncio.get_running_loop().time(), previous)
 
         async def prompt(*args, **kwargs):
             if scheduler.probes:
