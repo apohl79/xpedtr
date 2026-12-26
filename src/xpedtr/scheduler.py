@@ -898,9 +898,9 @@ class Scheduler:
         managed = False
         work_in_flight = False
         incident = None
-        startup = ExitStack()
+        resources = ExitStack()
         try:
-            if not startup.enter_context(turn_admission(self.db.path.parent)):
+            if not resources.enter_context(turn_admission(self.db.path.parent)):
                 return
             with self.db.connect() as connection:
                 role = connection.execute("""SELECT r.name,r.source,m.session_ref,m.session_cwd, EXISTS (SELECT 1 FROM events e WHERE
@@ -1472,16 +1472,20 @@ class Scheduler:
                 status, advice = await incident.outcome(self.service, member['cwd'], {**member, "session_ref": session})
                 incident.finish(self.service, status, advice)
                 return
-            startup.close()
+            resources.close()
+            # data_version is comparable only on the same connection. Keep it in
+            # autocommit so sleeping workers never pin a WAL read transaction.
+            observer = resources.enter_context(self.db.connect())
+            idle_version = None
+            rescan_at = 0.0
             idle_disconnects = 0
             healthy_since = time.monotonic()
             board_retry_at = 0.0
             board_rejections = 0
             while True:
-                with self.db.connect() as con:
-                    board_degraded = verify and mcp_readiness.needs_check(con, member_id)
-                    reconcile_board = verify and mcp_readiness.needs_reconciliation(con, member_id)
-                    restart = refreshable and tool_refresh.approved_restart(con, member, session_ref, digest)
+                board_degraded = verify and mcp_readiness.needs_check(observer, member_id)
+                reconcile_board = verify and mcp_readiness.needs_reconciliation(observer, member_id)
+                restart = refreshable and tool_refresh.approved_restart(observer, member, session_ref, digest)
                 if not board_degraded and isinstance(client, ACPClient) and (client.read_error or client.process and client.process.returncode is not None):
                     error = ACPError(client.model_error or client.read_error or "ACP process exited")
                     if not _connection_error(error):
@@ -1547,7 +1551,16 @@ class Scheduler:
                                 self._set_status(member_id, 'idle', ('busy',))
                         await asyncio.sleep(self.poll_interval)
                         continue
+                    # Sample before scanning so a concurrent commit wakes the next poll.
+                    version = observer.execute("PRAGMA data_version").fetchone()[0]
+                    if version == idle_version and time.monotonic() < rescan_at:
+                        await asyncio.sleep(self.poll_interval)
+                        continue
                     item = self._next(member)
+                    idle_version = None
+                    if item is None:
+                        idle_version = version
+                        rescan_at = time.monotonic() + 2
                     if row["factory_status"] == "paused" and item and item[0] != "factory_control":
                         item = None
                     if item:
@@ -1595,7 +1608,7 @@ class Scheduler:
         except Exception as error:
             failure = type(error).__name__
         finally:
-            startup.close()
+            resources.close()
             if client is not None:
                 await client.close()
             if transcript is not None and transcript.active:

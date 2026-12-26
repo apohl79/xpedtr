@@ -532,6 +532,16 @@ def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
         scheduler = Scheduler(
             service.db, mcp_command="xpedtr", permission=permission, poll_interval=0.01,
         )
+        scans = []
+        lookup = scheduler._next
+
+        def track_lookup(member):
+            result = lookup(member)
+            if result is None:
+                scans.append(member["id"])
+            return result
+
+        monkeypatch.setattr(scheduler, "_next", track_lookup)
         await scheduler.start()
         await eventually(lambda: service.member_show({"id": member_id}, factory_id=factory["id"])["status"] == "idle")
         with service.db.connect() as connection:
@@ -549,8 +559,12 @@ def test_durable_queue_pause_restart_and_stop(tmp_path, monkeypatch):
         changed.write_text("uncommitted")
         assert (sources[0] / "file.txt").read_text() == "original"
 
+        await eventually(lambda: bool(scans))
+        before = len(scans)
+        await asyncio.sleep(0.1)
+        assert len(scans) == before
         first = service.message_send({"to": member_id, "body": "first"}, factory_id=factory["id"])
-        await asyncio.wait_for(entered.wait(), 4)
+        await asyncio.wait_for(entered.wait(), 1)
         second = service.message_send({"to": member_id, "body": "second"}, factory_id=factory["id"])
         service.factory_pause({}, factory_id=factory["id"])
         release.set()
