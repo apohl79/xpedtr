@@ -377,3 +377,19 @@ def test_linked_contact_and_deadline_close_gap_but_note_or_deadline_alone_does_n
     })
     with service.db.connect() as con:
         assert not supervision_gaps(con, fid)
+
+
+def test_stop_notice_in_shipped_supervisor_and_review_prompt(factory, review_clock):
+    from xpedtr.default_roles import SUPERVISOR, STALL_REVIEW, STOP_NOTICE
+
+    service, fid = factory
+    assert STOP_NOTICE in SUPERVISOR
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    service.task_create({"title": "Needs coordination"}, factory_id=fid)
+    review_clock(16)
+    with service.db.connect() as con:
+        prompt = next_review(con, fid, mid)[2]
+    assert STOP_NOTICE in prompt
+    for text in (SUPERVISOR, STALL_REVIEW, prompt):
+        assert "quiet" not in text
+    assert "exactly one update" in prompt and "One worker exiting" in prompt
