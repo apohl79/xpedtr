@@ -225,3 +225,45 @@ def test_revoked_supervisor_bridge_reports_failed_session_owner(tmp_path, shared
     alert, = service.inbox_list({}, factory_id=fid)
     assert alert['details']['member_id'] == owner
     assert alert['details']['investigation'] == 'queued'
+
+
+def test_bridge_exits_when_the_client_closes_stdin():
+    async def scenario():
+        service = Service()
+        manager, endpoint = create_mcp(service)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = uvicorn.Server(uvicorn.Config(endpoint, log_level="critical", lifespan="off"))
+        async with manager.run():
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            process = None
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c",
+                    "import sys; from xpedtr.mcp_stdio import run; sys.exit(run(sys.argv[1], sys.argv[2]))",
+                    f"http://127.0.0.1:{listener.getsockname()[1]}/mcp", service.token,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env={**os.environ, "PYTHONPATH": os.path.abspath("src")},
+                )
+                request = {
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                               "clientInfo": {"name": "test", "version": "1"}},
+                }
+                process.stdin.write((json.dumps(request) + "\n").encode())
+                async with asyncio.timeout(15):
+                    assert json.loads(await process.stdout.readline())["id"] == 1
+                # No terminate: an agent harness that dies only closes the pipe.
+                process.stdin.close()
+                assert await asyncio.wait_for(process.wait(), 10) == 0
+            finally:
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    await process.wait()
+                server.should_exit = True
+                await task
+
+    asyncio.run(scenario())

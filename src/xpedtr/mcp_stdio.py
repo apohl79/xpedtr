@@ -130,25 +130,28 @@ async def bridge(endpoint: str, token: str | None, member_token_file: Path | Non
         trust_env=False,
     ) as client:
         async with streamable_http_client(endpoint, http_client=client) as remote:
-            async with stdio_server(stdin=_Stdin()) as local:
-                async with anyio.create_task_group() as tasks:
-                    async def forward(source, destination):
-                        try:
-                            async for message in source:
-                                if isinstance(message, Exception):
-                                    raise RuntimeError("MCP transport failed")
-                                if source is remote[0] and member_token_file is not None:
-                                    response = message.message
-                                    result = getattr(response.root, 'result', None)
-                                    if isinstance(result, dict) and result.get('isError') and 'invalid or revoked member token' in str(result.get('content')):
-                                        await anyio.to_thread.run_sync(_bridge_fault, member_token_file, 'MCP credential rejected')
-                                await destination.send(message)
-                        finally:
-                            tasks.cancel_scope.cancel()
+            # stdio_server waits for its reader and writer, which end only at stdin EOF and
+            # when the send stream closes. Cancel them once either side of the bridge is done.
+            with anyio.CancelScope() as stdio:
+                async with stdio_server(stdin=_Stdin()) as local:
+                    async with anyio.create_task_group() as tasks:
+                        async def forward(source, destination):
+                            try:
+                                async for message in source:
+                                    if isinstance(message, Exception):
+                                        raise RuntimeError("MCP transport failed")
+                                    if source is remote[0] and member_token_file is not None:
+                                        response = message.message
+                                        result = getattr(response.root, 'result', None)
+                                        if isinstance(result, dict) and result.get('isError') and 'invalid or revoked member token' in str(result.get('content')):
+                                            await anyio.to_thread.run_sync(_bridge_fault, member_token_file, 'MCP credential rejected')
+                                    await destination.send(message)
+                            finally:
+                                tasks.cancel_scope.cancel()
 
-                    tasks.start_soon(forward, local[0], remote[1])
-                    tasks.start_soon(forward, remote[0], local[1])
-
+                        tasks.start_soon(forward, local[0], remote[1])
+                        tasks.start_soon(forward, remote[0], local[1])
+                    stdio.cancel()
 
 def run(endpoint: str | None, token: str | None, member_token_file: Path | None = None) -> int:
     try:
