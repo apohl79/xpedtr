@@ -454,3 +454,28 @@ def test_rejected_sole_task_and_stopped_worker_is_reviewed_with_stop_instruction
     assert stop and STOP_NOTICE in stop[2] and "live work after recovery does not suppress" in stop[2]
     scheduler._finish_item(member, *stop[:2])
     assert review(48) is None
+
+
+def test_active_task_deferred_to_backlog_and_worker_stopped_is_reviewed_once(factory, review_clock):
+    from xpedtr.default_roles import STOP_NOTICE
+
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    member = {"factory_id": fid, "id": mid}
+    task = service.task_create({"title": "Sole work", "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
+    service.task_transition({"id": task, "to": "ready"}, factory_id=fid)
+    worker = service.member_spawn({"role": "implementer", "task": task}, factory_id=fid)["id"]
+    scheduler = Scheduler(service.db, mcp_command="unused")
+
+    def review(minutes):
+        review_clock(minutes)
+        with service.db.connect() as con:
+            return next_review(con, fid, mid)
+
+    scheduler._finish_item(member, *review(16)[:2])
+    service.task_transition({"id": task, "to": "backlog", "note": "Deferred"}, factory_id=fid)
+    service.member_stop({"id": worker}, factory_id=fid)
+    stop = review(32)
+    assert stop and STOP_NOTICE in stop[2]
+    scheduler._finish_item(member, *stop[:2])
+    assert review(48) is None
