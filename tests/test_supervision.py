@@ -413,3 +413,19 @@ def test_terminal_stop_without_open_or_done_tasks_is_reviewed_once(factory, revi
     assert stop and "task.transitioned" in stop[2]
     scheduler._finish_item(member, *stop[:2])
     assert review(48) is None
+
+
+def test_stop_notice_routes_reach_the_user(factory):
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    notice = service.user_ask(
+        {"summary": "Work stopped", "why": "All tasks finished", "time_needed": "none", "options": ["none"]},
+        factory_id=fid, actor=mid, member_id=mid)
+    assert notice
+    task = service.task_create({"title": "Delivered result"}, factory_id=fid)["id"]
+    with service.db.transaction() as con:
+        con.execute("UPDATE tasks SET state='done' WHERE id=?", (task,))
+    sent = service.message_send(
+        {"to": "user", "body": "Result: see PR", "task_id": task, "completion": True},
+        factory_id=fid, actor=mid, member_id=mid)
+    assert sent["to_user"] and sent["delivered_at"]
