@@ -24,7 +24,8 @@ STALL_REVIEW = (
     "itself, decide it, remove the block and tell the owner to continue. If a member waits for another member, have "
     "the lead answer now. Only spend, credentials or an irreversible step wait for the user: one user.ask with needs, "
     "while all other work continues. Do not repeat a question or invent a deadline. If every action is already taken "
-    "and work is still live, or the stop was already announced and nothing changed, end the review without a new notice."
+    "and no stop is unannounced, or the stop was already announced and nothing changed, end the review without a new notice. "
+    "Live work after your recovery does not suppress the notice for a stop you observed."
 )
 
 STOP_NOTICE = (
