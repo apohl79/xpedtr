@@ -377,3 +377,105 @@ def test_linked_contact_and_deadline_close_gap_but_note_or_deadline_alone_does_n
     })
     with service.db.connect() as con:
         assert not supervision_gaps(con, fid)
+
+
+def test_stop_notice_in_shipped_supervisor_and_review_prompt(factory, review_clock):
+    from xpedtr.default_roles import SUPERVISOR, STALL_REVIEW, STOP_NOTICE
+
+    service, fid = factory
+    assert STOP_NOTICE in SUPERVISOR
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    service.task_create({"title": "Needs coordination"}, factory_id=fid)
+    review_clock(16)
+    with service.db.connect() as con:
+        prompt = next_review(con, fid, mid)[2]
+    assert STOP_NOTICE in prompt
+    for text in (SUPERVISOR, STALL_REVIEW, prompt):
+        assert "quiet" not in text
+    assert "exactly one update" in prompt and "One worker exiting" in prompt
+
+
+def test_terminal_stop_without_open_or_done_tasks_is_reviewed_once(factory, review_clock):
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    member = {"factory_id": fid, "id": mid}
+    task = service.task_create({"title": "Dropped"}, factory_id=fid)["id"]
+    scheduler = Scheduler(service.db, mcp_command="unused")
+
+    def review(minutes):
+        review_clock(minutes)
+        with service.db.connect() as con:
+            return next_review(con, fid, mid)
+
+    scheduler._finish_item(member, *review(16)[:2])
+    service.task_transition({"id": task, "to": "rejected"}, factory_id=fid)
+    stop = review(32)
+    assert stop and "task.transitioned" in stop[2]
+    scheduler._finish_item(member, *stop[:2])
+    assert review(48) is None
+
+
+def test_stop_notice_routes_reach_the_user(factory):
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    notice = service.user_ask(
+        {"summary": "Work stopped", "why": "All tasks finished", "time_needed": "none", "options": ["none"]},
+        factory_id=fid, actor=mid, member_id=mid)
+    assert notice
+    task = service.task_create({"title": "Delivered result"}, factory_id=fid)["id"]
+    with service.db.transaction() as con:
+        con.execute("UPDATE tasks SET state='done' WHERE id=?", (task,))
+    sent = service.message_send(
+        {"to": "user", "body": "Result: see PR", "task_id": task, "completion": True},
+        factory_id=fid, actor=mid, member_id=mid)
+    assert sent["to_user"] and sent["delivered_at"]
+
+
+def test_rejected_sole_task_and_stopped_worker_is_reviewed_with_stop_instructions(factory, review_clock):
+    from xpedtr.default_roles import STOP_NOTICE
+
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    member = {"factory_id": fid, "id": mid}
+    task = service.task_create({"title": "Sole work", "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
+    service.task_transition({"id": task, "to": "ready"}, factory_id=fid)
+    worker = service.member_spawn({"role": "implementer", "task": task}, factory_id=fid)["id"]
+    scheduler = Scheduler(service.db, mcp_command="unused")
+
+    def review(minutes):
+        review_clock(minutes)
+        with service.db.connect() as con:
+            return next_review(con, fid, mid)
+
+    scheduler._finish_item(member, *review(16)[:2])
+    service.task_transition({"id": task, "to": "rejected"}, factory_id=fid)
+    service.member_stop({"id": worker}, factory_id=fid)
+    stop = review(32)
+    assert stop and STOP_NOTICE in stop[2] and "live work after recovery does not suppress" in stop[2]
+    scheduler._finish_item(member, *stop[:2])
+    assert review(48) is None
+
+
+def test_active_task_deferred_to_backlog_and_worker_stopped_is_reviewed_once(factory, review_clock):
+    from xpedtr.default_roles import STOP_NOTICE
+
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    member = {"factory_id": fid, "id": mid}
+    task = service.task_create({"title": "Sole work", "acceptance_criteria": ["done"]}, factory_id=fid)["id"]
+    service.task_transition({"id": task, "to": "ready"}, factory_id=fid)
+    worker = service.member_spawn({"role": "implementer", "task": task}, factory_id=fid)["id"]
+    scheduler = Scheduler(service.db, mcp_command="unused")
+
+    def review(minutes):
+        review_clock(minutes)
+        with service.db.connect() as con:
+            return next_review(con, fid, mid)
+
+    scheduler._finish_item(member, *review(16)[:2])
+    service.task_transition({"id": task, "to": "backlog", "note": "Deferred"}, factory_id=fid)
+    service.member_stop({"id": worker}, factory_id=fid)
+    stop = review(32)
+    assert stop and STOP_NOTICE in stop[2]
+    scheduler._finish_item(member, *stop[:2])
+    assert review(48) is None
