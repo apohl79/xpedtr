@@ -393,3 +393,23 @@ def test_stop_notice_in_shipped_supervisor_and_review_prompt(factory, review_clo
     for text in (SUPERVISOR, STALL_REVIEW, prompt):
         assert "quiet" not in text
     assert "exactly one update" in prompt and "One worker exiting" in prompt
+
+
+def test_terminal_stop_without_open_or_done_tasks_is_reviewed_once(factory, review_clock):
+    service, fid = factory
+    mid = service.member_spawn({"role": "supervisor"}, factory_id=fid)["id"]
+    member = {"factory_id": fid, "id": mid}
+    task = service.task_create({"title": "Dropped"}, factory_id=fid)["id"]
+    scheduler = Scheduler(service.db, mcp_command="unused")
+
+    def review(minutes):
+        review_clock(minutes)
+        with service.db.connect() as con:
+            return next_review(con, fid, mid)
+
+    scheduler._finish_item(member, *review(16)[:2])
+    service.task_transition({"id": task, "to": "rejected"}, factory_id=fid)
+    stop = review(32)
+    assert stop and "task.transitioned" in stop[2]
+    scheduler._finish_item(member, *stop[:2])
+    assert review(48) is None

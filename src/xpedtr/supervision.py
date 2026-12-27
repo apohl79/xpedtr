@@ -143,6 +143,11 @@ def next_review(con, factory, member, *, now=None):
         and not due
         and not finished
         and not con.execute(
+            "SELECT 1 FROM events WHERE factory_id=? AND id>? AND type='task.transitioned' "
+            "AND json_extract(data_json,'$.to')='rejected' LIMIT 1",
+            (factory, through),
+        ).fetchone()
+        and not con.execute(
             "SELECT 1 FROM tasks WHERE factory_id=? AND state NOT IN ('backlog','done','rejected') LIMIT 1",
             (factory,),
         ).fetchone()
