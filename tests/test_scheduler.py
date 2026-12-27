@@ -1080,3 +1080,25 @@ def test_poll_does_not_rescan_completion_history_for_every_event(tmp_path):
             assert scheduler._next(member)[:2] == ('event', str(pending))
         finally:
             con.set_progress_handler(None, 0)
+
+
+def test_idle_loop_skips_scans_until_the_database_changes(tmp_path, monkeypatch):
+    async def scenario():
+        service = Service(Database(tmp_path / "factory.db"))
+        service.setup()
+        scans = []
+        monkeypatch.setattr(scheduler_module, "dispatch_ready", lambda *args: scans.append(1))
+        scheduler = Scheduler(service.db, mcp_command="xpedtr", poll_interval=0.01)
+        await scheduler.start()
+        try:
+            await eventually(lambda: bool(scans))
+            before = len(scans)
+            await asyncio.sleep(0.2)
+            assert len(scans) == before
+            service.factory_create({"name": "alpha"})
+            async with asyncio.timeout(1):  # well inside the 2 s timed rescan
+                await eventually(lambda: len(scans) > before)
+        finally:
+            await scheduler.close()
+
+    asyncio.run(scenario())

@@ -213,43 +213,57 @@ class Scheduler:
         self.workers.clear()
 
     async def _loop(self) -> None:
-        while True:
-            for member_id, worker in tuple(self.workers.items()):
-                if worker.done():
-                    self.workers.pop(member_id)
-                    await asyncio.gather(worker, return_exceptions=True)
-            with self.db.connect() as connection:
-                members = connection.execute(
-                    """
-                    SELECT m.id FROM members m JOIN factories f ON f.id = m.factory_id
-                    WHERE f.status = 'active' AND m.status IN ('starting', 'idle', 'busy', 'blocked')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached'
-                      )
-                    """
-                ).fetchall()
-                stopped = connection.execute(
-                    """
-                    SELECT m.id FROM members m JOIN factories f ON f.id = m.factory_id
-                    WHERE f.status = 'active' AND m.status = 'stopped'
-                      AND (NOT EXISTS (SELECT 1 FROM member_assignments a WHERE a.member_id=m.id)
-                           OR EXISTS (SELECT 1 FROM tasks t WHERE t.assignee_id=m.id AND t.state IN ('ready','in_progress'))
-                           OR EXISTS (SELECT 1 FROM messages msg WHERE msg.to_member_id=m.id AND msg.delivered_at IS NULL))
-                      AND NOT EXISTS (
-                          SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached'
-                      )
-                    """
-                ).fetchall()
-            for row in stopped:
-                if row["id"] not in self.workers:
-                    self._wake_stopped(row["id"])
-            dispatch_ready(self.service, self.workers)
-            stage_accountability.reconcile(self.service)
-            for row in members:
-                member_id = row["id"]
-                if member_id not in self.workers:
-                    self.workers[member_id] = asyncio.create_task(self._member(member_id))
-            await asyncio.sleep(self.poll_interval)
+        # data_version is comparable only on the same connection. Keep it in
+        # autocommit so the sleeping loop never pins a WAL read transaction.
+        with self.db.connect() as observer:
+            idle_version = None
+            rescan_at = 0.0
+            while True:
+                reaped = False
+                for member_id, worker in tuple(self.workers.items()):
+                    if worker.done():
+                        self.workers.pop(member_id)
+                        await asyncio.gather(worker, return_exceptions=True)
+                        reaped = True
+                # Sample before scanning so a concurrent commit wakes the next poll.
+                version = observer.execute("PRAGMA data_version").fetchone()[0]
+                if not reaped and version == idle_version and time.monotonic() < rescan_at:
+                    await asyncio.sleep(self.poll_interval)
+                    continue
+                with self.db.connect() as connection:
+                    members = connection.execute(
+                        """
+                        SELECT m.id FROM members m JOIN factories f ON f.id = m.factory_id
+                        WHERE f.status = 'active' AND m.status IN ('starting', 'idle', 'busy', 'blocked')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached'
+                          )
+                        """
+                    ).fetchall()
+                    stopped = connection.execute(
+                        """
+                        SELECT m.id FROM members m JOIN factories f ON f.id = m.factory_id
+                        WHERE f.status = 'active' AND m.status = 'stopped'
+                          AND (NOT EXISTS (SELECT 1 FROM member_assignments a WHERE a.member_id=m.id)
+                               OR EXISTS (SELECT 1 FROM tasks t WHERE t.assignee_id=m.id AND t.state IN ('ready','in_progress'))
+                               OR EXISTS (SELECT 1 FROM messages msg WHERE msg.to_member_id=m.id AND msg.delivered_at IS NULL))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM events e WHERE e.member_id = m.id AND e.type = 'member.attached'
+                          )
+                        """
+                    ).fetchall()
+                for row in stopped:
+                    if row["id"] not in self.workers:
+                        self._wake_stopped(row["id"])
+                dispatch_ready(self.service, self.workers)
+                stage_accountability.reconcile(self.service)
+                for row in members:
+                    member_id = row["id"]
+                    if member_id not in self.workers:
+                        self.workers[member_id] = asyncio.create_task(self._member(member_id))
+                idle_version = version
+                rescan_at = time.monotonic() + 2
+                await asyncio.sleep(self.poll_interval)
 
     def _review(self, connection, factory, member):
         now = time.monotonic()

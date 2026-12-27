@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE INDEX IF NOT EXISTS tasks_factory_stage ON tasks(factory_id, stage, state);
+CREATE INDEX IF NOT EXISTS tasks_assignee_state ON tasks(assignee_id, state);
 
 CREATE TABLE IF NOT EXISTS task_repos (
     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -200,6 +201,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS messages_factory_created ON messages(factory_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS messages_undelivered ON messages(to_member_id) WHERE delivered_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS decisions (
     id TEXT PRIMARY KEY,
